@@ -83,13 +83,22 @@ class InMemoryDirectoryTree : public DirectoryTree {
   void set_mtime(const std::filesystem::path& path,
                  std::chrono::file_clock::time_point mtime);
 
-  [[nodiscard]] std::expected<EntryInfo, std::error_code> status(
+  [[nodiscard]] std::expected<EntryInfo, std::error_code> status_sync(
+      const std::filesystem::path& path,
+      const OpenContext& context = {}) const;
+
+  [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls_sync(
+      const std::filesystem::path& path,
+      const OpenContext& context = {}) const;
+
+  /// status_sync(), as a sender, which completes as soon as it starts.
+  [[nodiscard]] StatusSender status(
       const std::filesystem::path& path,
       const OpenContext& context = {}) const override;
 
-  [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls(
-      const std::filesystem::path& path,
-      const OpenContext& context = {}) const override;
+  /// ls_sync(), as a sender, which completes as soon as it starts.
+  [[nodiscard]] ListSender ls(const std::filesystem::path& path,
+                              const OpenContext& context = {}) const override;
 
   /// Shares the immutable bytes and metadata held by the file at @a path.
   [[nodiscard]] OpenSender open(const std::filesystem::path& path,

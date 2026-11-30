@@ -454,15 +454,15 @@ RealDirectoryTree::RealDirectoryTree(const std::filesystem::path& root,
 
 RealDirectoryTree::~RealDirectoryTree() = default;
 
-std::expected<EntryInfo, std::error_code> RealDirectoryTree::status(
+std::expected<EntryInfo, std::error_code> RealDirectoryTree::status_sync(
     const std::filesystem::path& path,
     const OpenContext& /*context*/) const {
   return m_impl->status(path);
 }
 
-std::expected<std::vector<TreeEntry>, std::error_code> RealDirectoryTree::ls(
-    const std::filesystem::path& path,
-    const OpenContext& /*context*/) const {
+std::expected<std::vector<TreeEntry>, std::error_code>
+RealDirectoryTree::ls_sync(const std::filesystem::path& path,
+                           const OpenContext& /*context*/) const {
   return m_impl->ls(path);
 }
 
@@ -483,6 +483,20 @@ RealDirectoryTree::Impl::open_file(const std::filesystem::path& path) const {
     return std::unexpected(info.error());
   }
   return std::move(*opened);
+}
+
+StatusSender RealDirectoryTree::status(const std::filesystem::path& path,
+                                       const OpenContext& context) const {
+  return stdexec::just() | stdexec::then([this, path, context] {
+           return status_sync(path, context);
+         });
+}
+
+ListSender RealDirectoryTree::ls(const std::filesystem::path& path,
+                                 const OpenContext& context) const {
+  return stdexec::just() | stdexec::then([this, path, context] {
+           return ls_sync(path, context);
+         });
 }
 
 OpenSender RealDirectoryTree::open(const std::filesystem::path& path,

@@ -158,10 +158,14 @@ if(BUILD_TESTING)
     endif()
   endfunction()
 
+  # Test doubles shared between test files, compiled once.
+  add_library(makebelieve_testsupport STATIC testsupport.cpp testsupportutil.cpp)
+  target_link_libraries(makebelieve_testsupport PUBLIC makebelieve_core GTest::gtest)
+
   function(makebelieve_add_test name)
     add_executable(${name}_test ${name}.t.cpp)
     target_link_libraries(${name}_test PRIVATE
-      makebelieve_core
+      makebelieve_testsupport
       GTest::gtest_main
     )
     makebelieve_discover_tests(${name}_test)

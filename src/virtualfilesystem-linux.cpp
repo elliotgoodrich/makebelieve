@@ -6,6 +6,7 @@
 #include "filesystemutil.hpp"
 #include "iocontext.hpp"
 #include "processinfo.hpp"
+#include "senderutil.hpp"
 #include "tracer.hpp"
 
 #include <fuse_lowlevel.h>
@@ -18,6 +19,7 @@
 #include <cassert>
 #include <cerrno>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -708,23 +710,56 @@ class VirtualFileSystem::Impl {
     out->st_mtim = time;
     out->st_ctim = time;
   }
-  // The attributes of @a relative as the tree has it, and in @a file, what it
-  // is if a file.
-  int attributes(fuse_req_t req,
-                 const std::filesystem::path& relative,
-                 struct stat* out,
-                 std::optional<FileInfo>* file = nullptr) {
-    std::memset(out, 0, sizeof(*out));
+  // Who @a req looks on behalf of. The notifier's own requests are nobody's,
+  // so never wait: they are told what is there now, whatever that is.
+  OpenContext context_of(fuse_req_t req) const {
+    return is_self_request(req) ? OpenContext{} : requester(req);
+  }
+
+  // Calls @a answer(req, error, attributes, file) with the attributes of
+  // @a relative for @a req once the tree says what is there - with, in
+  // @a file, what it is if a file, and a negated errno if anything is wrong.
+  template <std::invocable<fuse_req_t,
+                           int,
+                           struct stat&,
+                           const std::optional<FileInfo>&> Answer>
+  void with_attributes(fuse_req_t req,
+                       std::filesystem::path relative,
+                       Answer answer) {
     const Pretence pretence =
         is_self_request(req) ? pretence_for(relative) : Pretence::none;
     if (pretence == Pretence::absent) {
-      return -ENOENT;
+      struct stat none {};
+      answer(req, -ENOENT, none, std::optional<FileInfo>());
+      return;
     }
-
     // A build looking something up depends on what it finds, or that it
     // finds nothing - but not on what we make up for our own requests.
-    const std::expected<EntryInfo, std::error_code> status = m_tree.status(
-        relative, pretence == Pretence::none ? requester(req) : OpenContext{});
+    StatusSender status = m_tree.status(
+        relative, pretence == Pretence::none ? context_of(req) : OpenContext{});
+    answer_with(
+        req, std::move(status),
+        [this, relative = std::move(relative), pretence,
+         answer = std::move(answer)](
+            fuse_req_t ready,
+            const std::expected<EntryInfo, std::error_code>& found) mutable {
+          struct stat value {};
+          std::optional<FileInfo> file;
+          const int error =
+              attributes_of(relative, pretence, found, &value, &file);
+          answer(ready, error, value, file);
+        });
+  }
+
+  // The attributes of @a relative, given that the tree says @a status of it
+  // and the notifier is pretending @a pretence about it, in @a out and, in
+  // @a file, what it is if a file. Returns 0, or a negated errno.
+  int attributes_of(const std::filesystem::path& relative,
+                    Pretence pretence,
+                    const std::expected<EntryInfo, std::error_code>& status,
+                    struct stat* out,
+                    std::optional<FileInfo>* file) {
+    std::memset(out, 0, sizeof(*out));
     if (!status.has_value()) {
       // Made up only while the path really is gone. One recreated since its
       // removal was queued shares the kernel's inode with it, so made-up
@@ -748,9 +783,7 @@ class VirtualFileSystem::Impl {
     remember(relative, std::holds_alternative<DirectoryInfo>(*status));
     if (const auto* info = std::get_if<FileInfo>(&*status)) {
       file_attributes(*info, out);
-      if (file != nullptr) {
-        *file = *info;
-      }
+      *file = *info;
       return 0;
     }
 
@@ -764,24 +797,30 @@ class VirtualFileSystem::Impl {
     return 0;
   }
 
+  // Replies to @a req with the entry @a name, once the tree says what it is:
+  // by fuse_reply_create() given @a fi, otherwise fuse_reply_entry().
   void entry(fuse_req_t req,
              const std::filesystem::path& name,
-             fuse_file_info* fi = nullptr) {
-    fuse_entry_param value{};
-    std::optional<FileInfo> file;
-    const int error = attributes(req, name, &value.attr, &file);
-    if (error) {
-      fuse_reply_err(req, -error);
-      return;
-    }
-    value.ino = inode(name, file);
-    value.generation = 1;
-    value.attr.st_ino = value.ino;
-    const int replied =
-        fi ? fuse_reply_create(req, &value, fi) : fuse_reply_entry(req, &value);
-    if (replied != 0) {
-      forget_inode(value.ino, 1);
-    }
+             std::optional<fuse_file_info> fi = std::nullopt) {
+    with_attributes(
+        req, name,
+        [this, name, fi](fuse_req_t ready, int error, struct stat& attributes,
+                         const std::optional<FileInfo>& file) mutable {
+          if (error) {
+            fuse_reply_err(ready, -error);
+            return;
+          }
+          fuse_entry_param value{};
+          value.attr = attributes;
+          value.ino = inode(name, file);
+          value.generation = 1;
+          value.attr.st_ino = value.ino;
+          const int replied = fi ? fuse_reply_create(ready, &value, &*fi)
+                                 : fuse_reply_entry(ready, &value);
+          if (replied != 0) {
+            forget_inode(value.ino, 1);
+          }
+        });
   }
   void lookup(fuse_req_t req, fuse_ino_t parent, const char* name) {
     entry(req, path(parent) / name);
@@ -789,7 +828,6 @@ class VirtualFileSystem::Impl {
   // The version of the file an inode or handle is fixed to, if it is, or
   // otherwise the tree as it is now.
   void getattr(fuse_req_t req, fuse_ino_t ino, fuse_file_info* handle) {
-    struct stat value {};
     std::optional<FileInfo> fixed;
     if (handle && handle->fh) {
       if (const std::shared_ptr<const OpenedFile> file =
@@ -809,26 +847,31 @@ class VirtualFileSystem::Impl {
       }
     }
     if (fixed) {
+      struct stat value {};
       file_attributes(*fixed, &value);
       value.st_ino = ino;
       fuse_reply_attr(req, &value, 0);
       return;
     }
-    const auto name =
-        handle && handle->fh ? file_handle(handle->fh).path : path(ino);
-    const int error = attributes(req, name, &value);
-    value.st_ino = ino;
-    if (error) {
-      fuse_reply_err(req, -error);
-    } else {
-      fuse_reply_attr(req, &value, 0);
-    }
+    with_attributes(
+        req, handle && handle->fh ? file_handle(handle->fh).path : path(ino),
+        [ino](fuse_req_t ready, int error, struct stat& value,
+              const std::optional<FileInfo>& /*file*/) {
+          value.st_ino = ino;
+          if (error) {
+            fuse_reply_err(ready, -error);
+          } else {
+            fuse_reply_attr(ready, &value, 0);
+          }
+        });
   }
 
   // The kernel request survives the dispatch callback. Its owner unregisters
   // interrupts before replying, and guarantees a reply even on cancellation or
   // an exception in the coroutine. No pointers to callback arguments escape.
   struct Request {
+    // Guards req between a reply taking it and a watch() coming late.
+    std::mutex mutex;
     fuse_req_t req;
     stdexec::inplace_stop_source stop;
     // Keep the first cancellation cause: shutdown and a kernel interrupt can
@@ -843,9 +886,21 @@ class VirtualFileSystem::Impl {
       Request* self;
       void operator()() const noexcept { self->cancel(ECANCELED); }
     };
-    stdexec::inplace_stop_callback<Stop> shutdown;
+    std::optional<stdexec::inplace_stop_callback<Stop>> shutdown;
+    // Watched for a kernel interrupt or a stop of @a token from the start.
     Request(fuse_req_t request, stdexec::inplace_stop_token token)
-        : req(request), shutdown(token, Stop{this}) {
+        : req(request) {
+      watch(token);
+    }
+    // Watched only once watch() is called, if not replied to by then: an
+    // interrupt or stop that came first is seen then.
+    explicit Request(fuse_req_t request) : req(request) {}
+    void watch(stdexec::inplace_stop_token token) {
+      const std::lock_guard lock(mutex);
+      if (!req) {
+        return;
+      }
+      shutdown.emplace(token, Stop{this});
       fuse_req_interrupt_func(
           req,
           [](fuse_req_t, void* ptr) {
@@ -867,10 +922,55 @@ class VirtualFileSystem::Impl {
       fuse_reply_err(request, error);
     }
     fuse_req_t take() {
-      fuse_req_interrupt_func(req, nullptr, nullptr);
+      const std::lock_guard lock(mutex);
+      if (req) {
+        fuse_req_interrupt_func(req, nullptr, nullptr);
+      }
       return std::exchange(req, nullptr);
     }
   };
+
+  // Replies to @a req by @a answer(req, value) with the value @a sender
+  // completes with: at once, on this thread, if it completes as it starts,
+  // and otherwise from a file I/O thread - holding no thread while it waits,
+  // and cancelled by an interrupt or unmount, as an open is.
+  template <std::move_constructible T,
+            std::invocable<fuse_req_t, const std::expected<T, std::error_code>&>
+                Answer>
+  void answer_with(fuse_req_t req, FileSender<T> sender, Answer answer) {
+    auto request = std::make_shared<Request>(req);
+    // Ownership has passed to Request: errors below must not trigger a second
+    // reply.
+    try {
+      SenderUtil::start_eagerly(
+          std::move(sender), request->stop.get_token(),
+          m_file_io.get_scheduler(), m_requests.get_token(),
+          [request, answer = std::move(answer)](
+              FileOutcome<T> outcome, bool /*at_once*/) mutable noexcept {
+            if (!outcome) {
+              return;  // Request's destructor replies that it was cancelled
+            }
+            fuse_req_t ready = request->take();
+            if (!ready) {
+              return;
+            }
+            // Answered as at once, its errors included.
+            try {
+              answer(ready, *outcome);
+            } catch (const std::bad_alloc&) {
+              fuse_reply_err(ready, ENOMEM);
+            } catch (const std::system_error& e) {
+              fuse_reply_err(ready, to_errno(e.code()));
+            } catch (...) {
+              fuse_reply_err(ready, EIO);
+            }
+          });
+    } catch (...) {
+      return;  // The final request owner supplies a failure reply.
+    }
+    // Only now, so an answer given at once costs no interrupt registration.
+    request->watch(m_request_stop.get_token());
+  }
   // Opens @a ino, named @a name, to be read: waits for the tree to settle the
   // file, takes the version of it this inode serves, and replies once that
   // version has been announced.
@@ -1018,10 +1118,24 @@ class VirtualFileSystem::Impl {
     }
   }
   using Directory = FileHandle;
+  // The listing is taken here, once the tree gives it, and read back by
+  // readdir().
   void opendir(fuse_req_t req, fuse_ino_t ino, fuse_file_info* fi) {
-    const auto name = path(ino);
+    std::filesystem::path name = path(ino);
     // A build depends on the entries of a directory it lists.
-    auto entries = m_tree.ls(name, requester(req));
+    ListSender listing = m_tree.ls(name, context_of(req));
+    answer_with(
+        req, std::move(listing),
+        [this, name = std::move(name), info = *fi](
+            fuse_req_t ready,
+            const std::expected<std::vector<TreeEntry>, std::error_code>&
+                entries) mutable { list(ready, name, entries, &info); });
+  }
+  void list(
+      fuse_req_t req,
+      const std::filesystem::path& name,
+      const std::expected<std::vector<TreeEntry>, std::error_code>& entries,
+      fuse_file_info* fi) {
     if (!entries) {
       fuse_reply_err(req, to_errno(entries.error()));
       return;
@@ -1077,7 +1191,7 @@ class VirtualFileSystem::Impl {
       return;
     }
     fi->direct_io = 1;
-    entry(req, relative, fi);
+    entry(req, relative, *fi);
   }
   void mknod(fuse_req_t req,
              fuse_ino_t parent,
@@ -1345,8 +1459,9 @@ class VirtualFileSystem::Impl {
   // Every changed path is announced, whether or not the kernel has seen it: a
   // watch on its directory reports changes to children nothing has looked up.
   void announce(const std::filesystem::path& path, ChangeKind kind) {
+    // Nobody's look, so told what is there now, never made to wait.
     const std::expected<EntryInfo, std::error_code> status =
-        m_tree.status(path);
+        DirectoryTreeUtil::status(m_tree, path);
     if (!status.has_value()) {
       announce_removal(path);
     } else if (kind == ChangeKind::added) {
@@ -1393,7 +1508,7 @@ class VirtualFileSystem::Impl {
     // name, and something whose parent went too is covered by that parent's
     // own removal.
     if (!is_directory.has_value() ||
-        !m_tree.status(path.parent_path()).has_value()) {
+        !DirectoryTreeUtil::status(m_tree, path.parent_path()).has_value()) {
       return;
     }
 

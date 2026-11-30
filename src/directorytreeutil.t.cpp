@@ -66,15 +66,17 @@ TEST_F(DirectoryTreeUtil, MissingFromOneTreeIsNotEqual) {
 TEST_F(DirectoryTreeUtil, DiffSeesBytesBeyondTheSizeReportedByStatus) {
   // Model a file that grows from one byte to two between status and read.
   class GrowingTree : public makebelieve::InMemoryDirectoryTree {
-    std::expected<makebelieve::EntryInfo, std::error_code> status(
+    makebelieve::StatusSender status(
         const std::filesystem::path& path,
-        const makebelieve::OpenContext& /*context*/ = {}) const override {
-      std::expected<makebelieve::EntryInfo, std::error_code> info =
-          InMemoryDirectoryTree::status(path);
-      if (info && path == "file") {
-        std::get<makebelieve::FileInfo>(*info).size = 1;
-      }
-      return info;
+        const makebelieve::OpenContext& context = {}) const override {
+      return InMemoryDirectoryTree::status(path, context) |
+             stdexec::then([path](std::expected<makebelieve::EntryInfo,
+                                                std::error_code> info) {
+               if (info && path == "file") {
+                 std::get<makebelieve::FileInfo>(*info).size = 1;
+               }
+               return info;
+             });
     }
   } growing;
   growing.write_file("file", "ab");

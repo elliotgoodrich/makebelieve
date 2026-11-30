@@ -187,6 +187,10 @@ using FileSender = exec::any_sender<exec::any_receiver<
 using OpenSender = FileSender<std::shared_ptr<const OpenedFile>>;
 /// An asynchronous read yielding file bytes or an error.
 using ReadSender = FileSender<std::string>;
+/// An asynchronous look at an entry, yielding what it is or an error.
+using StatusSender = FileSender<EntryInfo>;
+/// An asynchronous listing of a directory, yielding its entries or an error.
+using ListSender = FileSender<std::vector<TreeEntry>>;
 
 /// A handle to the file that was opened. If another file replaces it at the
 /// same path, stat() and read() still refer to the original file. Its contents
@@ -208,26 +212,35 @@ class DirectoryTree {
  public:
   virtual ~DirectoryTree() = default;
 
-  /// Returns entry at @a path, or an error_code when it is missing,
-  /// unreachable, or escapes the root.
+  /// The entry at @a path, or an error_code when it is missing, unreachable,
+  /// or escapes the root.
   ///
   /// @a context identifies the requester, as for open(). A tree that depends
   /// on who looks at what, as a `BuildDirectoryTree` does, takes a look on
   /// behalf of a requester as one of what that requester depends on, which
-  /// may read `/proc` to find out who it is - so call it for a requester
-  /// holding no lock. A look on nobody's behalf, such as one a tree or a
-  /// mount makes for its own ends, passes no requester.
-  [[nodiscard]] virtual std::expected<EntryInfo, std::error_code> status(
+  /// may read `/proc` to find out who it is - so start it for a requester
+  /// holding no lock. A tree may also make a requester's look wait until what
+  /// is there is ready to be seen, as it may an open; it holds no thread
+  /// meanwhile, and cancellation comes from the receiver's stop token.
+  ///
+  /// A look on nobody's behalf, such as one a tree or a mount makes for its
+  /// own ends, passes no requester. It never waits: it completes before
+  /// start() returns, with what is there now. So it is safe to make from
+  /// anywhere, even while something it might otherwise wait for waits on the
+  /// caller.
+  ///
+  /// Completion follows the @link FileSender threading contract.
+  [[nodiscard]] virtual StatusSender status(
       const std::filesystem::path& path,
       const OpenContext& context = {}) const = 0;
 
-  /// Returns the children of @a path, or an error_code when it cannot be
-  /// listed. An existing but empty directory yields an empty vector.
-  /// @a context is as for status(): a listing for a requester depends on the
-  /// directory's entries.
-  [[nodiscard]] virtual std::expected<std::vector<TreeEntry>, std::error_code>
-  ls(const std::filesystem::path& path,
-     const OpenContext& context = {}) const = 0;
+  /// The children of @a path, or an error_code when it cannot be listed. An
+  /// existing but empty directory yields an empty vector, in no particular
+  /// order. @a context is as for status(): a listing for a requester depends
+  /// on the directory's entries, and may wait as a look may.
+  [[nodiscard]] virtual ListSender ls(
+      const std::filesystem::path& path,
+      const OpenContext& context = {}) const = 0;
 
   /// Opens @a path and retains its file identity for the life of the handle.
   /// Returns `is_a_directory` for a directory. @a context identifies the

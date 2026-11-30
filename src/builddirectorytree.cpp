@@ -69,7 +69,7 @@ void ensure_parent_directories(InMemoryDirectoryTree& tree,
   std::filesystem::path directory;
   for (const std::filesystem::path& part : output.parent_path()) {
     directory /= part;
-    if (!tree.status(directory).has_value()) {
+    if (!tree.status_sync(directory).has_value()) {
       tree.make_directory(directory);
     }
   }
@@ -79,13 +79,13 @@ void ensure_parent_directories(InMemoryDirectoryTree& tree,
 // leaves empty, undoing ensure_parent_directories().
 void remove_with_empty_parents(InMemoryDirectoryTree& tree,
                                const std::filesystem::path& output) {
-  if (!tree.status(output).has_value()) {
+  if (!tree.status_sync(output).has_value()) {
     return;
   }
   tree.remove(output);
   for (std::filesystem::path directory = output.parent_path();
        !directory.empty(); directory = directory.parent_path()) {
-    const auto children = tree.ls(directory);
+    const auto children = tree.ls_sync(directory);
     if (!children.has_value() || !children->empty()) {
       return;
     }
@@ -348,7 +348,7 @@ void for_each_file(const DirectoryTree& source,
   while (!pending.empty()) {
     const std::filesystem::path listed = std::move(pending.back());
     pending.pop_back();
-    const auto entries = source.ls(listed);
+    const auto entries = DirectoryTreeUtil::ls(source, listed);
     if (!entries.has_value()) {
       continue;
     }
@@ -666,6 +666,16 @@ class BuildDirectoryTree::Impl {
   // or empty if it was accepted.
   std::string m_manifest_problems;
 
+  // Each directory looks beneath which wait for an output, as hold_lookups()
+  // made them. Guarded by m_holds_mutex, which is its own concern and never
+  // held with another lock.
+  struct Hold {
+    std::filesystem::path directory;
+    std::filesystem::path output;
+  };
+  std::mutex m_holds_mutex;
+  std::list<Hold> m_holds;
+
   // Every build under way. Destruction requests a stop through it, telling
   // those builds their results are no longer wanted, then joins it, so none
   // completes into a tree that is gone.
@@ -703,7 +713,8 @@ class BuildDirectoryTree::Impl {
           m_own_workers.emplace(1).get_scheduler());
     }
     // Only at the start: one removed later is no more than an edit to it.
-    if (const auto manifest = m_source.status(k_manifest_name);
+    if (const auto manifest =
+            DirectoryTreeUtil::status(m_source, k_manifest_name);
         !manifest.has_value() &&
         manifest.error() == std::errc::no_such_file_or_directory) {
       throw std::runtime_error(std::format(
@@ -759,18 +770,80 @@ class BuildDirectoryTree::Impl {
   Impl(Impl&&) = delete;
   Impl& operator=(Impl&&) = delete;
 
-  [[nodiscard]] std::expected<EntryInfo, std::error_code> status(
+  [[nodiscard]] std::expected<EntryInfo, std::error_code> status_sync(
       const std::filesystem::path& path,
       const OpenContext& context) {
     record_look(path, context, false);
-    return m_structure.status(path);
+    return m_structure.status_sync(path);
   }
 
-  [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls(
+  [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls_sync(
       const std::filesystem::path& path,
       const OpenContext& context) {
     record_look(path, context, true);
-    return m_structure.ls(path);
+    return m_structure.ls_sync(path);
+  }
+
+  // status_sync() once the holds @a path lies beneath let a look through, as
+  // BuildDirectoryTreeTestUtil::hold_lookups() describes - at once for nobody's
+  // look.
+  [[nodiscard]] StatusSender status(const std::filesystem::path& path,
+                                    const OpenContext& context) {
+    std::vector<std::filesystem::path> outputs;
+    if (context.requester_pid != 0) {
+      outputs = held_outputs(path, false);
+    }
+    if (outputs.empty()) {
+      return stdexec::just() | stdexec::then([this, path, context] {
+               return status_sync(path, context);
+             });
+    }
+    // Inline, as for open(): its continuations run wherever the coordinator
+    // completes them.
+    return stdexec::write_env(status_after(std::move(outputs), path, context),
+                              stdexec::prop{stdexec::get_start_scheduler,
+                                            stdexec::inline_scheduler{}});
+  }
+
+  // As status(), for ls_sync().
+  [[nodiscard]] ListSender ls(const std::filesystem::path& path,
+                              const OpenContext& context) {
+    std::vector<std::filesystem::path> outputs;
+    if (context.requester_pid != 0) {
+      outputs = held_outputs(path, true);
+    }
+    if (outputs.empty()) {
+      return stdexec::just() | stdexec::then([this, path, context] {
+               return ls_sync(path, context);
+             });
+    }
+    return stdexec::write_env(ls_after(std::move(outputs), path, context),
+                              stdexec::prop{stdexec::get_start_scheduler,
+                                            stdexec::inline_scheduler{}});
+  }
+
+  exec::task<std::expected<EntryInfo, std::error_code>> status_after(
+      std::vector<std::filesystem::path> outputs,
+      std::filesystem::path path,
+      OpenContext context) {
+    if (const std::expected<void, std::error_code> held =
+            co_await wait_for_holds(std::move(outputs), context);
+        !held.has_value()) {
+      co_return std::unexpected(held.error());
+    }
+    co_return status_sync(path, context);
+  }
+
+  exec::task<std::expected<std::vector<TreeEntry>, std::error_code>> ls_after(
+      std::vector<std::filesystem::path> outputs,
+      std::filesystem::path path,
+      OpenContext context) {
+    if (const std::expected<void, std::error_code> held =
+            co_await wait_for_holds(std::move(outputs), context);
+        !held.has_value()) {
+      co_return std::unexpected(held.error());
+    }
+    co_return ls_sync(path, context);
   }
 
   // Records, against the build whose command @a context says asked, that it
@@ -870,20 +943,47 @@ class BuildDirectoryTree::Impl {
     if (context.requester_pid != 0 && is_declared(output)) {
       // Unlocked: it may read /proc.
       requester = m_coordinator->resolve(context.requester_pid);
-      if (requester.has_value()) {
-        record_read(*requester, output);
-      }
+    }
+    co_return co_await build_as(output, std::move(requester),
+                                context.trace_lane);
+  }
+
+  // As build_now, for a request already found to come from the build of
+  // @a requester, or from none.
+  [[nodiscard]] exec::task<std::error_code> build_as(
+      std::filesystem::path output,
+      std::optional<std::filesystem::path> requester,
+      std::optional<TraceLane> lane) {
+    if (requester.has_value() && is_declared(output)) {
+      record_read(*requester, output);
     }
     // Read all the same, so whatever read it rebuilds once it is resolved.
     if (is_conflicting(output)) {
       co_return std::make_error_code(std::errc::io_error);
     }
-    const BuildCoordinator::AttemptPtr target =
-        bring_up_to_date(output, context.trace_lane);
+    const BuildCoordinator::AttemptPtr target = bring_up_to_date(output, lane);
     if (target == nullptr) {
       co_return std::error_code{};
     }
     co_return co_await m_coordinator->wait_as(target, requester);
+  }
+
+  // Makes looks beneath @a directory wait for @a output, as
+  // BuildDirectoryTreeTestUtil::hold_lookups() describes.
+  [[nodiscard]] Subscription hold_lookups(
+      const std::filesystem::path& directory,
+      const std::filesystem::path& output) {
+    std::list<Hold>::iterator ours;
+    {
+      const std::lock_guard lock(m_holds_mutex);
+      ours = m_holds.insert(m_holds.end(),
+                            Hold{.directory = directory_key(directory),
+                                 .output = directory_key(output)});
+    }
+    return Subscription([this, ours] {
+      const std::lock_guard lock(m_holds_mutex);
+      m_holds.erase(ours);
+    });
   }
 
   exec::task<std::expected<std::shared_ptr<const OpenedFile>, std::error_code>>
@@ -892,6 +992,16 @@ class BuildDirectoryTree::Impl {
         stop.stop_requested()) {
       co_return std::unexpected(
           std::make_error_code(std::errc::operation_canceled));
+    }
+    // Beneath a hold, the file may not be there - or not be what it will be -
+    // until its output is.
+    if (std::vector<std::filesystem::path> outputs = held_outputs(path, false);
+        !outputs.empty()) {
+      if (const std::expected<void, std::error_code> held =
+              co_await wait_for_holds(std::move(outputs), context);
+          !held.has_value()) {
+        co_return std::unexpected(held.error());
+      }
     }
     if (const auto error = co_await build_now(path, context)) {
       co_return std::unexpected(error);
@@ -1175,6 +1285,94 @@ class BuildDirectoryTree::Impl {
     }
     *copied = std::move(*opened);
     co_return BuildOutput{.inputs = {as_input(source)}};
+  }
+
+  // @a path as a hold keys it: normalized, without a trailing separator.
+  [[nodiscard]] static std::filesystem::path directory_key(
+      const std::filesystem::path& path) {
+    std::filesystem::path key =
+        DirectoryTreeUtil::normalize(path).value_or(path.lexically_normal());
+    if (!key.has_filename() && key.has_relative_path()) {
+      key = key.parent_path();
+    }
+    return key;
+  }
+
+  // The outputs of the holds that a look at @a path - or, if @a listing, a
+  // listing of it - lies beneath, outermost first, leaving out each that is
+  // up to date, and so nothing to wait for.
+  [[nodiscard]] std::vector<std::filesystem::path> held_outputs(
+      const std::filesystem::path& path,
+      bool listing) {
+    std::vector<std::pair<std::size_t, std::filesystem::path>> held;
+    {
+      const std::lock_guard lock(m_holds_mutex);
+      if (m_holds.empty()) {
+        return {};
+      }
+    }
+    const std::optional<std::filesystem::path> normal =
+        DirectoryTreeUtil::normalize(path);
+    if (!normal.has_value()) {
+      return {};
+    }
+    {
+      const std::lock_guard lock(m_holds_mutex);
+      for (const Hold& hold : m_holds) {
+        if (DirectoryTreeUtil::is_within(*normal, hold.directory) ||
+            (listing && *normal == hold.directory)) {
+          held.emplace_back(
+              std::distance(hold.directory.begin(), hold.directory.end()),
+              hold.output);
+        }
+      }
+    }
+    std::ranges::stable_sort(held, {}, &decltype(held)::value_type::first);
+    std::vector<std::filesystem::path> outputs;
+    const std::lock_guard lock(m_mutex);
+    for (auto& [depth, output] : held) {
+      if (awaits_build(output)) {
+        outputs.push_back(std::move(output));
+      }
+    }
+    return outputs;
+  }
+
+  // Whether an open of @a output would wait, or fail, rather than serve what
+  // is there: it is claimed by more than one rule, or built by a command and
+  // stale or building.
+  // @pre m_mutex is held.
+  [[nodiscard]] bool awaits_build(const std::filesystem::path& output) const {
+    if (m_conflicts.contains(output)) {
+      return true;
+    }
+    const auto command = m_commands.find(output);
+    return command != m_commands.end() &&
+           command->second.action != Manifest::Action::Status &&
+           (m_stale.contains(output) || m_in_flight.contains(output));
+  }
+
+  // Brings each of @a outputs up to date in turn, as an open of it for
+  // @a context would, and fails as the first that fails does - except for the
+  // output whose own build asks, which would only be waiting on itself.
+  exec::task<std::expected<void, std::error_code>> wait_for_holds(
+      std::vector<std::filesystem::path> outputs,
+      OpenContext context) {
+    std::optional<std::filesystem::path> requester;
+    if (context.requester_pid != 0) {
+      // Unlocked: it may read /proc.
+      requester = m_coordinator->resolve(context.requester_pid);
+    }
+    for (std::filesystem::path& output : outputs) {
+      if (requester == output) {
+        continue;
+      }
+      if (const std::error_code error = co_await build_as(
+              std::move(output), requester, context.trace_lane)) {
+        co_return std::unexpected(error);
+      }
+    }
+    co_return std::expected<void, std::error_code>{};
   }
 
   // Whether @a output is a path the manifest declares, whether one rule
@@ -1879,7 +2077,7 @@ class BuildDirectoryTree::Impl {
       const std::filesystem::path& path,
       bool listed) const {
     const std::expected<EntryInfo, std::error_code> info =
-        m_source.status(path);
+        DirectoryTreeUtil::status(m_source, path);
     if (info.has_value()) {
       if (const auto* const file = std::get_if<FileInfo>(&*info)) {
         return BuildCache::Input{.path = path,
@@ -1887,7 +2085,8 @@ class BuildDirectoryTree::Impl {
                                  .mtime = BuildCache::raw_mtime(file->mtime),
                                  .size = static_cast<std::int64_t>(file->size)};
       }
-      return listed ? stamp_listing_or_missing(path, m_source.ls(path))
+      return listed ? stamp_listing_or_missing(
+                          path, DirectoryTreeUtil::ls(m_source, path))
                     : stamp_directory(path);
     }
     return stamp_listing_or_missing(path, std::unexpected(info.error()));
@@ -1907,13 +2106,14 @@ class BuildDirectoryTree::Impl {
       return std::nullopt;
     }
     const std::expected<EntryInfo, std::error_code> info =
-        m_structure.status(*output);
+        m_structure.status_sync(*output);
     if (!info.has_value()) {
       return stamp_listing_or_missing(input, std::unexpected(info.error()));
     }
     if (std::holds_alternative<DirectoryInfo>(*info)) {
-      return listed ? stamp_listing_or_missing(input, m_structure.ls(*output))
-                    : stamp_directory(input);
+      return listed
+                 ? stamp_listing_or_missing(input, m_structure.ls_sync(*output))
+                 : stamp_directory(input);
     }
     if (hash == nullptr) {
       return std::nullopt;
@@ -2445,8 +2645,8 @@ class BuildDirectoryTree::Impl {
         for (const std::filesystem::path& output : *outputs) {
           for (std::filesystem::path directory = output.parent_path();
                !directory.empty(); directory = directory.parent_path()) {
-            directories.try_emplace(directory,
-                                    m_structure.status(directory).has_value());
+            directories.try_emplace(
+                directory, m_structure.status_sync(directory).has_value());
           }
         }
       }
@@ -2479,7 +2679,7 @@ class BuildDirectoryTree::Impl {
         }
       }
       std::erase_if(directories, [&](const auto& directory) {
-        return m_structure.status(directory.first).has_value() ==
+        return m_structure.status_sync(directory.first).has_value() ==
                directory.second;
       });
     }
@@ -2642,16 +2842,33 @@ void BuildDirectoryTreeTestUtil::before_next_publish(
   g_before_publish = std::move(hook);
 }
 
-std::expected<EntryInfo, std::error_code> BuildDirectoryTree::status(
-    const std::filesystem::path& path,
-    const OpenContext& context) const {
+StatusSender BuildDirectoryTree::status(const std::filesystem::path& path,
+                                        const OpenContext& context) const {
   return m_impl->status(path, context);
 }
 
-std::expected<std::vector<TreeEntry>, std::error_code> BuildDirectoryTree::ls(
+ListSender BuildDirectoryTree::ls(const std::filesystem::path& path,
+                                  const OpenContext& context) const {
+  return m_impl->ls(path, context);
+}
+
+std::expected<EntryInfo, std::error_code> BuildDirectoryTree::status_sync(
     const std::filesystem::path& path,
     const OpenContext& context) const {
-  return m_impl->ls(path, context);
+  return m_impl->status_sync(path, context);
+}
+
+std::expected<std::vector<TreeEntry>, std::error_code>
+BuildDirectoryTree::ls_sync(const std::filesystem::path& path,
+                            const OpenContext& context) const {
+  return m_impl->ls_sync(path, context);
+}
+
+Subscription BuildDirectoryTreeTestUtil::hold_lookups(
+    const BuildDirectoryTree& tree,
+    const std::filesystem::path& directory,
+    const std::filesystem::path& output) {
+  return tree.m_impl->hold_lookups(directory, output);
 }
 
 void BuildDirectoryTree::materialize_all() const {

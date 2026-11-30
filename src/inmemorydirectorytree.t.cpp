@@ -107,12 +107,12 @@ TEST_P(EscapingPath, IsRejectedByEveryOperation) {
   const EscapeCase& c = GetParam();
 
   const std::expected<makebelieve::EntryInfo, std::error_code> status =
-      tree().status(c.input);
+      tree().status_sync(c.input);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), std::errc::no_such_file_or_directory);
 
   const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      listing = tree().ls(c.input);
+      listing = tree().ls_sync(c.input);
   ASSERT_FALSE(listing.has_value());
   EXPECT_EQ(listing.error(), std::errc::no_such_file_or_directory);
 
@@ -160,7 +160,7 @@ class StatusEntry : public InMemoryDirectoryTree,
 TEST_P(StatusEntry, MatchesExpectation) {
   const StatusCase& c = GetParam();
   const std::expected<makebelieve::EntryInfo, std::error_code> result =
-      tree().status(c.input);
+      tree().status_sync(c.input);
 
   if (c.expected == Kind::Error) {
     ASSERT_FALSE(result.has_value());
@@ -221,7 +221,7 @@ class LsListing : public InMemoryDirectoryTree,
 TEST_P(LsListing, MatchesExpectation) {
   const LsCase& c = GetParam();
   const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      result = tree().ls(c.input);
+      result = tree().ls_sync(c.input);
 
   if (!c.expected.has_value()) {
     ASSERT_FALSE(result.has_value());
@@ -382,7 +382,7 @@ TEST_F(InMemoryDirectoryTreeChanges, WriteFileCreatesANewFile) {
   tree().write_file("new.txt", "content");
 
   const std::expected<makebelieve::EntryInfo, std::error_code> status =
-      tree().status("new.txt");
+      tree().status_sync("new.txt");
   ASSERT_TRUE(status.has_value());
   expect_file(*status, 7);
   EXPECT_EQ(makebelieve::DirectoryTreeUtil::read(tree(), "new.txt", 0, 7),
@@ -409,7 +409,7 @@ TEST_F(InMemoryDirectoryTreeChanges, MakeDirectoryAddsAnEmptyDirectory) {
   tree().make_directory("sub/new_dir");
 
   const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      listing = tree().ls("sub/new_dir");
+      listing = tree().ls_sync("sub/new_dir");
   ASSERT_TRUE(listing.has_value());
   EXPECT_TRUE(listing->empty());
 
@@ -421,7 +421,7 @@ TEST_F(InMemoryDirectoryTreeChanges, MakeDirectoryAddsAnEmptyDirectory) {
 TEST_F(InMemoryDirectoryTreeChanges, RemoveDeletesAFile) {
   tree().remove("hello.txt");
 
-  EXPECT_EQ(tree().status("hello.txt").error(),
+  EXPECT_EQ(tree().status_sync("hello.txt").error(),
             std::errc::no_such_file_or_directory);
 
   ASSERT_EQ(diffs().size(), 1u);
@@ -432,10 +432,11 @@ TEST_F(InMemoryDirectoryTreeChanges, RemoveDeletesAFile) {
 TEST_F(InMemoryDirectoryTreeChanges, RemoveDeletesADirectoryAndItsContents) {
   tree().remove("sub");
 
-  EXPECT_EQ(tree().status("sub").error(), std::errc::no_such_file_or_directory);
-  EXPECT_EQ(tree().status("sub/nested.txt").error(),
+  EXPECT_EQ(tree().status_sync("sub").error(),
             std::errc::no_such_file_or_directory);
-  EXPECT_EQ(tree().status("sub/deeper").error(),
+  EXPECT_EQ(tree().status_sync("sub/nested.txt").error(),
+            std::errc::no_such_file_or_directory);
+  EXPECT_EQ(tree().status_sync("sub/deeper").error(),
             std::errc::no_such_file_or_directory);
 
   ASSERT_EQ(diffs().size(), 1u);
@@ -447,13 +448,13 @@ TEST_F(InMemoryDirectoryTreeChanges, RemoveDeletesADirectoryAndItsContents) {
 
 TEST_F(InMemoryDirectoryTreeChanges, SetMtimeUpdatesOnlyTheMtime) {
   const auto original =
-      std::get<makebelieve::FileInfo>(*tree().status("hello.txt")).mtime;
+      std::get<makebelieve::FileInfo>(*tree().status_sync("hello.txt")).mtime;
   const auto updated = original + std::chrono::hours(1);
 
   tree().set_mtime("hello.txt", updated);
 
   const std::expected<makebelieve::EntryInfo, std::error_code> status =
-      tree().status("hello.txt");
+      tree().status_sync("hello.txt");
   ASSERT_TRUE(status.has_value());
   EXPECT_EQ(std::get<makebelieve::FileInfo>(*status).mtime, updated);
   EXPECT_EQ(makebelieve::DirectoryTreeUtil::read(tree(), "hello.txt", 0, 11),
@@ -471,7 +472,7 @@ TEST_F(InMemoryDirectoryTreeChanges, SetMtimeOfADirectoryIsNoChange) {
   tree().set_mtime("sub", updated);
 
   const std::expected<makebelieve::EntryInfo, std::error_code> status =
-      tree().status("");
+      tree().status_sync("");
   ASSERT_TRUE(status.has_value());
   EXPECT_EQ(std::get<makebelieve::DirectoryInfo>(*status).mtime, updated);
 
@@ -572,9 +573,9 @@ TEST_F(InMemoryDirectoryTree, ConcurrentReadersAndWritersStayConsistent) {
     for (int r = 0; r < k_writers; ++r) {
       threads.emplace_back([this] {
         for (int i = 0; i < k_writes_per_thread; ++i) {
-          (void)tree().status("w0_0.txt");
+          (void)tree().status_sync("w0_0.txt");
           if (i % 20 == 0) {
-            (void)tree().ls("");
+            (void)tree().ls_sync("");
           }
         }
       });
@@ -684,7 +685,7 @@ TEST_F(InMemoryDirectoryTree, AFileGivenContentReadsThroughItAsReported) {
   EXPECT_EQ(opened->stat().value().size, 12U);
   EXPECT_EQ(opened->stat().value().mtime, built);
   const makebelieve::FileInfo info =
-      std::get<makebelieve::FileInfo>(*tree.status("out.txt"));
+      std::get<makebelieve::FileInfo>(*tree.status_sync("out.txt"));
   EXPECT_EQ(info.size, 12U);
   EXPECT_EQ(info.mtime, built);
 }

@@ -3,6 +3,8 @@
 
 #include "directorytreeutil.hpp"
 
+#include <stdexec/execution.hpp>
+
 #include <algorithm>
 #include <cassert>
 #include <chrono>
@@ -346,16 +348,30 @@ void InMemoryDirectoryTree::set_mtime(
   m_impl->set_mtime(path, mtime);
 }
 
-std::expected<EntryInfo, std::error_code> InMemoryDirectoryTree::status(
+std::expected<EntryInfo, std::error_code> InMemoryDirectoryTree::status_sync(
     const std::filesystem::path& path,
     const OpenContext& /*context*/) const {
   return m_impl->status(path);
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code>
-InMemoryDirectoryTree::ls(const std::filesystem::path& path,
-                          const OpenContext& /*context*/) const {
+InMemoryDirectoryTree::ls_sync(const std::filesystem::path& path,
+                               const OpenContext& /*context*/) const {
   return m_impl->ls(path);
+}
+
+StatusSender InMemoryDirectoryTree::status(const std::filesystem::path& path,
+                                           const OpenContext& context) const {
+  return stdexec::just() | stdexec::then([this, path, context] {
+           return status_sync(path, context);
+         });
+}
+
+ListSender InMemoryDirectoryTree::ls(const std::filesystem::path& path,
+                                     const OpenContext& context) const {
+  return stdexec::just() | stdexec::then([this, path, context] {
+           return ls_sync(path, context);
+         });
 }
 
 OpenSender InMemoryDirectoryTree::open(const std::filesystem::path& path,

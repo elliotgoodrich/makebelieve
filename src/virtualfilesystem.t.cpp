@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "virtualfilesystem.hpp"
 
-#include "buildcoordinator.hpp"
 #include "directorytree.hpp"
 #include "directorytreeutil.hpp"
 #include "inmemorydirectorytree.hpp"
 #include "scopeguard.hpp"
+#include "testsupport.hpp"
+#include "testsupportutil.hpp"
 
 #include <gtest/gtest.h>
 #include <exec/task.hpp>
@@ -16,7 +17,6 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
-#include <condition_variable>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
@@ -768,87 +768,32 @@ FileMapper::map_across(const std::filesystem::path& path,
 #endif
 
 // Retains the real file for stat and lets tests control the read completion.
-class TestFile : public makebelieve::OpenedFile {
- public:
-  using Reader =
-      std::function<makebelieve::ReadSender(const makebelieve::OpenedFile&,
-                                            makebelieve::Offset,
-                                            std::size_t)>;
-  TestFile(std::shared_ptr<const makebelieve::OpenedFile> file, Reader read)
-      : m_file(std::move(file)), m_read(std::move(read)) {}
-  [[nodiscard]] std::expected<makebelieve::FileInfo, std::error_code> stat()
-      const override {
-    return m_file->stat();
-  }
-  [[nodiscard]] makebelieve::ReadSender read(makebelieve::Offset offset,
-                                             std::size_t size) const override {
-    return m_read(*m_file, offset, size);
-  }
-
- private:
-  std::shared_ptr<const makebelieve::OpenedFile> m_file;
-  Reader m_read;
-};
-
-// Forwards to another tree but fails every read with a fixed error, to see
-// what a reader of the mount is told when the tree cannot serve a file.
-class FailingReadTree : public makebelieve::DirectoryTree {
-  const makebelieve::DirectoryTree& m_inner;
+// Fails every read of the files it opens with a fixed error, to see what a
+// reader of the mount is told when the tree cannot serve a file.
+class FailingReadTree : public makebelieve::ForwardingTree {
   std::error_code m_error;
 
  public:
   FailingReadTree(const makebelieve::DirectoryTree& inner,
                   std::error_code error)
-      : m_inner(inner), m_error(error) {}
-
-  [[nodiscard]] std::expected<makebelieve::EntryInfo, std::error_code> status(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.status(path);
-  }
-
-  [[nodiscard]] std::expected<std::vector<makebelieve::TreeEntry>,
-                              std::error_code>
-  ls(const std::filesystem::path& path,
-     const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.ls(path);
-  }
+      : ForwardingTree(inner), m_error(error) {}
 
   [[nodiscard]] makebelieve::OpenSender open(
       const std::filesystem::path& path,
       const makebelieve::OpenContext& context) const override {
-    return m_inner.open(path, context) |
-           stdexec::then(
-               [error = m_error](
-                   std::expected<std::shared_ptr<const makebelieve::OpenedFile>,
-                                 std::error_code> result) {
-                 return result.transform(
-                     [error](
-                         std::shared_ptr<const makebelieve::OpenedFile> file)
-                         -> std::shared_ptr<const makebelieve::OpenedFile> {
-                       return std::make_shared<TestFile>(
-                           std::move(file),
-                           [error](const makebelieve::OpenedFile&,
-                                   makebelieve::Offset, std::size_t) {
-                             return stdexec::just(
-                                 std::expected<std::string, std::error_code>(
-                                     std::unexpected(error)));
-                           });
-                     });
-               });
-  }
-
-  [[nodiscard]] makebelieve::Subscription subscribe_to_changes(
-      const std::function<void(const makebelieve::DirectoryTreeDiff&)>&
-          callback) const override {
-    return m_inner.subscribe_to_changes(callback);
+    return TestSupportUtil::read_through(
+        ForwardingTree::open(path, context),
+        [error = m_error](const makebelieve::OpenedFile&, makebelieve::Offset,
+                          std::size_t) -> makebelieve::ReadSender {
+          return stdexec::just(std::expected<std::string, std::error_code>(
+              std::unexpected(error)));
+        });
   }
 };
 
-// Forwards to another tree but fails status() of one path with a fixed error,
-// to see what someone looking that path up through the mount is told.
-class FailingStatusTree : public makebelieve::DirectoryTree {
-  const makebelieve::DirectoryTree& m_inner;
+// Fails status() of one path with a fixed error, to see what someone looking
+// that path up through the mount is told.
+class FailingStatusTree : public makebelieve::ForwardingTree {
   std::filesystem::path m_path;
   std::error_code m_error;
 
@@ -856,179 +801,94 @@ class FailingStatusTree : public makebelieve::DirectoryTree {
   FailingStatusTree(const makebelieve::DirectoryTree& inner,
                     std::filesystem::path path,
                     std::error_code error)
-      : m_inner(inner), m_path(std::move(path)), m_error(error) {}
+      : ForwardingTree(inner), m_path(std::move(path)), m_error(error) {}
 
-  [[nodiscard]] std::expected<makebelieve::EntryInfo, std::error_code> status(
+  [[nodiscard]] makebelieve::StatusSender status(
       const std::filesystem::path& path,
-      const makebelieve::OpenContext& /*context*/ = {}) const override {
+      const makebelieve::OpenContext& context = {}) const override {
     if (path == m_path) {
-      return std::unexpected(m_error);
+      return stdexec::just(
+          std::expected<makebelieve::EntryInfo, std::error_code>(
+              std::unexpected(m_error)));
     }
-    return m_inner.status(path);
-  }
-
-  [[nodiscard]] std::expected<std::vector<makebelieve::TreeEntry>,
-                              std::error_code>
-  ls(const std::filesystem::path& path,
-     const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.ls(path);
-  }
-
-  [[nodiscard]] makebelieve::OpenSender open(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& context) const override {
-    return m_inner.open(path, context);
-  }
-
-  [[nodiscard]] makebelieve::Subscription subscribe_to_changes(
-      const std::function<void(const makebelieve::DirectoryTreeDiff&)>&
-          callback) const override {
-    return m_inner.subscribe_to_changes(callback);
+    return ForwardingTree::status(path, context);
   }
 };
 
-// Forwards to an in-memory tree, but open() writes a file's final contents
-// first, like BuildDirectoryTree. Counts its opens.
-class SettleOnOpenTree : public makebelieve::DirectoryTree {
+// An in-memory tree whose open() writes a file's final contents first, like
+// BuildDirectoryTree. Counts its opens.
+class SettleOnOpenTree : public makebelieve::ForwardingTree {
   makebelieve::InMemoryDirectoryTree& m_inner;
   std::string m_final;
   mutable std::atomic<int> m_opens = 0;
 
  public:
   SettleOnOpenTree(makebelieve::InMemoryDirectoryTree& inner, std::string final)
-      : m_inner(inner), m_final(std::move(final)) {}
+      : ForwardingTree(inner), m_inner(inner), m_final(std::move(final)) {}
 
   [[nodiscard]] int opens() const { return m_opens; }
-
-  [[nodiscard]] std::expected<makebelieve::EntryInfo, std::error_code> status(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.status(path);
-  }
-
-  [[nodiscard]] std::expected<std::vector<makebelieve::TreeEntry>,
-                              std::error_code>
-  ls(const std::filesystem::path& path,
-     const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.ls(path);
-  }
 
   [[nodiscard]] makebelieve::OpenSender open(
       const std::filesystem::path& path,
       const makebelieve::OpenContext& context) const override {
     ++m_opens;
     m_inner.write_file(path, m_final);
-    return m_inner.open(path, context);
-  }
-
-  [[nodiscard]] makebelieve::Subscription subscribe_to_changes(
-      const std::function<void(const makebelieve::DirectoryTreeDiff&)>&
-          callback) const override {
-    return m_inner.subscribe_to_changes(callback);
+    return ForwardingTree::open(path, context);
   }
 };
 
-// Forwards to an in-memory tree, but parks every open() of a file whose name
-// starts with "park", as a build would, without occupying a serving thread.
-class ParkingTree : public makebelieve::DirectoryTree {
-  const makebelieve::DirectoryTree& m_inner;
-  mutable std::mutex m_mutex;
-  mutable std::condition_variable m_changed;
-  mutable std::size_t m_parked = 0;
-  mutable exec::static_thread_pool m_completions{1};
-  mutable makebelieve::BuildCoordinator m_coordinator{
-      makebelieve::unlimited_permits(),
-      makebelieve::BuildProcessTracker::none(), m_completions.get_scheduler()};
-  makebelieve::BuildCoordinator::AttemptPtr m_attempt =
-      m_coordinator.create_attempt("parked");
+// Holds every kind of request the tree can make wait: opens of files named
+// park*, reads of files named readpark*, and looks beneath held/.
+makebelieve::HoldingTree::Holds everything_held() {
+  return {
+      .opens =
+          [](const std::filesystem::path& path) {
+            return path.filename().string().starts_with("park");
+          },
+      .reads =
+          [](const std::filesystem::path& path) {
+            return path.filename().string().starts_with("readpark");
+          },
+      .looks_beneath = "held",
+  };
+}
 
- public:
-  explicit ParkingTree(const makebelieve::DirectoryTree& inner)
-      : m_inner(inner) {}
-
-  // Waits (bounded) until @a count opens are parked.
-  [[nodiscard]] bool wait_until_parked(std::size_t count) const {
-    std::unique_lock lock(m_mutex);
-    return m_changed.wait_for(lock, k_timeout,
-                              [&] { return m_parked >= count; });
-  }
-
-  void release() { m_coordinator.complete(m_attempt, {}); }
-
-  [[nodiscard]] std::expected<makebelieve::EntryInfo, std::error_code> status(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.status(path);
-  }
-
-  [[nodiscard]] std::expected<std::vector<makebelieve::TreeEntry>,
-                              std::error_code>
-  ls(const std::filesystem::path& path,
-     const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.ls(path);
-  }
-
-  [[nodiscard]] makebelieve::OpenSender open(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& context) const override {
-    return stdexec::write_env(open_task(path, context),
-                              stdexec::prop{stdexec::get_start_scheduler,
-                                            stdexec::inline_scheduler{}});
-  }
-
-  [[nodiscard]] exec::task<
-      std::expected<std::shared_ptr<const makebelieve::OpenedFile>,
-                    std::error_code>>
-  open_task(std::filesystem::path path,
-            makebelieve::OpenContext context) const {
-    if (path.filename().string().starts_with("park")) {
-      if (const std::error_code error = co_await park(context.requester_pid)) {
-        co_return std::unexpected(error);
-      }
-    }
-    std::expected<std::shared_ptr<const makebelieve::OpenedFile>,
-                  std::error_code>
-        opened = co_await m_inner.open(path, context);
-    if (opened && path.filename().string().starts_with("readpark")) {
-      co_return std::make_shared<TestFile>(
-          *opened,
-          [this](const makebelieve::OpenedFile& file,
-                 makebelieve::Offset offset,
-                 std::size_t size) -> makebelieve::ReadSender {
-            return stdexec::write_env(
-                park_read(file, offset, size),
-                stdexec::prop{stdexec::get_start_scheduler,
-                              stdexec::inline_scheduler{}});
-          });
-    }
-    co_return opened;
-  }
-
-  exec::task<std::error_code> park(std::uint32_t requester) const {
-    {
-      const std::lock_guard lock(m_mutex);
-      ++m_parked;
-    }
-    m_changed.notify_all();
-    co_return co_await m_coordinator.wait(m_attempt, requester);
-  }
-
-  exec::task<std::expected<std::string, std::error_code>> park_read(
-      const makebelieve::OpenedFile& file,
-      makebelieve::Offset offset,
-      std::size_t size) const {
-    if (const std::error_code error = co_await park(0)) {
-      co_return std::unexpected(error);
-    }
-    co_return co_await file.read(offset, size);
-  }
-
-  [[nodiscard]] makebelieve::Subscription subscribe_to_changes(
-      const std::function<void(const makebelieve::DirectoryTreeDiff&)>&
-          callback) const override {
-    return m_inner.subscribe_to_changes(callback);
-  }
+// A request through the mount for @a path, as request() makes it, and what it
+// gets once a tree holding it lets it through.
+struct Waiting {
+  std::filesystem::path path;
+  bool listing = false;
+  std::string expected;
 };
+
+// Fills @a tree with what everything_held() holds, and returns a request for
+// each: @a opens files to open, four to read, and in held/ - empty until
+// make_held() - a file to look up and the directory to list.
+std::vector<Waiting> hold_everything(makebelieve::InMemoryDirectoryTree& tree,
+                                     std::size_t opens) {
+  std::vector<Waiting> waiting;
+  for (std::size_t i = 0; i < opens; ++i) {
+    const std::string name = "park" + std::to_string(i);
+    tree.write_file(name, "parked " + std::to_string(i));
+    waiting.push_back(
+        {.path = name, .expected = "parked " + std::to_string(i)});
+  }
+  for (int i = 0; i < 4; ++i) {
+    const std::string name = "readpark" + std::to_string(i);
+    tree.write_file(name, "ready");
+    waiting.push_back({.path = name, .expected = "ready"});
+  }
+  tree.make_directory("held");
+  waiting.push_back({.path = "held/a.txt", .expected = "made"});
+  waiting.push_back({.path = "held", .listing = true, .expected = "a.txt"});
+  return waiting;
+}
+
+// What a build holding the looks in held/ makes there before letting them
+// through.
+void make_held(makebelieve::InMemoryDirectoryTree& tree) {
+  tree.write_file("held/a.txt", "made");
+}
 
 #ifndef _WIN32
 // Deliberately completes on the request_stop() stack, without a coordinator
@@ -1076,26 +936,15 @@ struct InlineStopSender {
   }
 };
 
-class InlineStopTree : public makebelieve::DirectoryTree {
-  const makebelieve::DirectoryTree& m_inner;
+class InlineStopTree : public makebelieve::ForwardingTree {
   bool m_stopped;
 
  public:
   mutable std::promise<void> started;
 
   InlineStopTree(const makebelieve::DirectoryTree& inner, bool stopped)
-      : m_inner(inner), m_stopped(stopped) {}
+      : ForwardingTree(inner), m_stopped(stopped) {}
 
-  std::expected<makebelieve::EntryInfo, std::error_code> status(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.status(path);
-  }
-  std::expected<std::vector<makebelieve::TreeEntry>, std::error_code> ls(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.ls(path);
-  }
   makebelieve::OpenSender open(
       const std::filesystem::path& path,
       const makebelieve::OpenContext& context) const override {
@@ -1103,89 +952,46 @@ class InlineStopTree : public makebelieve::DirectoryTree {
       return InlineStopSender<std::shared_ptr<const makebelieve::OpenedFile>>{
           &started, m_stopped};
     }
-    return m_inner.open(path, context);
-  }
-  makebelieve::Subscription subscribe_to_changes(
-      const std::function<void(const makebelieve::DirectoryTreeDiff&)>&
-          callback) const override {
-    return m_inner.subscribe_to_changes(callback);
+    return ForwardingTree::open(path, context);
   }
 };
 #endif
 
-// Forwards to an in-memory tree, but holds open() of one path until released.
-class GatedOpenTree : public makebelieve::DirectoryTree {
-  const makebelieve::DirectoryTree& m_inner;
-  std::filesystem::path m_gated;
-  mutable std::mutex m_mutex;
-  mutable std::condition_variable m_changed;
-  mutable bool m_waiting = false;
-  mutable exec::static_thread_pool m_completions{1};
-  mutable makebelieve::BuildCoordinator m_coordinator{
-      makebelieve::unlimited_permits(),
-      makebelieve::BuildProcessTracker::none(), m_completions.get_scheduler()};
-  makebelieve::BuildCoordinator::AttemptPtr m_attempt =
-      m_coordinator.create_attempt("parked");
-
- public:
-  GatedOpenTree(const makebelieve::DirectoryTree& inner,
-                std::filesystem::path gated)
-      : m_inner(inner), m_gated(std::move(gated)) {}
-
-  // Waits (bounded) until an open() of the gated path is held.
-  [[nodiscard]] bool wait_until_held() const {
-    std::unique_lock lock(m_mutex);
-    return m_changed.wait_for(lock, k_timeout, [this] { return m_waiting; });
+// The names in @a directory, sorted, or the error listing it failed with.
+std::expected<std::vector<std::string>, std::error_code> try_listing(
+    const std::filesystem::path& directory) {
+  std::vector<std::string> names;
+  std::error_code error;
+  for (std::filesystem::directory_iterator it(directory, error), end;
+       !error && it != end; it.increment(error)) {
+    names.push_back(utf8(it->path().filename()));
   }
-
-  void release() { m_coordinator.complete(m_attempt, {}); }
-
-  [[nodiscard]] std::expected<makebelieve::EntryInfo, std::error_code> status(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.status(path);
+  if (error) {
+    return std::unexpected(error);
   }
+  std::ranges::sort(names);
+  return names;
+}
 
-  [[nodiscard]] std::expected<std::vector<makebelieve::TreeEntry>,
-                              std::error_code>
-  ls(const std::filesystem::path& path,
-     const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_inner.ls(path);
+// What a reader of the mount gets at @a path: the file's content - or, if
+// @a listing, the names in the directory, sorted and joined by commas - or
+// nothing if it fails.
+std::optional<std::string> request(const std::filesystem::path& path,
+                                   bool listing) {
+  if (!listing) {
+    return read_file(path);
   }
-
-  [[nodiscard]] makebelieve::OpenSender open(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& context) const override {
-    return stdexec::write_env(open_task(path, context),
-                              stdexec::prop{stdexec::get_start_scheduler,
-                                            stdexec::inline_scheduler{}});
+  const std::expected<std::vector<std::string>, std::error_code> names =
+      try_listing(path);
+  if (!names.has_value()) {
+    return std::nullopt;
   }
-
-  [[nodiscard]] exec::task<
-      std::expected<std::shared_ptr<const makebelieve::OpenedFile>,
-                    std::error_code>>
-  open_task(std::filesystem::path path,
-            makebelieve::OpenContext context) const {
-    if (path == m_gated) {
-      {
-        const std::lock_guard lock(m_mutex);
-        m_waiting = true;
-      }
-      m_changed.notify_all();
-      if (auto error =
-              co_await m_coordinator.wait(m_attempt, context.requester_pid)) {
-        co_return std::unexpected(error);
-      }
-    }
-    co_return co_await m_inner.open(path, context);
+  std::string joined;
+  for (const std::string& name : *names) {
+    joined += joined.empty() ? name : "," + name;
   }
-
-  [[nodiscard]] makebelieve::Subscription subscribe_to_changes(
-      const std::function<void(const makebelieve::DirectoryTreeDiff&)>&
-          callback) const override {
-    return m_inner.subscribe_to_changes(callback);
-  }
-};
+  return joined;
+}
 
 // Where every mount here sends its change notifications from.
 exec::static_thread_pool::scheduler notifier() {
@@ -1459,8 +1265,8 @@ TEST_F(VirtualFileSystem, RefusesEveryKindOfWrite) {
   EXPECT_EQ(read_file(file), "abc");
   EXPECT_EQ(sorted_listing(mountpoint()),
             (std::vector<std::string>{"a.txt", "sub"}));
-  EXPECT_TRUE(tree().status("a.txt").has_value());
-  EXPECT_FALSE(tree().status("new.txt").has_value());
+  EXPECT_TRUE(tree().status_sync("a.txt").has_value());
+  EXPECT_FALSE(tree().status_sync("new.txt").has_value());
 }
 
 // Opening for read reaches the tree's open() and a stat does not; the handle
@@ -1484,111 +1290,81 @@ TEST_F(VirtualFileSystem, OpeningAFileSettlesItAndAStatDoesNot) {
   EXPECT_EQ(read_rest(in), settled);
 }
 
-// While one open waits on the tree, other files can still be stat-ed and read.
-TEST_F(VirtualFileSystem, AnOpenThatWaitsDoesNotHoldUpOtherRequests) {
-  tree().write_file("slow.txt", "slow");
-  tree().write_file("fast.txt", "fast");
-  GatedOpenTree gated(tree(), "slow.txt");
-  const makebelieve::VirtualFileSystem vfs(gated, mountpoint(), notifier());
+// Requests the tree makes wait - opens, reads, lookups and listings, far more
+// of them than either backend has dispatcher threads - hold no thread while
+// they wait: another file, and the directory they wait in, are served
+// meanwhile, and each gets what it asked for once let through.
+TEST_F(VirtualFileSystem, WaitingRequestsHoldUpNothingElse) {
+  const std::vector<Waiting> waiting = hold_everything(tree(), 128);
+  tree().write_file("free.txt", "free");
+  makebelieve::HoldingTree holding(tree(), everything_held());
+  const makebelieve::VirtualFileSystem vfs(holding, mountpoint(), notifier());
 
   // After the mount, so these finish before it is torn down.
-  std::future<std::optional<std::string>> slow =
-      std::async(std::launch::async, read_file, mountpoint() / "slow.txt");
-  if (!gated.wait_until_held()) {
-    gated.release();  // or slow's destructor would hang
-    FAIL() << "the open of slow.txt never reached the tree";
+  std::vector<std::future<std::optional<std::string>>> results;
+  for (const Waiting& request : waiting) {
+    results.push_back(std::async(std::launch::async, ::request,
+                                 mountpoint() / request.path, request.listing));
   }
-
-  std::future<std::optional<std::string>> fast =
-      std::async(std::launch::async, [&] {
-        std::error_code ignored;
-        static_cast<void>(
-            std::filesystem::file_size(mountpoint() / "fast.txt", ignored));
-        return read_file(mountpoint() / "fast.txt");
-      });
-  const bool fast_finished =
-      fast.wait_for(k_timeout) == std::future_status::ready;
-  // Released either way, so a failure cannot wedge the mount.
-  gated.release();
-
-  EXPECT_TRUE(fast_finished) << "a waiting open held up another file";
-  EXPECT_EQ(fast.get(), "fast");
-  EXPECT_EQ(slow.get(), "slow");
-}
-
-// Far more suspended requests than either backend has dispatcher/worker
-// threads. The unrelated request must finish before any waiter is released.
-TEST_F(VirtualFileSystem, Suspends128OpensWithoutBlockingDispatchers) {
-  constexpr std::size_t count = 128;
-  for (std::size_t i = 0; i < count; ++i) {
-    tree().write_file("park" + std::to_string(i),
-                      "parked " + std::to_string(i));
-  }
-  tree().write_file("free.txt", "free");
-  ParkingTree parking(tree());
-  const makebelieve::VirtualFileSystem vfs(parking, mountpoint(), notifier());
-  std::vector<std::future<std::optional<std::string>>> parked;
-  for (std::size_t i = 0; i < count; ++i) {
-    parked.push_back(std::async(std::launch::async, read_file,
-                                mountpoint() / ("park" + std::to_string(i))));
-  }
-  const bool all_parked = parking.wait_until_parked(count);
-  auto other = std::async(std::launch::async, [this] {
-    std::error_code ignored;
-    static_cast<void>(
-        std::filesystem::file_size(mountpoint() / "free.txt", ignored));
-    return read_file(mountpoint() / "free.txt");
+  const bool held = holding.wait_until_holding(waiting.size());
+  const bool still_waiting = std::ranges::all_of(results, [](auto& result) {
+    return result.wait_for(0s) == std::future_status::timeout;
+  });
+  std::future<std::optional<std::string>> other = std::async(
+      std::launch::async, ::request, mountpoint() / "free.txt", false);
+  std::future<bool> directory = std::async(std::launch::async, [this] {
+    return std::filesystem::is_directory(mountpoint() / "held");
   });
   const bool progressed =
-      other.wait_for(k_timeout) == std::future_status::ready;
-  parking.release();
-  EXPECT_TRUE(all_parked);
-  EXPECT_TRUE(progressed);
+      other.wait_for(k_timeout) == std::future_status::ready &&
+      directory.wait_for(k_timeout) == std::future_status::ready;
+  // Released either way, so a failure cannot wedge the mount.
+  make_held(tree());
+  holding.release();
+
+  EXPECT_TRUE(held);
+  EXPECT_TRUE(still_waiting);
+  EXPECT_TRUE(progressed) << "a waiting request held up another";
   EXPECT_EQ(other.get(), "free");
-  for (std::size_t i = 0; i < count; ++i) {
-    EXPECT_EQ(parked[i].get(), "parked " + std::to_string(i));
+  EXPECT_TRUE(directory.get());
+  for (std::size_t i = 0; i < waiting.size(); ++i) {
+    SCOPED_TRACE(waiting[i].path.string());
+    ASSERT_EQ(results[i].wait_for(k_timeout), std::future_status::ready);
+    EXPECT_EQ(results[i].get(), waiting[i].expected);
   }
 }
 
-TEST_F(VirtualFileSystem, SuspendsReadsWithoutBlockingOtherFiles) {
-  for (int i = 0; i < 4; ++i) {
-    tree().write_file("readpark" + std::to_string(i), "ready");
-  }
-  tree().write_file("free", "free");
-  ParkingTree parking(tree());
-  const makebelieve::VirtualFileSystem vfs(parking, mountpoint(), notifier());
-  std::vector<std::future<std::optional<std::string>>> readers;
-  for (int i = 0; i < 4; ++i) {
-    readers.push_back(
-        std::async(std::launch::async, read_file,
-                   mountpoint() / ("readpark" + std::to_string(i))));
-  }
-  const bool suspended = parking.wait_until_parked(4);
-  std::future<std::optional<std::string>> other =
-      std::async(std::launch::async, read_file, mountpoint() / "free");
-  const bool progressed =
-      other.wait_for(k_timeout) == std::future_status::ready;
-  parking.release();
-  EXPECT_TRUE(suspended);
-  EXPECT_TRUE(progressed);
-  EXPECT_EQ(other.get(), "free");
-  for (auto& reader : readers) {
-    EXPECT_EQ(reader.get(), "ready");
-  }
-}
+// Unmount cancels whatever is waiting - an open, a read, a lookup, a listing -
+// rather than waiting for it.
+TEST_F(VirtualFileSystem, UnmountCancelsWaitingRequests) {
+  const std::vector<Waiting> waiting = hold_everything(tree(), 1);
+  makebelieve::HoldingTree holding(tree(), everything_held());
+  std::optional<makebelieve::VirtualFileSystem> vfs;
+  vfs.emplace(holding, mountpoint(), notifier());
 
-TEST_F(VirtualFileSystem, UnmountCancelsSuspendedOpens) {
-  tree().write_file("park", "parked");
-  ParkingTree parking(tree());
-  auto vfs = std::make_unique<makebelieve::VirtualFileSystem>(
-      parking, mountpoint(), notifier());
-  std::future<std::optional<std::string>> reader =
-      std::async(std::launch::async, read_file, mountpoint() / "park");
-  const bool parked = parking.wait_until_parked(1);
-  vfs.reset();
-  EXPECT_TRUE(parked);
-  EXPECT_EQ(reader.wait_for(k_timeout), std::future_status::ready);
-  EXPECT_FALSE(reader.get().has_value());
+  std::vector<std::future<std::optional<std::string>>> results;
+  for (const Waiting& request : waiting) {
+    results.push_back(std::async(std::launch::async, ::request,
+                                 mountpoint() / request.path, request.listing));
+  }
+  const bool held = holding.wait_until_holding(waiting.size());
+  std::future<void> unmounting =
+      std::async(std::launch::async, [&] { vfs.reset(); });
+  const bool canceled =
+      unmounting.wait_for(k_timeout) == std::future_status::ready;
+  holding.release();  // or a failure above would wedge the unmount
+  unmounting.get();
+
+  EXPECT_TRUE(held);
+  EXPECT_TRUE(canceled);
+  // None gets what it asked for, which all would had they waited on until
+  // released. (A canceled read can reach an ifstream as the end of the file,
+  // so it may be told the file is empty rather than that it failed.)
+  for (std::size_t i = 0; i < waiting.size(); ++i) {
+    SCOPED_TRACE(waiting[i].path.string());
+    ASSERT_EQ(results[i].wait_for(k_timeout), std::future_status::ready);
+    EXPECT_NE(results[i].get(), waiting[i].expected);
+  }
 }
 
 #ifndef _WIN32
@@ -1651,7 +1427,7 @@ TEST_F(VirtualFileSystem, InlineStopCompletionsDoNotDeadlockTheDispatcher) {
 TEST_F(VirtualFileSystem,
        InterruptedOpenReturnsEintrWithoutCancelingSharedWork) {
   tree().write_file("park", "shared result");
-  ParkingTree parking(tree());
+  makebelieve::HoldingTree parking(tree(), everything_held());
   const makebelieve::VirtualFileSystem vfs(parking, mountpoint(), notifier());
 
   struct sigaction handler {};
@@ -1673,7 +1449,7 @@ TEST_F(VirtualFileSystem,
   });
   std::future<std::optional<std::string>> other =
       std::async(std::launch::async, read_file, mountpoint() / "park");
-  const bool parked = parking.wait_until_parked(2);
+  const bool parked = parking.wait_until_holding(2);
   const int signalled = ::pthread_kill(interrupted.native_handle(), SIGUSR1);
   const bool completed =
       result.wait_for(k_timeout) == std::future_status::ready;
@@ -1694,7 +1470,7 @@ TEST_F(VirtualFileSystem,
 
 TEST_F(VirtualFileSystem, ShutdownCancelsOpenWithEcanceled) {
   tree().write_file("park", "pending");
-  ParkingTree parking(tree());
+  makebelieve::HoldingTree parking(tree(), everything_held());
   auto vfs = std::make_unique<makebelieve::VirtualFileSystem>(
       parking, mountpoint(), notifier());
   auto reader = std::async(std::launch::async, [&] {
@@ -1705,33 +1481,12 @@ TEST_F(VirtualFileSystem, ShutdownCancelsOpenWithEcanceled) {
     }
     return error;
   });
-  const bool parked = parking.wait_until_parked(1);
+  const bool parked = parking.wait_until_holding(1);
   vfs.reset();
   EXPECT_TRUE(parked);
   EXPECT_EQ(reader.get(), ECANCELED);
 }
 #endif
-
-TEST_F(VirtualFileSystem, UnmountCancelsSuspendedReads) {
-  tree().write_file("readpark.txt", "pending");
-  ParkingTree parked(tree());
-  std::optional<makebelieve::VirtualFileSystem> vfs;
-  vfs.emplace(parked, mountpoint(), notifier());
-  std::future<std::error_code> reader =
-      std::async(std::launch::async, read_error, mountpoint() / "readpark.txt");
-  if (!parked.wait_until_parked(1)) {
-    parked.release();
-    FAIL() << "the read never suspended";
-  }
-  auto unmounting = std::async(std::launch::async, [&] { vfs.reset(); });
-  const bool canceled =
-      unmounting.wait_for(k_timeout) == std::future_status::ready;
-  parked.release();
-  unmounting.get();
-  EXPECT_TRUE(canceled);
-  ASSERT_EQ(reader.wait_for(k_timeout), std::future_status::ready);
-  EXPECT_TRUE(reader.get());
-}
 
 // An error from a category that is no platform's - a command's exit status,
 // say - reaches the reader as an I/O error, not as whatever platform error
@@ -1834,6 +1589,96 @@ TEST_F(VirtualFileSystem, WindowsLookupMatchesTheDeclaredCaseSensitivity) {
       << "volume declares itself case-"
       << (case_sensitive ? "sensitive" : "insensitive");
 }
+
+// A listing that starts over on a handle never waits. WinFsp holds a
+// directory while a ReadDirectory of it is pending, so a listing waiting on a
+// build there would keep that build, or anything else, from opening it.
+TEST_F(VirtualFileSystem, ARestartedListingDoesNotHoldItsDirectory) {
+  tree().make_directory("held");
+  tree().write_file("held/a.txt", "a");
+  makebelieve::HoldingTree holding(
+      tree(), makebelieve::HoldingTree::Holds{.looks_beneath = "held"});
+  holding.release();
+  const makebelieve::VirtualFileSystem vfs(holding, mountpoint(), notifier());
+
+  const HANDLE directory = ::CreateFileW(
+      (mountpoint() / "held").c_str(), FILE_LIST_DIRECTORY,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+  ASSERT_NE(directory, INVALID_HANDLE_VALUE);
+  const makebelieve::ScopeGuard closing(
+      [directory] { ::CloseHandle(directory); });
+  alignas(LONGLONG) std::array<std::byte, 4096> entries{};
+  const auto list_from_the_start = [&] {
+    return ::GetFileInformationByHandleEx(
+               directory, FileIdBothDirectoryRestartInfo, entries.data(),
+               static_cast<DWORD>(entries.size())) != 0;
+  };
+  ASSERT_TRUE(list_from_the_start());
+
+  // Looks there wait from now on, as they would while it is being rebuilt.
+  holding.hold();
+  std::future<bool> restarted =
+      std::async(std::launch::async, list_from_the_start);
+  std::future<bool> looked = std::async(std::launch::async, [this] {
+    return std::filesystem::is_directory(mountpoint() / "held");
+  });
+  const bool restarted_at_once =
+      restarted.wait_for(k_timeout) == std::future_status::ready;
+  const bool looked_at_once =
+      looked.wait_for(k_timeout) == std::future_status::ready;
+  holding.release();  // either way, so a failure cannot wedge the mount
+
+  EXPECT_TRUE(restarted_at_once) << "a restarted listing waited";
+  EXPECT_TRUE(looked_at_once) << "a restarted listing held its directory";
+  EXPECT_TRUE(restarted.get());
+  EXPECT_TRUE(looked.get());
+}
+
+// A caller without the privilege to bypass traverse checking has each
+// directory on the way to a file checked, and they must be found to be
+// directories.
+TEST_F(VirtualFileSystem, OpensAFileForACallerWhoseTraversalIsChecked) {
+  tree().make_directory("dir");
+  tree().make_directory("dir/sub");
+  tree().write_file("dir/sub/a.txt", "deep");
+  mount();
+
+  std::optional<std::string> content;
+  DWORD error = ERROR_SUCCESS;
+  // A thread of its own, impersonating, so the rest of the process keeps the
+  // privilege.
+  std::thread checked([&] {
+    if (::ImpersonateSelf(SecurityImpersonation) == 0) {
+      error = ::GetLastError();
+      return;
+    }
+    HANDLE token = nullptr;
+    if (::OpenThreadToken(::GetCurrentThread(),
+                          TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, FALSE,
+                          &token) != 0) {
+      TOKEN_PRIVILEGES disabled{.PrivilegeCount = 1};
+      ::LookupPrivilegeValueW(nullptr, SE_CHANGE_NOTIFY_NAME,
+                              &disabled.Privileges[0].Luid);
+      disabled.Privileges[0].Attributes = 0;
+      if (::AdjustTokenPrivileges(token, FALSE, &disabled, 0, nullptr,
+                                  nullptr) != 0 &&
+          ::GetLastError() == ERROR_SUCCESS) {
+        content = read_file(mountpoint() / "dir" / "sub" / "a.txt");
+      } else {
+        error = ::GetLastError();
+      }
+      ::CloseHandle(token);
+    } else {
+      error = ::GetLastError();
+    }
+    ::RevertToSelf();
+  });
+  checked.join();
+
+  ASSERT_EQ(error, static_cast<DWORD>(ERROR_SUCCESS));
+  EXPECT_EQ(content, "deep");
+}
 #endif
 
 // --- Staying in sync with the tree -----------------------------------------
@@ -1929,68 +1774,24 @@ TEST_F(VirtualFileSystem, AnOlderHandleReadingOnDoesNotServeANewerOpen) {
 #ifndef _WIN32
 // The tree it is given, counting the reads that reach it through the files it
 // opens.
-class CountingTree final : public DirectoryTree {
-  const DirectoryTree& m_tree;
+class CountingTree final : public ForwardingTree {
   std::shared_ptr<std::atomic<int>> m_reads =
       std::make_shared<std::atomic<int>>(0);
 
-  class File final : public OpenedFile {
-    std::shared_ptr<const OpenedFile> m_file;
-    std::shared_ptr<std::atomic<int>> m_reads;
-
-   public:
-    File(std::shared_ptr<const OpenedFile> file,
-         std::shared_ptr<std::atomic<int>> reads)
-        : m_file(std::move(file)), m_reads(std::move(reads)) {}
-
-    [[nodiscard]] std::expected<FileInfo, std::error_code> stat()
-        const override {
-      return m_file->stat();
-    }
-
-    [[nodiscard]] ReadSender read(Offset offset,
-                                  std::size_t size) const override {
-      ++*m_reads;
-      return m_file->read(offset, size);
-    }
-  };
-
  public:
-  explicit CountingTree(const DirectoryTree& tree) : m_tree(tree) {}
+  explicit CountingTree(const DirectoryTree& tree) : ForwardingTree(tree) {}
 
   [[nodiscard]] int reads() const { return m_reads->load(); }
 
-  [[nodiscard]] std::expected<EntryInfo, std::error_code> status(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_tree.status(path);
-  }
-
-  [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_tree.ls(path);
-  }
-
   [[nodiscard]] OpenSender open(const std::filesystem::path& path,
                                 const OpenContext& context) const override {
-    return m_tree.open(path, context) |
-           stdexec::then([reads = m_reads](
-                             std::expected<std::shared_ptr<const OpenedFile>,
-                                           std::error_code> file)
-                             -> std::expected<std::shared_ptr<const OpenedFile>,
-                                              std::error_code> {
-             if (!file.has_value()) {
-               return file;
-             }
-             return std::make_shared<const File>(std::move(*file), reads);
-           });
-  }
-
-  [[nodiscard]] Subscription subscribe_to_changes(
-      const std::function<void(const DirectoryTreeDiff&)>& callback)
-      const override {
-    return m_tree.subscribe_to_changes(callback);
+    return TestSupportUtil::read_through(
+        ForwardingTree::open(path, context),
+        [reads = m_reads](const OpenedFile& file, Offset offset,
+                          std::size_t size) {
+          ++*reads;
+          return file.read(offset, size);
+        });
   }
 };
 
@@ -2016,14 +1817,13 @@ TEST_F(VirtualFileSystem, ReopeningAnUnchangedFileReadsItsCachedPages) {
 
 // Forwards to another tree, but tells of a change only when told to, as a
 // real tree tells of a directory moved in: by naming that directory alone.
-class SubtreeAnnouncingTree final : public makebelieve::DirectoryTree {
-  const makebelieve::DirectoryTree& m_inner;
+class SubtreeAnnouncingTree final : public makebelieve::ForwardingTree {
   mutable std::mutex m_mutex;
   mutable std::function<void(const makebelieve::DirectoryTreeDiff&)> m_callback;
 
  public:
   explicit SubtreeAnnouncingTree(const makebelieve::DirectoryTree& inner)
-      : m_inner(inner) {}
+      : ForwardingTree(inner) {}
 
   void announce_subtree(const std::filesystem::path& path) const {
     std::function<void(const makebelieve::DirectoryTreeDiff&)> callback;
@@ -2033,25 +1833,6 @@ class SubtreeAnnouncingTree final : public makebelieve::DirectoryTree {
     }
     callback(makebelieve::DirectoryTreeDiff{
         .changed_listings = {path.parent_path()}, .changed_subtrees = {path}});
-  }
-
-  [[nodiscard]] std::expected<makebelieve::EntryInfo, std::error_code> status(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& context = {}) const override {
-    return m_inner.status(path, context);
-  }
-
-  [[nodiscard]] std::expected<std::vector<makebelieve::TreeEntry>,
-                              std::error_code>
-  ls(const std::filesystem::path& path,
-     const makebelieve::OpenContext& context = {}) const override {
-    return m_inner.ls(path, context);
-  }
-
-  [[nodiscard]] makebelieve::OpenSender open(
-      const std::filesystem::path& path,
-      const makebelieve::OpenContext& context = {}) const override {
-    return m_inner.open(path, context);
   }
 
   [[nodiscard]] makebelieve::Subscription subscribe_to_changes(

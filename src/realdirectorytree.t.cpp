@@ -171,12 +171,12 @@ TEST_P(EscapingPath, IsRejectedByEveryOperation) {
   const EscapeCase& c = GetParam();
 
   const std::expected<makebelieve::EntryInfo, std::error_code> status =
-      tree().status(c.input);
+      tree().status_sync(c.input);
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), std::errc::no_such_file_or_directory);
 
   const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      listing = tree().ls(c.input);
+      listing = tree().ls_sync(c.input);
   ASSERT_FALSE(listing.has_value());
   EXPECT_EQ(listing.error(), std::errc::no_such_file_or_directory);
 
@@ -237,7 +237,7 @@ class StatusEntry : public RealDirectoryTree,
 TEST_P(StatusEntry, MatchesExpectation) {
   const StatusCase& c = GetParam();
   const std::expected<makebelieve::EntryInfo, std::error_code> result =
-      tree().status(c.input);
+      tree().status_sync(c.input);
 
   if (c.expected == Kind::Error) {
     ASSERT_FALSE(result.has_value());
@@ -288,7 +288,7 @@ TEST_F(RealDirectoryTree, MTimeMatchesTheFileSystem) {
   // different structs, so one file and one directory cover both branches.
   for (const std::string_view relative : {"hello.txt", "sub"}) {
     const std::expected<makebelieve::EntryInfo, std::error_code> result =
-        tree().status(std::filesystem::path(relative));
+        tree().status_sync(std::filesystem::path(relative));
     ASSERT_TRUE(result.has_value())
         << relative << ": " << result.error().message();
 
@@ -322,7 +322,7 @@ class LsListing : public RealDirectoryTree,
 TEST_P(LsListing, MatchesExpectation) {
   const LsCase& c = GetParam();
   const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      result = tree().ls(c.input);
+      result = tree().ls_sync(c.input);
 
   if (!c.expected.has_value()) {
     ASSERT_FALSE(result.has_value());
@@ -355,13 +355,13 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST_F(RealDirectoryTree, LsAgreesWithStatusForEveryChild) {
   const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      listing = tree().ls("");
+      listing = tree().ls_sync("");
   ASSERT_TRUE(listing.has_value()) << listing.error().message();
   ASSERT_EQ(listing->size(), 4u);
 
   for (const makebelieve::TreeEntry& entry : *listing) {
     const std::expected<makebelieve::EntryInfo, std::error_code> direct =
-        tree().status(entry.name);
+        tree().status_sync(entry.name);
     ASSERT_TRUE(direct.has_value())
         << entry.name.string() << ": " << direct.error().message();
     ASSERT_EQ(entry.info.index(), direct->index()) << entry.name.string();
@@ -506,7 +506,7 @@ TEST_F(RealDirectoryTree, OpenMatchesStatusAndRead) {
                         std::error_code>
         whole = makebelieve::DirectoryTreeUtil::open(tree(), path);
     const std::expected<makebelieve::EntryInfo, std::error_code> status =
-        tree().status(path);
+        tree().status_sync(path);
     const std::expected<std::string, std::error_code> read =
         makebelieve::DirectoryTreeUtil::read(tree(), path, 0, 1U << 20U);
     ASSERT_TRUE(whole.has_value()) << whole.error().message();
@@ -849,12 +849,12 @@ TEST_F(RealDirectoryTreeWithAMissingRoot, EveryOperationFails) {
   const makebelieve::RealDirectoryTree tree(root(), io());
 
   const std::expected<makebelieve::EntryInfo, std::error_code> status =
-      tree.status("");
+      tree.status_sync("");
   ASSERT_FALSE(status.has_value());
   EXPECT_EQ(status.error(), std::errc::no_such_file_or_directory);
 
   const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      listing = tree.ls("");
+      listing = tree.ls_sync("");
   ASSERT_FALSE(listing.has_value());
   EXPECT_EQ(listing.error(), std::errc::no_such_file_or_directory);
 

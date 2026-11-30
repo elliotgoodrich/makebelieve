@@ -29,8 +29,9 @@ class BuildCoordinator;
 /// an output that is unbuilt or dirty, waiting until the build its
 /// @link CommandRunner returned completes. `open` suspends instead of
 /// blocking its caller; filesystem backends use that interface. `status`
-/// never builds: an unbuilt output reports size 1, otherwise the size of
-/// its last build.
+/// never builds - but for a look that waits on an output beneath a directory
+/// held for it (see @link BuildDirectoryTreeTestUtil::hold_lookups): an
+/// unbuilt output reports size 1, otherwise the size of its last build.
 ///
 /// Each build is one generation of its output, run through a
 /// @link BuildCoordinator, which is what an `open` waits through. An open
@@ -107,6 +108,8 @@ class BuildDirectoryTree : public DirectoryTree {
   class Impl;
   std::unique_ptr<Impl> m_impl;
 
+  friend class BuildDirectoryTreeTestUtil;
+
  public:
   /// Told why a changed manifest was rejected, one problem per line (such as
   /// `build.makebelieve:3: expected ...`). Called on the source's watcher
@@ -163,22 +166,36 @@ class BuildDirectoryTree : public DirectoryTree {
   BuildDirectoryTree(BuildDirectoryTree&&) = delete;
   BuildDirectoryTree& operator=(BuildDirectoryTree&&) = delete;
 
-  /// The entry at @a path. Asked for a requester that is the command of one
-  /// of our builds, as @a context says - through the mount - that build
-  /// depends on what is there, as on a source path: an output's content,
-  /// that a directory is there, or that nothing is. One that looked up an
-  /// output still to be built saw what it was before, so goes out of date
-  /// once it is built - unless it then opened it, which waits for that
-  /// build.
-  [[nodiscard]] std::expected<EntryInfo, std::error_code> status(
+  /// The entry at @a path, once any hold it lies beneath lets a look
+  /// through, as @link BuildDirectoryTreeTestUtil::hold_lookups describes.
+  /// Asked for a requester that is the command of one of our builds, as
+  /// @a context says - through the mount - that build depends on what is
+  /// there, as on a source path: an output's content, that a directory is
+  /// there, or that nothing is. One that looked up an output still to be built
+  /// saw what it was before, so goes out of date once it is built - unless it
+  /// then opened it, which waits for that build.
+  [[nodiscard]] StatusSender status(
       const std::filesystem::path& path,
       const OpenContext& context = {}) const override;
 
-  /// The entries of the directory at @a path. Asked for the command of one
-  /// of our builds, as for status(), that build depends on them too.
-  [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls(
+  /// The entries of the directory at @a path, once any hold lets a listing of
+  /// it through. Asked for the command of one of our builds, as for status(),
+  /// that build depends on them too.
+  [[nodiscard]] ListSender ls(const std::filesystem::path& path,
+                              const OpenContext& context = {}) const override;
+
+  /// The entry at @a path as it is now, as status() gives it but without
+  /// waiting for any hold - and so maybe as it was before what a hold waits
+  /// for is built. Recorded as status() records it.
+  [[nodiscard]] std::expected<EntryInfo, std::error_code> status_sync(
       const std::filesystem::path& path,
-      const OpenContext& context = {}) const override;
+      const OpenContext& context = {}) const;
+
+  /// The entries of the directory at @a path as they are now, as status_sync()
+  /// is to status().
+  [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls_sync(
+      const std::filesystem::path& path,
+      const OpenContext& context = {}) const;
 
   using DirectoryTree::open;
 
@@ -236,7 +253,8 @@ class BuildDirectoryTree : public DirectoryTree {
 /// @class BuildDirectoryTreeTestUtil
 /// Test-only injection points for orderings of a `BuildDirectoryTree`'s
 /// threads that otherwise come only by chance - so that what happens then can
-/// be exercised deterministically. Not intended for production use.
+/// be exercised deterministically - and for what only the tree's own features
+/// do yet. Not intended for production use.
 class BuildDirectoryTreeTestUtil {
  public:
   /// Makes the next announcement of a change to `status` outputs, by any
@@ -248,6 +266,31 @@ class BuildDirectoryTreeTestUtil {
   /// its output is put in place, holding only the tree's layout lock - so a
   /// look at the output then sees it as it was. One-shot.
   static void before_next_publish(std::function<void()> hook);
+
+  /// Makes every look at @a tree beneath @a directory, for a requester, wait
+  /// until @a output is up to date, as the tree does for its own features -
+  /// such as a directory whose outputs are not known until another output is
+  /// built. Those looks are a status() of anything inside @a directory, an
+  /// ls() of it or of anything inside it, and an open() of anything inside
+  /// it, though not a status() of @a directory itself. The wait is the one
+  /// an open of @a output by the same requester would make: it starts
+  /// @a output's build if it needs one, joins one under way, gives a build's
+  /// permit back while that build's command waits, fails with
+  /// `std::errc::resource_deadlock_would_occur` where it would close a cycle,
+  /// and otherwise fails as that build does. A look by a build's command
+  /// depends on @a output, as an open of it would.
+  ///
+  /// Nothing waits while @a output is up to date - or is not declared, or is
+  /// a `status` output - nor does a look by @a output's own build, which
+  /// would only wait on itself, nor a look on nobody's behalf, which never
+  /// waits. A look beneath several holds waits on each, outermost first. The
+  /// hold lasts until the returned Subscription is destroyed; a look already
+  /// waiting goes on waiting for @a output.
+  /// @pre The returned Subscription does not outlive this tree.
+  [[nodiscard]] static Subscription hold_lookups(
+      const BuildDirectoryTree& tree,
+      const std::filesystem::path& directory,
+      const std::filesystem::path& output);
 };
 
 }  // namespace makebelieve
