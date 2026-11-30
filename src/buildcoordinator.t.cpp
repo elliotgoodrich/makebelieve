@@ -535,11 +535,11 @@ class Fixture {
   void expect_inspection_starts_no_commands() {
     const std::size_t before = commands.started().size();
     const std::expected<std::vector<TreeEntry>, std::error_code> entries =
-        tree->ls("");
+        tree->ls_sync("");
     ASSERT_TRUE(entries.has_value());
     ASSERT_FALSE(entries->empty());
     for (const TreeEntry& entry : *entries) {
-      EXPECT_TRUE(tree->status(entry.name).has_value());
+      EXPECT_TRUE(tree->status_sync(entry.name).has_value());
     }
     EXPECT_EQ(commands.started().size(), before);
   }

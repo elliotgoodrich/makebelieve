@@ -94,8 +94,10 @@ std::vector<std::string> sorted_names(const std::vector<TreeEntry>& entries) {
 std::string diff_at(const DirectoryTree& a,
                     const DirectoryTree& b,
                     const std::filesystem::path& path) {
-  const std::expected<EntryInfo, std::error_code> status_a = a.status(path);
-  const std::expected<EntryInfo, std::error_code> status_b = b.status(path);
+  const std::expected<EntryInfo, std::error_code> status_a =
+      DirectoryTreeUtil::status(a, path);
+  const std::expected<EntryInfo, std::error_code> status_b =
+      DirectoryTreeUtil::status(b, path);
 
   if (status_a.has_value() != status_b.has_value()) {
     return std::format("{}: exists in {} but not the other", describe(path),
@@ -127,9 +129,9 @@ std::string diff_at(const DirectoryTree& a,
   }
 
   const std::expected<std::vector<TreeEntry>, std::error_code> ls_a =
-      a.ls(path);
+      DirectoryTreeUtil::ls(a, path);
   const std::expected<std::vector<TreeEntry>, std::error_code> ls_b =
-      b.ls(path);
+      DirectoryTreeUtil::ls(b, path);
   if (!ls_a.has_value() || !ls_b.has_value()) {
     return std::format("{}: failed to list {}", describe(path),
                        !ls_a.has_value() ? "a" : "b");
@@ -217,6 +219,36 @@ DirectoryTreeUtil::open(const DirectoryTree& tree,
     return std::unexpected(std::make_error_code(std::errc::operation_canceled));
   }
   return std::move(std::get<0>(*result));
+}
+
+namespace {
+
+// Blocks for @a sender, mapping stopped to `operation_canceled`.
+template <std::move_constructible T>
+std::expected<T, std::error_code> wait_for(FileSender<T> sender) {
+  auto result = stdexec::sync_wait(stdexec::write_env(
+      std::move(sender),
+      stdexec::prop{stdexec::get_stop_token, stdexec::inplace_stop_token{}}));
+  if (!result) {
+    return std::unexpected(std::make_error_code(std::errc::operation_canceled));
+  }
+  return std::move(std::get<0>(*result));
+}
+
+}  // namespace
+
+std::expected<EntryInfo, std::error_code> DirectoryTreeUtil::status(
+    const DirectoryTree& tree,
+    const std::filesystem::path& path,
+    const OpenContext& context) {
+  return wait_for(tree.status(path, context));
+}
+
+std::expected<std::vector<TreeEntry>, std::error_code> DirectoryTreeUtil::ls(
+    const DirectoryTree& tree,
+    const std::filesystem::path& path,
+    const OpenContext& context) {
+  return wait_for(tree.ls(path, context));
 }
 
 std::expected<std::string, std::error_code> DirectoryTreeUtil::read(

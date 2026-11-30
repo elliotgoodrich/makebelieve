@@ -64,13 +64,13 @@ class SharedHandleTree final : public DirectoryTree {
     m_files.insert_or_assign(path, std::move(*opened));
   }
 
-  [[nodiscard]] std::expected<EntryInfo, std::error_code> status(
+  [[nodiscard]] StatusSender status(
       const std::filesystem::path& path,
       const makebelieve::OpenContext& /*context*/ = {}) const override {
     return m_tree.status(path);
   }
 
-  [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls(
+  [[nodiscard]] ListSender ls(
       const std::filesystem::path& path,
       const makebelieve::OpenContext& /*context*/ = {}) const override {
     return m_tree.ls(path);

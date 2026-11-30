@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace makebelieve {
 
@@ -27,6 +28,18 @@ struct DirectoryTreeUtil {
   open(const DirectoryTree& tree,
        const std::filesystem::path& path,
        const OpenContext& context = {});
+  /// Blocks until @a tree says what is at @a path for @a context, as
+  /// @link open does. For no requester that is at once, as such a look never
+  /// waits.
+  [[nodiscard]] static std::expected<EntryInfo, std::error_code> status(
+      const DirectoryTree& tree,
+      const std::filesystem::path& path,
+      const OpenContext& context = {});
+  /// Blocks until @a tree lists @a path for @a context, as status() does.
+  [[nodiscard]] static std::expected<std::vector<TreeEntry>, std::error_code>
+  ls(const DirectoryTree& tree,
+     const std::filesystem::path& path,
+     const OpenContext& context = {});
   /// Blocks until @a tree reads up to @a size bytes from @a path at @a offset.
   /// Maps stopped to `operation_canceled` and rethrows sender exceptions.
   /// Supplies no stop request; must not run on an executor needed by the read.
