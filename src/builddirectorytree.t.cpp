@@ -46,6 +46,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -3800,6 +3801,337 @@ TEST_F(BuildDirectoryTreeMountLookupTest, ALookupFromNoBuildIsNotAnInput) {
 
   write_manifest("@/reader.txt = run read %out\n@/later.txt = run l %out\n");
   EXPECT_EQ(runs, 1);
+}
+
+// Imports: other manifests whose outputs go under a directory of `@/`.
+// ---------------------------------------------------------------------------
+
+// A runner whose output names the command it ran and where, recording each.
+CommandRunner echoing_where(std::vector<Command>& commands) {
+  return [&commands](Command command) {
+    commands.push_back(command);
+    return TestSupportUtil::finished(built("ran " + command.text + " in " +
+                                           command.directory.generic_string()));
+  };
+}
+
+TEST_F(BuildDirectoryTreeTest, ServesAnImportedManifestUnderItsPrefix) {
+  write_manifest(
+      "@/style.css = run sass style.scss %out\n"
+      "@/blog/ = import blog/build.makebelieve\n"
+      "    css = @/style.css\n");
+  source.make_directory("blog");
+  source.write_file("blog/build.makebelieve",
+                    "@/index.html = run pandoc --css $css index.md -o %out\n"
+                    "@/about.md = copy about.md\n");
+  std::vector<Command> commands;
+  const BuildDirectoryTree tree(source, echoing_where(commands));
+
+  EXPECT_EQ(read_output(tree, "blog/index.html"),
+            "ran pandoc --css @/style.css index.md -o %out in blog");
+  ASSERT_EQ(commands.size(), 1U);
+  EXPECT_EQ(commands[0].output, std::filesystem::path("blog/index.html"));
+  EXPECT_EQ(commands[0].directory, std::filesystem::path("blog"));
+  EXPECT_EQ(read_output(tree, "blog/about.md"), "ran blog/about.md in ");
+  EXPECT_EQ(commands[1].action, Manifest::Action::Copy);
+  EXPECT_EQ(read_output(tree, "style.css"), "ran sass style.scss %out in ");
+}
+
+TEST_F(BuildDirectoryTreeTest, AnEditToAnImportedManifestIsApplied) {
+  write_manifest("@/blog/ = import blog.makebelieve\n");
+  source.write_file("blog.makebelieve", "@/a.txt = run a %out\n");
+  std::vector<std::string> commands;
+  std::vector<std::string> problems;
+  const BuildDirectoryTree tree(
+      source, echoing(commands),
+      [&problems](const std::string& text) { problems.push_back(text); });
+  EXPECT_EQ(read_output(tree, "blog/a.txt"), "ran a %out");
+
+  source.write_file("blog.makebelieve",
+                    "@/a.txt = run a %out\n@/b.txt = run b %out\n");
+  EXPECT_EQ(output_size(tree, "blog/a.txt"), 10U);  // kept its built content
+  EXPECT_EQ(read_output(tree, "blog/b.txt"), "ran b %out");
+
+  // A bad edit names its file and keeps what was there, until it is fixed.
+  source.write_file("blog.makebelieve", "@/a.txt = run a %out\nnot a rule\n");
+  ASSERT_EQ(problems.size(), 1U);
+  EXPECT_TRUE(problems[0].starts_with("blog.makebelieve:2: ")) << problems[0];
+  EXPECT_EQ(output_size(tree, "blog/b.txt"), 10U);
+  EXPECT_EQ(tree.status_report().substr(0, 20), "blog.makebelieve:2: ");
+
+  source.write_file("blog.makebelieve", "@/c.txt = run c %out\n");
+  EXPECT_FALSE(tree.status_sync("blog/a.txt").has_value());
+  EXPECT_EQ(read_output(tree, "blog/c.txt"), "ran c %out");
+  EXPECT_EQ(tree.status_report(), "");
+
+  // Removing it is an edit too.
+  source.remove("blog.makebelieve");
+  ASSERT_EQ(problems.size(), 2U);
+  EXPECT_TRUE(problems[1].starts_with("blog.makebelieve: ")) << problems[1];
+  source.write_file("blog.makebelieve", "@/d.txt = run d %out\n");
+  EXPECT_EQ(read_output(tree, "blog/d.txt"), "ran d %out");
+}
+
+TEST_F(BuildDirectoryTreeTest, APatternImportFollowsTheFilesItMatches) {
+  write_manifest(
+      "@/$name/ = import posts/*{name}.makebelieve\n"
+      "    site = Example\n");
+  source.make_directory("posts");
+  source.write_file("posts/a.makebelieve",
+                    "@/extra.html = run render $name $site %out\n");
+  std::vector<std::string> commands;
+  const BuildDirectoryTree tree(source, echoing(commands));
+  EXPECT_EQ(read_output(tree, "a/extra.html"), "ran render a Example %out");
+
+  source.write_file("posts/b.makebelieve",
+                    "@/extra.html = run render $name $site %out\n");
+  EXPECT_EQ(read_output(tree, "b/extra.html"), "ran render b Example %out");
+
+  source.remove("posts/a.makebelieve");
+  EXPECT_FALSE(tree.status_sync("a").has_value());
+  EXPECT_EQ(output_size(tree, "b/extra.html"), 25U);
+}
+
+TEST_F(BuildDirectoryTreeTest, ImportsSeeTheRulesAboveThemAndNestInTurn) {
+  write_manifest(
+      "!page = run pandoc %in -o %out\n"
+      "@/blog/ = import blog/build.makebelieve\n");
+  source.make_directory("blog");
+  source.make_directory("blog/drafts");
+  source.write_file("blog/build.makebelieve",
+                    "@/index.html = !page index.md\n"
+                    "@/drafts/ = import drafts/build.makebelieve\n");
+  source.write_file("blog/drafts/build.makebelieve",
+                    "@/first.html = !page first.md\n");
+  std::vector<Command> commands;
+  const BuildDirectoryTree tree(source, echoing_where(commands));
+  EXPECT_EQ(read_output(tree, "blog/index.html"),
+            "ran pandoc index.md -o %out in blog");
+  EXPECT_EQ(read_output(tree, "blog/drafts/first.html"),
+            "ran pandoc first.md -o %out in blog/drafts");
+}
+
+TEST_F(BuildDirectoryTreeTest, ABadImportIsReportedInTheFileImportingIt) {
+  const std::vector<
+      std::tuple<std::string_view, std::string_view, std::string_view>>
+      cases = {
+          {"@/blog/ = import missing.makebelieve\n", "",
+           "missing.makebelieve: "},
+          {"@/blog/ = import blog.makebelieve\n    css = x\n",
+           "@/a.txt = run a %out\n",
+           "build.makebelieve:2: `@/blog/ = import blog.makebelieve` sets "
+           "`$css`, which `blog.makebelieve` never uses"},
+          {"@/blog/ = import blog.makebelieve\n",
+           "@/again/ = import build.makebelieve\n",
+           "blog.makebelieve:1: `@/again/ = import build.makebelieve` "
+           "imports `build.makebelieve`, which imports it in turn"},
+          {"@/blog/ = import blog.makebelieve\n", "@/a.txt = copy @/b.txt\n",
+           "blog.makebelieve:1: `@/blog/a.txt` copies `@/blog/b.txt`, which "
+           "is not declared"},
+      };
+  for (const auto& [manifest, imported, problem] : cases) {
+    write_manifest(manifest);
+    if (!imported.empty()) {
+      source.write_file("blog.makebelieve", imported);
+    }
+    std::vector<std::string> commands;
+    try {
+      const BuildDirectoryTree tree(source, echoing(commands));
+      ADD_FAILURE() << "expected " << manifest << " to be rejected";
+    } catch (const std::runtime_error& error) {
+      EXPECT_TRUE(std::string_view(error.what()).starts_with(problem))
+          << error.what();
+    }
+    if (!imported.empty()) {
+      source.remove("blog.makebelieve");
+    }
+  }
+}
+
+TEST_F(BuildDirectoryTreeTest, AConflictAcrossFilesNamesEachFile) {
+  write_manifest(
+      "@/blog/index.html = run ./gen.sh\n"
+      "@/blog/ = import blog.makebelieve\n");
+  source.write_file("blog.makebelieve", "@/index.html = run pandoc\n");
+  std::vector<std::string> commands;
+  const BuildDirectoryTree tree(source, echoing(commands));
+  EXPECT_EQ(open_error(tree, "blog/index.html"), std::errc::io_error);
+  EXPECT_EQ(tree.status_report(),
+            "@/blog/index.html is claimed by more than one rule:\n"
+            "    blog.makebelieve:1: @/index.html = run pandoc\n"
+            "    build.makebelieve:1: @/blog/index.html = run ./gen.sh\n");
+}
+
+// A command an import gives a working directory runs there, though what it
+// reads is still relative to the manifest's directory, so changing it
+// rebuilds the output.
+TEST_F(BuildDirectoryTreeTest, RunsAnImportedCommandInItsWorkingDirectory) {
+  using namespace std::chrono_literals;
+
+  std::filesystem::create_directories(work / "blog");
+  write_input("blog/post.txt", "v1");
+  write_input("build.makebelieve", "@/blog/ = import blog/build.makebelieve\n");
+  write_input("blog/build.makebelieve",
+              "@/post.txt = capture cmake -E cat post.txt\n");
+  const RealDirectoryTree real_source(work, io);
+  const BuildDirectoryTree tree(real_source, shell());
+  EXPECT_EQ(read_output(tree, "blog/post.txt"), "v1");
+
+  write_input("blog/post.txt", "v2-changed");
+  std::string content;
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  do {
+    std::this_thread::sleep_for(50ms);
+    content = read_output(tree, "blog/post.txt");
+  } while (content != "v2-changed" &&
+           std::chrono::steady_clock::now() < deadline);
+  EXPECT_EQ(content, "v2-changed");
+}
+
+// A runner whose `gen %out` builds a manifest - `text`, or fails if `fails` -
+// reading gen.txt, and whose other commands say what they ran and where.
+class Generator {
+  std::mutex m_mutex;
+  std::string m_text;
+  bool m_fails = false;
+  int m_runs = 0;
+
+ public:
+  void set(std::string text, bool fails = false) {
+    const std::lock_guard lock(m_mutex);
+    m_text = std::move(text);
+    m_fails = fails;
+  }
+
+  [[nodiscard]] int runs() {
+    const std::lock_guard lock(m_mutex);
+    return m_runs;
+  }
+
+  [[nodiscard]] CommandRunner runner() {
+    return [this](const Command& command) {
+      if (command.text != "gen %out") {
+        return TestSupportUtil::finished(
+            built("ran " + command.text + " in " +
+                  command.directory.generic_string()));
+      }
+      const std::lock_guard lock(m_mutex);
+      ++m_runs;
+      if (m_fails) {
+        return TestSupportUtil::finished(std::unexpected(BuildFailure(
+            std::make_error_code(std::errc::io_error), {Input("gen.txt")})));
+      }
+      return TestSupportUtil::finished(
+          BuildOutput{.content = m_text, .inputs = {Input("gen.txt")}});
+    };
+  }
+};
+
+constexpr std::string_view k_generating =
+    "@/gen/blog.makebelieve = run gen %out\n"
+    "@/blog/ = import @/gen/blog.makebelieve\n";
+
+// Whether a look at @a path, as through the mount, finds something there.
+bool found(const BuildDirectoryTree& tree, const std::filesystem::path& path) {
+  const auto looked =
+      TestSupportUtil::await_look(tree.status(path, k_somebody));
+  return looked.has_value() && looked->has_value();
+}
+
+// A generated manifest has no rules until it is built - which a look in its
+// directory of outputs waits for - and then its commands run beside it; once
+// what it read changes, it is rebuilt, and its rules follow.
+TEST_F(BuildDirectoryTreeTest, ServesAGeneratedManifestOnceBuilt) {
+  source.write_file("gen.txt", "v1");
+  write_manifest(k_generating);
+  Generator generator;
+  generator.set("@/a.txt = run a %out\n@/b.txt = copy @/a.txt\n");
+  const BuildDirectoryTree tree(source, generator.runner());
+  EXPECT_FALSE(tree.status_sync("blog").has_value());
+  EXPECT_EQ(generator.runs(), 0);
+
+  // The directory itself is not there until it is built.
+  EXPECT_TRUE(found(tree, "blog"));
+  EXPECT_EQ(generator.runs(), 1);
+  EXPECT_TRUE(found(tree, "blog/a.txt"));
+  EXPECT_EQ(read_output(tree, "blog/a.txt"), "ran a %out in @/gen");
+  EXPECT_EQ(read_output(tree, "blog/b.txt"), "ran a %out in @/gen");
+
+  generator.set("@/c.txt = run c %out\n");
+  source.write_file("gen.txt", "v2");
+  EXPECT_TRUE(found(tree, "blog/c.txt"));
+  EXPECT_EQ(generator.runs(), 2);
+  EXPECT_FALSE(tree.status_sync("blog/a.txt").has_value());
+  EXPECT_EQ(read_output(tree, "blog/c.txt"), "ran c %out in @/gen");
+}
+
+// A generated manifest with bad lines, or whose build fails, is reported and
+// keeps the rules it last had - and a look in its directory of outputs goes
+// through to them - until it is fixed.
+TEST_F(BuildDirectoryTreeTest, AGeneratedManifestKeepsItsLastGoodRules) {
+  source.write_file("gen.txt", "v1");
+  write_manifest(k_generating);
+  Generator generator;
+  generator.set("@/a.txt = run a %out\n");
+  std::mutex mutex;
+  std::vector<std::string> problems;
+  const BuildDirectoryTree tree(source, generator.runner(),
+                                [&](const std::string& text) {
+                                  const std::lock_guard lock(mutex);
+                                  problems.push_back(text);
+                                });
+  EXPECT_TRUE(found(tree, "blog/a.txt"));
+
+  generator.set("@/a.txt = run a %out\nnot a rule\n");
+  source.write_file("gen.txt", "v2");
+  EXPECT_TRUE(found(tree, "blog/a.txt"));
+  EXPECT_EQ(generator.runs(), 2);
+  {
+    const std::lock_guard lock(mutex);
+    ASSERT_EQ(problems.size(), 1U);
+    EXPECT_TRUE(problems[0].starts_with("@/gen/blog.makebelieve:2: "))
+        << problems[0];
+  }
+  EXPECT_TRUE(tree.status_report().starts_with("@/gen/blog.makebelieve:2: "))
+      << tree.status_report();
+
+  generator.set("", true);
+  source.write_file("gen.txt", "v3");
+  EXPECT_TRUE(found(tree, "blog/a.txt"));
+  EXPECT_EQ(generator.runs(), 3);
+  EXPECT_EQ(read_output(tree, "blog/a.txt"), "ran a %out in @/gen");
+
+  generator.set("@/b.txt = run b %out\n");
+  source.write_file("gen.txt", "v4");
+  EXPECT_TRUE(found(tree, "blog/b.txt"));
+  EXPECT_FALSE(tree.status_sync("blog/a.txt").has_value());
+  EXPECT_EQ(tree.status_report(), "");
+}
+
+// A generated manifest restored from the cache brings back the outputs it
+// declares, built as they were, with nothing built again.
+TEST_F(BuildDirectoryTreeCacheTest, AGeneratedManifestComesBackWithItsOutputs) {
+  source.write_file("gen.txt", "v1");
+  write_manifest(k_generating);
+  Generator generator;
+  generator.set("@/a.txt = run a %out\n");
+  EXPECT_EQ(first_run(generator.runner(), {"blog/a.txt"}),
+            std::vector<std::string>{"ran a %out in @/gen"});
+  EXPECT_EQ(generator.runs(), 1);
+
+  int others = 0;
+  const BuildDirectoryTree tree(
+      source,
+      [&](const Command& command) {
+        ++others;
+        return generator.runner()(command);
+      },
+      {}, &reopen());
+  ASSERT_TRUE(tree.status_sync("blog/a.txt").has_value());
+  EXPECT_EQ(read_output(tree, "blog/a.txt"), "ran a %out in @/gen");
+  EXPECT_EQ(others, 0);
+  EXPECT_EQ(recorded(), (std::vector<std::filesystem::path>{
+                            "blog/a.txt", "gen/blog.makebelieve"}));
 }
 
 }  // namespace

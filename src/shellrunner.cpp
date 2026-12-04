@@ -13,6 +13,7 @@
 #include <exec/task.hpp>
 #include <stdexec/execution.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <expected>
 #include <filesystem>
@@ -131,6 +132,20 @@ std::string substitute_out(std::string_view command,
     result += replacement;
     pos = found + k_out_placeholder.size();
   }
+}
+
+// @a directory as a command runs in it: one under `@/` is that directory of
+// outputs under @a mountpoint, as an absolute path; any other is left
+// relative to the working directory.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): named by the comment
+std::filesystem::path in_mount(const std::filesystem::path& directory,
+                               const std::filesystem::path& mountpoint) {
+  const std::string text = directory.generic_string();
+  if (text == "@" || text.starts_with(k_generated_prefix)) {
+    return mountpoint / std::filesystem::path(text.substr(
+                            std::min(text.size(), k_generated_prefix.size())));
+  }
+  return directory;
 }
 
 // Replaces every `@/<path>` in @a command with that output's path under
@@ -308,10 +323,11 @@ const std::error_category& build_error_category() {
 
 exec::task<BuildResult> detail::run_shell_command(
     IoContext& io,
-    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): named by the header
+    // NOLINTBEGIN(bugprone-easily-swappable-parameters): named by the header
     std::filesystem::path working_directory,
     std::filesystem::path mountpoint,
     std::filesystem::path scratch_directory,
+    // NOLINTEND(bugprone-easily-swappable-parameters)
     Command command,
     BuildProcessTracker& tracker,
     stdexec::inplace_stop_token stop) {
@@ -374,10 +390,11 @@ exec::task<BuildResult> detail::run_shell_command(
   }
   ProcessUtil::Result result = co_await ProcessUtil::run(
       io, working_directory, text, tracker, command.output, stop,
-      CaptureOptions{.standard_output = k_kept_diagnostics,
-                     .standard_error = k_kept_diagnostics,
-                     .standard_output_file =
-                         capture ? std::optional(kept) : std::nullopt});
+      CaptureOptions{
+          .standard_output = k_kept_diagnostics,
+          .standard_error = k_kept_diagnostics,
+          .standard_output_file = capture ? std::optional(kept) : std::nullopt,
+          .directory = in_mount(command.directory, mountpoint)});
   if (!result.has_value()) {
     co_return std::unexpected(result.error());
   }

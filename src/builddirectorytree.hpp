@@ -112,8 +112,10 @@ class BuildDirectoryTree : public DirectoryTree {
 
  public:
   /// Told why a changed manifest was rejected, one problem per line (such as
-  /// `build.makebelieve:3: expected ...`). Called on the source's watcher
-  /// thread.
+  /// `build.makebelieve:3: expected ...`) - or why a generated manifest's
+  /// latest build was, which rejects only that manifest's change. Called on
+  /// the source's watcher thread, or wherever a generated manifest's build
+  /// finished.
   using ManifestErrorHandler = std::function<void(const std::string& problems)>;
 
   /// Told of each build that failed, as @link status_report describes it: a

@@ -690,13 +690,15 @@ int shell_status(int status) noexcept {
 
 // The traced child, created by clone_process() in a fresh user, mount and pid
 // namespace, of which it is the init: it sets up a private FUSE mount on @a cwd
-// and then runs the command under it as run_as_init() does - or _exit()s. It
+// and then runs the command under it, in @a run_in - @a cwd or a directory
+// beneath it - as run_as_init() does - or _exit()s. It
 // never returns. Mounting directly on @a cwd keeps parent directories
 // untracked, since ".." resolves out of the mount; only paths under @a cwd
 // reach the tracer. Nothing in the child allocates or takes a lock, so uid_map
 // and gid_map arrive pre-formatted.
 // NOLINTBEGIN(bugprone-easily-swappable-parameters)
 [[noreturn]] void run_traced_child(const std::filesystem::path& cwd,
+                                   const std::filesystem::path& run_in,
                                    const std::string& command,
                                    int stdout_fd,
                                    int stderr_fd,
@@ -772,7 +774,7 @@ int shell_status(int status) noexcept {
   }
   ::close(handoff_sock);
 
-  run_as_init(cwd, command);
+  run_as_init(run_in, command);
 }
 
 // A running command: the init of its own pid namespace, which runs the
@@ -1260,17 +1262,19 @@ class TracingSetup {
   }
 
   // In the child: sets up tracing under @a root and, once released, runs
-  // @a command with its standard output on @a stdout_fd and its standard error
-  // on @a stderr_fd - or, if
+  // @a command in @a run_in, @a root or a directory beneath it, with its
+  // standard output on @a stdout_fd and its standard error on @a stderr_fd -
+  // or, if
   // @a forced_error is set, fails setup with it first. Never returns.
   [[noreturn]] void run_child(const std::filesystem::path& root,
+                              const std::filesystem::path& run_in,
                               const std::string& command,
                               int stdout_fd,
                               int stderr_fd,
                               int forced_error) {
     m_parent.reset();
-    run_traced_child(root, command, stdout_fd, stderr_fd, m_uid_map, m_gid_map,
-                     m_child.release(), forced_error);
+    run_traced_child(root, run_in, command, stdout_fd, stderr_fd, m_uid_map,
+                     m_gid_map, m_child.release(), forced_error);
   }
 
   // In the parent, once the child is launched: lets go of its end.
@@ -1358,6 +1362,9 @@ exec::task<ProcessUtil::Result> run_traced(IoContext& io,
     }
   });
 
+  // Worked out here, as the child may not allocate.
+  const std::filesystem::path run_in =
+      options.directory.empty() ? root : root / options.directory;
   int pidfd = -1;
   const pid_t pid = clone_process(
       CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_PIDFD, &pidfd);
@@ -1367,7 +1374,7 @@ exec::task<ProcessUtil::Result> run_traced(IoContext& io,
   if (pid == 0) {
     out_read.reset();
     err_read.reset();
-    setup->run_child(root, command, out_write.get(), err_write.get(),
+    setup->run_child(root, run_in, command, out_write.get(), err_write.get(),
                      forced_setup_error);
   }
   ChildProcess child(pid, UniqueFd(pidfd));

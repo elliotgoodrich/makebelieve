@@ -18,6 +18,7 @@
 #include <stdexec/execution.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
@@ -152,6 +153,27 @@ std::function<void()> take_before_publish() {
 // while waiting on this one's.
 thread_local const void* t_layout_holder = nullptr;
 
+// The trees whose gate - which source changes, and reloads of the manifest,
+// are made under - this thread holds: a reload asked for while one is held is
+// left to whoever holds it, rather than waiting on it.
+thread_local std::vector<const void*> t_gates_held;
+
+// Notes, for as long as it lives, that this thread holds @a tree's gate.
+class GateHeld {
+ public:
+  explicit GateHeld(const void* tree) { t_gates_held.push_back(tree); }
+  ~GateHeld() { t_gates_held.pop_back(); }
+  GateHeld(const GateHeld&) = delete;
+  GateHeld& operator=(const GateHeld&) = delete;
+  GateHeld(GateHeld&&) = delete;
+  GateHeld& operator=(GateHeld&&) = delete;
+
+  // Whether this thread holds @a tree's gate.
+  [[nodiscard]] static bool holds(const void* tree) {
+    return std::ranges::contains(t_gates_held, tree);
+  }
+};
+
 // The layout lock of @a tree, held - or, given `std::try_to_lock`, held only
 // if it was free - noting that this thread holds it.
 class LayoutLock {
@@ -274,39 +296,6 @@ void append_reason(std::string& report, const std::error_code& error) {
   }
 }
 
-// Reads the rules of the manifest in @a source, or describes - one problem per
-// line - why the manifest could not be read or has lines it cannot accept. No
-// manifest at all means no rules.
-std::expected<std::vector<Manifest::Rule>, std::string> read_rules(
-    const DirectoryTree& source) {
-  const std::expected<std::string, std::error_code> manifest =
-      DirectoryTreeUtil::wait_read(
-          DirectoryTreeUtil::read_whole(source, k_manifest_name));
-  if (!manifest.has_value()) {
-    if (manifest.error() == std::errc::no_such_file_or_directory) {
-      return {};
-    }
-    return std::unexpected(
-        std::format("{}: {}", k_manifest_name, manifest.error().message()));
-  }
-
-  const Manifest parsed = Manifest::parse(*manifest);
-  if (!parsed.errors().empty()) {
-    std::string problems;
-    for (const Manifest::Error& error : parsed.errors()) {
-      if (!problems.empty()) {
-        problems += '\n';
-      }
-      problems +=
-          std::format("{}:{}: {}", k_manifest_name, error.line, error.message);
-    }
-    return std::unexpected(std::move(problems));
-  }
-
-  return std::vector<Manifest::Rule>(parsed.rules().begin(),
-                                     parsed.rules().end());
-}
-
 // One rule's claim on a path, as a `status` output names it when more than one
 // rule claims that path.
 struct Claim {
@@ -315,7 +304,9 @@ struct Claim {
   // directory.
   Command command;
 
-  // The line of the manifest declaring the rule, and the rule as it spells it.
+  // The manifest file declaring the rule, its line there, and the rule as it
+  // spells it.
+  std::filesystem::path file;
   std::size_t line = 0;
   std::string rule;
 
@@ -364,6 +355,246 @@ void for_each_file(const DirectoryTree& source,
   }
 }
 
+// Inserts @a directory, and every directory on the way to it, into
+// @a directories, by their keys: any of them coming or going changes what is
+// in it.
+void insert_with_ancestors(std::set<std::filesystem::path>& directories,
+                           std::filesystem::path directory) {
+  while (directories.insert(FileSystemUtil::path_key(directory)).second &&
+         !directory.empty()) {
+    directory = directory.parent_path();
+  }
+}
+
+// What reading a manifest and every file it imports found: their rules, or
+// why - one problem per line - they could not be read or have lines that
+// cannot be accepted; and, either way, what a change to would change them.
+struct LoadedManifest {
+  std::expected<std::vector<Manifest::Rule>, std::string> rules;
+
+  // Every manifest file read, or looked for and missing.
+  std::vector<std::filesystem::path> files;
+
+  // Every directory whose entries decide which files a pattern import
+  // matches, and every directory on the way to one, by key; and those a
+  // pattern import lists every directory beneath.
+  std::set<std::filesystem::path> directories;
+  std::set<std::filesystem::path> recursive_directories;
+
+  // Each import of an output - a generated manifest - with the directory of
+  // outputs it gives that manifest, whose lookups wait for it.
+  struct Generated {
+    std::filesystem::path prefix;
+    std::filesystem::path output;
+  };
+  std::vector<Generated> generated;
+
+  // The text of each generated manifest whose rules were taken: the one just
+  // built, or the last good one.
+  std::map<std::filesystem::path, std::string> generated_texts;
+
+  // Why a generated manifest's latest text was passed over for its last good
+  // one, or for nothing, one problem per line - which, unlike a problem
+  // anywhere else, rejects only that manifest.
+  std::string generated_problems;
+};
+
+// The text of the generated manifest @a output as built, if it is up to date
+// and built without failing.
+using GeneratedReader =
+    std::function<std::optional<std::string>(const std::filesystem::path&)>;
+
+// Reads the manifest in @a source and, as its imports say, the files it
+// imports, and theirs - a generated manifest's text as @a read_generated
+// gives it, or else as @a last_good last had it. No manifest at all means no
+// rules.
+LoadedManifest load_manifest(
+    const DirectoryTree& source,
+    const GeneratedReader& read_generated = {},
+    const std::map<std::filesystem::path, std::string>& last_good = {}) {
+  LoadedManifest loaded;
+  std::vector<Manifest::Rule> rules;
+  std::vector<std::string> problems;
+  // How many problems were reported, each one seen before too.
+  std::size_t reported = 0;
+  const auto problem = [&](std::string text) {
+    ++reported;
+    if (!std::ranges::contains(problems, text)) {
+      problems.push_back(std::move(text));
+    }
+  };
+  std::vector<std::string> generated_problems;
+
+  // Reads @a file - or takes @a given as its text - imported as @a context
+  // says through @a chain - each file importing the next, @a file last - and
+  // loads what it imports in turn. Returns the variables it used, or nullopt
+  // if it could not be read.
+  // NOLINTNEXTLINE(misc-no-recursion): as deep as imports go, which end
+  const auto load = [&](const auto& self, const std::filesystem::path& file,
+                        const Manifest::Context& context,
+                        std::vector<std::filesystem::path>& chain,
+                        const std::string* given)
+      -> std::optional<std::set<std::string, std::less<>>> {
+    const std::string name = file.generic_string();
+    std::expected<std::string, std::error_code> text;
+    if (given != nullptr) {
+      text = *given;
+    } else {
+      loaded.files.push_back(file);
+      text = DirectoryTreeUtil::wait_read(
+          DirectoryTreeUtil::read_whole(source, file));
+    }
+    if (!text.has_value()) {
+      if (chain.size() == 1 &&
+          text.error() == std::errc::no_such_file_or_directory) {
+        return std::set<std::string, std::less<>>();
+      }
+      problem(std::format("{}: {}", name, text.error().message()));
+      return std::nullopt;
+    }
+
+    const Manifest parsed = Manifest::parse(*text, context);
+    for (const Manifest::Error& error : parsed.errors()) {
+      problem(std::format("{}:{}: {}", name, error.line, error.message));
+    }
+    for (const Manifest::Rule& rule : parsed.rules()) {
+      Manifest::Rule& kept = rules.emplace_back(rule);
+      kept.file = file;
+    }
+
+    for (const Manifest::Import& import : parsed.imports()) {
+      std::vector<Manifest::Import> imports;
+      if (!import.is_pattern()) {
+        imports.push_back(import);
+      } else {
+        if (import.pattern->recursive) {
+          loaded.recursive_directories.insert(
+              FileSystemUtil::path_key(import.pattern->directory));
+        }
+        insert_with_ancestors(loaded.directories, import.pattern->directory);
+        for_each_file(
+            source, import.pattern->directory, import.pattern->recursive,
+            [&](const std::filesystem::path& path) {
+              if (std::optional<Manifest::Import> matched =
+                      Manifest::instantiate(import, path.generic_string())) {
+                imports.push_back(std::move(*matched));
+              }
+            });
+      }
+      for (const Manifest::Import& one : imports) {
+        if (std::ranges::any_of(chain, [&](const std::filesystem::path& in) {
+              return FileSystemUtil::path_key(in) ==
+                     FileSystemUtil::path_key(one.path);
+            })) {
+          problem(
+              std::format("{}:{}: `{}` imports `{}`, which imports it in "
+                          "turn, so its outputs would never end",
+                          name, one.line, one.text, one.path.generic_string()));
+          continue;
+        }
+        Manifest::Context imported{
+            .prefix = one.prefix,
+            .directory = one.directory.value_or(one.path.parent_path()),
+            .variables = {},
+            .rules = one.rules};
+        for (const auto& [variable, set] : one.variables) {
+          imported.variables.emplace(variable, set.value);
+        }
+        chain.push_back(one.path);
+        std::optional<std::set<std::string, std::less<>>> used;
+        const std::string imported_name = one.path.generic_string();
+        if (!imported_name.starts_with("@/")) {
+          used = self(self, one.path, imported, chain, nullptr);
+        } else {
+          // Its text as just built, else as last loaded - each taken only if
+          // it, and everything it imports, loads without a problem, which
+          // is otherwise reported as one of its own.
+          const std::filesystem::path output(imported_name.substr(2));
+          loaded.generated.push_back(LoadedManifest::Generated{
+              .prefix = one.prefix, .output = output});
+          std::vector<std::string> candidates;
+          if (read_generated) {
+            if (std::optional<std::string> built = read_generated(output)) {
+              candidates.push_back(std::move(*built));
+            }
+          }
+          if (const auto last = last_good.find(output);
+              last != last_good.end() &&
+              (candidates.empty() || candidates.front() != last->second)) {
+            candidates.push_back(last->second);
+          }
+          for (const std::string& candidate : candidates) {
+            const std::size_t problems_before = problems.size();
+            const std::size_t reported_before = reported;
+            const std::size_t rules_before = rules.size();
+            const std::size_t generated_before = loaded.generated.size();
+            used = self(self, one.path, imported, chain, &candidate);
+            if (reported == reported_before) {
+              loaded.generated_texts.insert_or_assign(output, candidate);
+              break;
+            }
+            used.reset();
+            for (std::string& text : std::ranges::subrange(
+                     problems.begin() +
+                         static_cast<std::ptrdiff_t>(problems_before),
+                     problems.end())) {
+              if (!std::ranges::contains(generated_problems, text)) {
+                generated_problems.push_back(std::move(text));
+              }
+            }
+            problems.resize(problems_before);
+            reported = reported_before;
+            rules.erase(
+                rules.begin() + static_cast<std::ptrdiff_t>(rules_before),
+                rules.end());
+            loaded.generated.resize(generated_before);
+          }
+        }
+        chain.pop_back();
+        if (!used.has_value()) {
+          continue;
+        }
+        for (const auto& [variable, set] : one.variables) {
+          if (!set.captured && !used->contains(variable)) {
+            problem(std::format("{}:{}: `{}` sets `${}`, which `{}` never uses",
+                                name, set.line, one.text, variable,
+                                one.path.generic_string()));
+          }
+        }
+      }
+    }
+    return parsed.used_variables();
+  };
+
+  std::vector<std::filesystem::path> chain = {
+      std::filesystem::path(k_manifest_name)};
+  load(load, chain.front(), Manifest::Context{}, chain, nullptr);
+  for (const std::string& text : generated_problems) {
+    if (!loaded.generated_problems.empty()) {
+      loaded.generated_problems += '\n';
+    }
+    loaded.generated_problems += text;
+  }
+
+  for (const Manifest::Error& error : Manifest::link(rules)) {
+    problem(std::format("{}:{}: {}", error.file.generic_string(), error.line,
+                        error.message));
+  }
+  if (problems.empty()) {
+    loaded.rules = std::move(rules);
+  } else {
+    std::string joined;
+    for (const std::string& text : problems) {
+      if (!joined.empty()) {
+        joined += '\n';
+      }
+      joined += text;
+    }
+    loaded.rules = std::unexpected(std::move(joined));
+  }
+  return loaded;
+}
+
 // Finds every path @a rules claim, a pattern rule claiming one for every file
 // in @a source its pattern matches right now and every output it matches.
 // Two rules may claim the same path, or one may claim a path as a file where
@@ -378,7 +609,9 @@ Expansion expand_rules(const DirectoryTree& source,
     claims[simple.output].push_back(
         Claim{.command = Command{.output = simple.output,
                                  .action = simple.action,
-                                 .text = simple.command},
+                                 .text = simple.command,
+                                 .directory = simple.directory},
+              .file = rule.file,
               .line = rule.line,
               .rule = rule.text,
               .matched = std::move(matched)});
@@ -461,8 +694,8 @@ Expansion expand_rules(const DirectoryTree& source,
       continue;
     }
     std::ranges::sort(all, [](const Claim& a, const Claim& b) {
-      return std::tie(a.line, a.matched, a.command.output) <
-             std::tie(b.line, b.matched, b.command.output);
+      return std::tie(a.file, a.line, a.matched, a.command.output) <
+             std::tie(b.file, b.line, b.matched, b.command.output);
     });
     expansion.conflicts.emplace(output, std::move(all));
   }
@@ -504,6 +737,14 @@ class BuildDirectoryTree::Impl {
   // Of those, each that a pattern lists every directory beneath, so a change
   // to any of them may change what it matches.
   std::set<std::filesystem::path> m_recursive_directories;
+
+  // Every manifest file the manifest was last read from, or looked for, and
+  // the directories deciding which files its pattern imports match, as
+  // load_manifest() found them: a change to any is a change to the manifest.
+  // Touched only as m_rules is.
+  std::vector<std::filesystem::path> m_manifest_files;
+  std::set<std::filesystem::path> m_import_directories;
+  std::set<std::filesystem::path> m_recursive_import_directories;
 
   // Every declared output mapped to the command that (re)builds it, following
   // the manifest and the files its patterns match as they change.
@@ -672,9 +913,32 @@ class BuildDirectoryTree::Impl {
   struct Hold {
     std::filesystem::path directory;
     std::filesystem::path output;
+
+    // Whether a look at the directory itself waits too, as it may not be
+    // there until the output is.
+    bool itself = false;
   };
   std::mutex m_holds_mutex;
   std::list<Hold> m_holds;
+
+  // The text of each generated manifest whose rules are in use, which a later
+  // load falls back on if what it is built as next cannot be. Touched only
+  // with the gate held.
+  std::map<std::filesystem::path, std::string> m_generated_texts;
+
+  // The hold each import of a generated manifest puts on lookups in its
+  // directory of outputs, by that directory and the manifest. Touched only
+  // with the gate held.
+  std::map<std::pair<std::filesystem::path, std::filesystem::path>,
+           Subscription>
+      m_generated_holds;
+
+  // Every output imported as a manifest. Guarded by m_mutex.
+  std::set<std::filesystem::path> m_generated_outputs;
+
+  // Whether the manifest is to be reloaded once whoever holds the gate is
+  // done: a generated manifest was built while it was held.
+  std::atomic<bool> m_reload_pending = false;
 
   // Every build under way. Destruction requests a stop through it, telling
   // those builds their results are no longer wanted, then joins it, so none
@@ -723,22 +987,26 @@ class BuildDirectoryTree::Impl {
           "one",
           k_manifest_name));
     }
-    auto rules = read_rules(m_source);
-    if (!rules.has_value()) {
-      throw std::runtime_error(rules.error());
+    // Nothing is built yet, so no generated manifest has rules.
+    const std::lock_guard gate_lock(m_gate->mutex);
+    const GateHeld held(this);
+    LoadedManifest loaded = load_manifest(m_source);
+    if (!loaded.rules.has_value()) {
+      throw std::runtime_error(loaded.rules.error());
     }
-    set_rules(std::move(*rules));
+    accept_manifest(std::move(loaded));
 
     // Subscribe only once the outputs are in place, so the callback cannot race
     // the constructor. Restoring from the cache holds the callback off
     // meanwhile, so a change that lands while stamps are compared is applied
     // after - never lost between a stamp and the subscription.
-    const std::lock_guard gate_lock(m_gate->mutex);
     m_source_subscription = source.subscribe_to_changes(
         [this, gate = m_gate](const DirectoryTreeDiff& diff) {
           const std::lock_guard lock(gate->mutex);
           if (gate->open) {
+            const GateHeld held(this);
             on_source_change(diff);
+            run_pending_reloads();
           }
         });
     if (m_cache != nullptr) {
@@ -746,10 +1014,19 @@ class BuildDirectoryTree::Impl {
       // the rest builds afresh. Never thrown out of here, where a callback
       // may already be waiting on the gate to run against this object.
       try {
-        restore_from_cache();
+        // A generated manifest restored brings rules whose outputs may be
+        // restored in turn - and so on, each manifest once.
+        std::set<std::filesystem::path> imported;
+        restore_from_cache(false);
+        while (restored_generated(imported)) {
+          reload_manifest();
+          restore_from_cache(false);
+        }
+        restore_from_cache(true);
       } catch (...) {  // NOLINT(bugprone-empty-catch)
       }
     }
+    run_pending_reloads();
   }
 
   ~Impl() {
@@ -969,16 +1246,19 @@ class BuildDirectoryTree::Impl {
   }
 
   // Makes looks beneath @a directory wait for @a output, as
-  // BuildDirectoryTreeTestUtil::hold_lookups() describes.
+  // BuildDirectoryTreeTestUtil::hold_lookups() describes - and, if
+  // @a itself, a look at @a directory too.
   [[nodiscard]] Subscription hold_lookups(
       const std::filesystem::path& directory,
-      const std::filesystem::path& output) {
+      const std::filesystem::path& output,
+      bool itself = false) {
     std::list<Hold>::iterator ours;
     {
       const std::lock_guard lock(m_holds_mutex);
       ours = m_holds.insert(m_holds.end(),
                             Hold{.directory = directory_key(directory),
-                                 .output = directory_key(output)});
+                                 .output = directory_key(output),
+                                 .itself = itself});
     }
     return Subscription([this, ours] {
       const std::lock_guard lock(m_holds_mutex);
@@ -1320,7 +1600,7 @@ class BuildDirectoryTree::Impl {
       const std::lock_guard lock(m_holds_mutex);
       for (const Hold& hold : m_holds) {
         if (DirectoryTreeUtil::is_within(*normal, hold.directory) ||
-            (listing && *normal == hold.directory)) {
+            ((listing || hold.itself) && *normal == hold.directory)) {
           held.emplace_back(
               std::distance(hold.directory.begin(), hold.directory.end()),
               hold.output);
@@ -1331,7 +1611,7 @@ class BuildDirectoryTree::Impl {
     std::vector<std::filesystem::path> outputs;
     const std::lock_guard lock(m_mutex);
     for (auto& [depth, output] : held) {
-      if (awaits_build(output)) {
+      if (awaits_build(output) && !passed_over_locked(output)) {
         outputs.push_back(std::move(output));
       }
     }
@@ -1363,16 +1643,34 @@ class BuildDirectoryTree::Impl {
       // Unlocked: it may read /proc.
       requester = m_coordinator->resolve(context.requester_pid);
     }
-    for (std::filesystem::path& output : outputs) {
+    for (const std::filesystem::path& output : outputs) {
       if (requester == output) {
         continue;
       }
-      if (const std::error_code error = co_await build_as(
-              std::move(output), requester, context.trace_lane)) {
+      if (const std::error_code error =
+              co_await build_as(output, requester, context.trace_lane)) {
+        if (passed_over(output)) {
+          continue;
+        }
         co_return std::unexpected(error);
       }
     }
     co_return std::expected<void, std::error_code>{};
+  }
+
+  // Whether @a output is a generated manifest whose last build failed, and is
+  // not being built again: its last good rules stand in for it, so a lookup
+  // waits for nothing. @pre m_mutex is held.
+  [[nodiscard]] bool passed_over_locked(
+      const std::filesystem::path& output) const {
+    return m_generated_outputs.contains(output) &&
+           m_failures.contains(output) && !m_in_flight.contains(output);
+  }
+
+  // As passed_over_locked(), taking m_mutex.
+  [[nodiscard]] bool passed_over(const std::filesystem::path& output) {
+    const std::lock_guard lock(m_mutex);
+    return passed_over_locked(output);
   }
 
   // Whether @a output is a path the manifest declares, whether one rule
@@ -1742,6 +2040,12 @@ class BuildDirectoryTree::Impl {
       m_on_build_failure(failure_report);
     }
 
+    // A generated manifest's rules are in place too before anything waiting
+    // on it - a lookup in its directory of outputs - is released.
+    if (result.has_value()) {
+      reload_after_build(output);
+    }
+
     // Only now the content is in place may a waiting open() be released.
     m_coordinator->complete(
         attempt, result.has_value() ? std::error_code() : result.error().error);
@@ -1816,8 +2120,8 @@ class BuildDirectoryTree::Impl {
     append_output(report, output);
     report += " is claimed by more than one rule:\n";
     for (const Claim& claim : claims) {
-      report +=
-          std::format("    {}:{}: {}", k_manifest_name, claim.line, claim.rule);
+      report += std::format("    {}:{}: {}", claim.file.generic_string(),
+                            claim.line, claim.rule);
       const bool matched = !claim.matched.empty();
       const bool above = claim.command.output != output;
       if (matched || above) {
@@ -2315,10 +2619,11 @@ class BuildDirectoryTree::Impl {
     return true;
   }
 
-  // Serves every output whose cached build still holds as built, and drops
-  // every other record. Called from the constructor, with source changes held
-  // off.
-  void restore_from_cache() {
+  // Serves every output whose cached build still holds as built, and - if
+  // @a final - drops every other record: until then a record may yet be of an
+  // output a generated manifest restored since declares. Called from the
+  // constructor, with source changes held off.
+  void restore_from_cache(bool final) {
     std::vector<BuildCache::Record> records;
     try {
       records = m_cache->records();
@@ -2340,8 +2645,13 @@ class BuildDirectoryTree::Impl {
       for (const BuildCache::Record& record : records) {
         const std::filesystem::path& output = record.command.output;
         if (!record_holds(output, restoring)) {
-          dropped.push_back(output);
+          if (final) {
+            dropped.push_back(output);
+          }
           continue;
+        }
+        if (const std::lock_guard lock(m_mutex); !m_stale.contains(output)) {
+          continue;  // restored by an earlier pass
         }
         // Its placeholder is already in place, so its directories are too.
         // Served from the cache's own file, which is never rewritten.
@@ -2359,11 +2669,32 @@ class BuildDirectoryTree::Impl {
         update_dependents(output, std::move(inputs));
       }
     }
+    if (!final) {
+      return;
+    }
     try {
       m_cache->forget(dropped);
       m_cache->collect_garbage();
     } catch (...) {  // NOLINT(bugprone-empty-catch): best-effort, as above
     }
+  }
+
+  // Whether a generated manifest not in @a imported can now be read, adding
+  // each such one to it.
+  bool restored_generated(std::set<std::filesystem::path>& imported) {
+    std::set<std::filesystem::path> outputs;
+    {
+      const std::lock_guard lock(m_mutex);
+      outputs = m_generated_outputs;
+    }
+    bool any = false;
+    for (const std::filesystem::path& output : outputs) {
+      if (!imported.contains(output) && read_generated(output).has_value()) {
+        imported.insert(output);
+        any = true;
+      }
+    }
+    return any;
   }
 
   // Refreshes the reverse index for @a output to @a inputs: drops the output
@@ -2434,21 +2765,33 @@ class BuildDirectoryTree::Impl {
   // coming or going, alone or beneath something that did.
   [[nodiscard]] bool changes_pattern_directory(
       const DirectoryTreeDiff& diff) const {
+    return changes_directory(diff, m_pattern_directories,
+                             m_recursive_directories);
+  }
+
+  // Whether @a diff changes the entries of one of @a directories, or of any
+  // directory beneath one of @a recursive, or one of them coming or going,
+  // alone or beneath something that did.
+  [[nodiscard]] static bool changes_directory(
+      const DirectoryTreeDiff& diff,
+      // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+      const std::set<std::filesystem::path>& directories,
+      const std::set<std::filesystem::path>& recursive) {
     const auto named = [&](const std::filesystem::path& path) {
-      return m_pattern_directories.contains(
+      return directories.contains(
           FileSystemUtil::path_key(path.lexically_normal()));
     };
     const auto holds_one = [&](const std::filesystem::path& path) {
       const std::filesystem::path key =
           FileSystemUtil::path_key(path.lexically_normal());
-      const auto it = m_pattern_directories.lower_bound(key);
-      return it != m_pattern_directories.end() && is_within(*it, key);
+      const auto it = directories.lower_bound(key);
+      return it != directories.end() && is_within(*it, key);
     };
     // Anything beneath a directory a pattern lists recursively.
     const auto beneath_one = [&](const std::filesystem::path& path) {
       const std::filesystem::path key =
           FileSystemUtil::path_key(path.lexically_normal());
-      return std::ranges::any_of(m_recursive_directories,
+      return std::ranges::any_of(recursive,
                                  [&](const std::filesystem::path& top) {
                                    return is_within(key, top);
                                  });
@@ -2474,29 +2817,156 @@ class BuildDirectoryTree::Impl {
   }
 
   // Rereads the manifest and applies its rules, or reports why it cannot and
-  // keeps serving the current ones.
+  // keeps serving the current ones. @pre The gate is held.
+  // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void reload_manifest() {
-    auto rules = read_rules(m_source);
+    accept_manifest(load_manifest(
+        m_source,
+        [this](const std::filesystem::path& output) {
+          return read_generated(output);
+        },
+        m_generated_texts));
+  }
+
+  // Applies the rules of @a loaded, or reports why it has none and keeps
+  // serving the current ones - and reports any generated manifest it passed
+  // over either way. @pre The gate is held.
+  // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
+  void accept_manifest(LoadedManifest loaded) {
+    auto rules = std::move(loaded.rules);
+    const std::vector<LoadedManifest::Generated> generated =
+        std::move(loaded.generated);
+    std::map<std::filesystem::path, std::string> texts =
+        std::move(loaded.generated_texts);
+    const std::string passed_over = std::move(loaded.generated_problems);
+    watch_manifest(std::move(loaded));
+    const std::string problems =
+        rules.has_value() ? passed_over : rules.error();
     bool problems_changed = false;
     {
       const std::lock_guard lock(m_mutex);
-      std::string problems = rules.has_value() ? std::string() : rules.error();
       problems_changed = problems != m_manifest_problems;
-      m_manifest_problems = std::move(problems);
+      m_manifest_problems = problems;
     }
     if (problems_changed) {
       status_changed();
     }
+    if (!problems.empty() && m_on_manifest_error) {
+      m_on_manifest_error(problems);
+    }
     if (!rules.has_value()) {
-      if (m_on_manifest_error) {
-        m_on_manifest_error(rules.error());
-      }
       return;
     }
+    // Before the outputs they declare appear, so nothing looks at those
+    // before a hold is in place.
+    hold_generated(generated);
+    m_generated_texts = std::move(texts);
     set_rules(std::move(*rules));
   }
 
+  // Makes lookups of, and in, each directory of outputs in @a generated wait
+  // for the manifest that fills it, and only those: and has each such manifest
+  // rebuilt as soon as anything it reads changes, so its rules follow.
+  // @pre The gate is held.
+  void hold_generated(const std::vector<LoadedManifest::Generated>& generated) {
+    std::map<std::pair<std::filesystem::path, std::filesystem::path>,
+             Subscription>
+        holds;
+    std::set<std::filesystem::path> outputs;
+    for (const LoadedManifest::Generated& one : generated) {
+      outputs.insert(one.output);
+      std::pair key(one.prefix, one.output);
+      if (holds.contains(key)) {
+        continue;
+      }
+      if (auto kept = m_generated_holds.extract(key); !kept.empty()) {
+        holds.insert(std::move(kept));
+      } else {
+        holds.emplace(key, hold_lookups(one.prefix, one.output, true));
+      }
+    }
+    m_generated_holds = std::move(holds);
+    const std::lock_guard lock(m_mutex);
+    m_materialized.insert(outputs.begin(), outputs.end());
+    m_generated_outputs = std::move(outputs);
+  }
+
+  // The text of the generated manifest @a output, if it is up to date and its
+  // last build succeeded.
+  [[nodiscard]] std::optional<std::string> read_generated(
+      const std::filesystem::path& output) {
+    {
+      const std::lock_guard lock(m_mutex);
+      if (!m_commands.contains(output) || m_stale.contains(output) ||
+          m_in_flight.contains(output) || m_failures.contains(output)) {
+        return std::nullopt;
+      }
+    }
+    std::expected<std::string, std::error_code> text =
+        DirectoryTreeUtil::wait_read(
+            DirectoryTreeUtil::read_whole(m_structure, output));
+    if (!text.has_value()) {
+      return std::nullopt;
+    }
+    return std::move(*text);
+  }
+
+  // Reloads the manifest, as @a output - a generated manifest - was just
+  // built: at once, if nothing holds the gate, or else once whatever does
+  // lets go of it. Applying the rules may start a build that finishes here,
+  // on this thread, and comes back to this - but then with the gate held, so
+  // it only asks for a reload once the reload under way is done, and ends.
+  // NOLINTNEXTLINE(misc-no-recursion): as above
+  void reload_after_build(const std::filesystem::path& output) {
+    {
+      const std::lock_guard lock(m_mutex);
+      if (!m_generated_outputs.contains(output)) {
+        return;
+      }
+    }
+    if (GateHeld::holds(this)) {
+      m_reload_pending = true;
+      return;
+    }
+    const std::lock_guard lock(m_gate->mutex);
+    if (!m_gate->open) {
+      return;
+    }
+    const GateHeld held(this);
+    reload_manifest();
+    run_pending_reloads();
+  }
+
+  // Reloads the manifest for each generated manifest built while the gate was
+  // held, until none was. @pre The gate is held.
+  // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
+  void run_pending_reloads() {
+    while (m_reload_pending.exchange(false)) {
+      reload_manifest();
+    }
+  }
+
+  // Watches what @a loaded was read from for changes - whether or not it
+  // could be read, so fixing it is seen.
+  void watch_manifest(LoadedManifest loaded) {
+    m_manifest_files = std::move(loaded.files);
+    m_import_directories = std::move(loaded.directories);
+    m_recursive_import_directories = std::move(loaded.recursive_directories);
+  }
+
+  // Whether @a diff may change the manifest: one of its files, or which files
+  // a pattern import matches.
+  [[nodiscard]] bool changes_manifest(const DirectoryTreeDiff& diff) const {
+    return std::ranges::any_of(m_manifest_files,
+                               [&](const std::filesystem::path& file) {
+                                 return diff.changes(file);
+                               }) ||
+           changes_directory(diff, m_import_directories,
+                             m_recursive_import_directories);
+  }
+
   // Takes @a rules as the manifest's and declares the outputs they stand for.
+  // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void set_rules(std::vector<Manifest::Rule> rules) {
     m_rules = std::move(rules);
     m_pattern_directories.clear();
@@ -2511,12 +2981,7 @@ class BuildDirectoryTree::Impl {
       }
       // Its ancestors too, down to the root: the directory itself may be the
       // thing that comes or goes.
-      std::filesystem::path directory = rule.pattern->directory;
-      while (m_pattern_directories.insert(FileSystemUtil::path_key(directory))
-                 .second &&
-             !directory.empty()) {
-        directory = directory.parent_path();
-      }
+      insert_with_ancestors(m_pattern_directories, rule.pattern->directory);
     }
     apply_rules(expand_rules(m_source, m_rules));
   }
@@ -2530,6 +2995,7 @@ class BuildDirectoryTree::Impl {
   // A path that more than one rule claims is shown, with its placeholder, but
   // has no command: it is removed as an output, if it was one, and added again
   // once only one rule claims it.
+  // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void apply_rules(Expansion expansion) {
     const std::map<std::filesystem::path, Command>& commands =
         expansion.commands;
@@ -2739,8 +3205,7 @@ class BuildDirectoryTree::Impl {
                    diff.changed_paths.size() + diff.changed_listings.size() +
                        diff.changed_subtrees.size(),
                    "everything_dirty", diff.everything_dirty);
-    if (diff.everything_dirty ||
-        diff.changes(std::filesystem::path(k_manifest_name))) {
+    if (diff.everything_dirty || changes_manifest(diff)) {
       reload_manifest();
     } else if (changes_pattern_directory(diff)) {
       apply_rules(expand_rules(m_source, m_rules));

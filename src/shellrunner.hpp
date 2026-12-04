@@ -74,7 +74,9 @@ exec::task<BuildResult> run_shell_command(
 /// runs.
 ///
 /// Each rule runs through the system shell with the working directory set to
-/// the one given at construction, so relative inputs resolve against it. Every
+/// the one given at construction - or to `Command::directory` beneath it, or
+/// beneath the mountpoint for one under `@/` - so relative inputs resolve
+/// against that. Every
 /// rule builds into a file of its own, in a directory of its own in the
 /// scratch directory given at construction, with the same file name as the
 /// output it builds. A `Run` command has `%out` substituted with that file - so

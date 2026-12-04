@@ -32,6 +32,11 @@ struct CaptureOptions {
   /// created or truncated: none of it passes through this process, so
   /// `standard_output` does not apply and Output::standard_output is empty.
   std::optional<std::filesystem::path> standard_output_file;
+
+  /// The directory the command runs in, relative to the working directory it
+  /// is traced under - empty for that directory itself - or absolute. What it
+  /// looks at is still reported under the working directory.
+  std::filesystem::path directory;
 };
 
 /// @class ProcessUtil

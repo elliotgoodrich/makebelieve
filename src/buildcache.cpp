@@ -38,13 +38,14 @@ namespace {
 
 // Bumped whenever the tables change shape. A cache of any other version is
 // emptied rather than migrated: it only saves rebuilding.
-constexpr int k_schema_version = 3;
+constexpr int k_schema_version = 4;
 
 constexpr std::string_view k_schema = R"sql(
 CREATE TABLE outputs(
   path TEXT PRIMARY KEY,
   action TEXT NOT NULL,
   command TEXT NOT NULL,
+  directory TEXT NOT NULL,
   hash TEXT NOT NULL,
   mtime INTEGER NOT NULL
 );
@@ -298,7 +299,8 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
   std::unordered_map<std::string, std::size_t> by_output;
 
   Statement outputs(db,
-                    "SELECT path, action, command, hash, mtime FROM outputs");
+                    "SELECT path, action, command, directory, hash, mtime FROM "
+                    "outputs");
   while (outputs.step()) {
     const std::optional<Manifest::Action> action =
         action_from_text(outputs.text(1));
@@ -310,10 +312,11 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
     records.push_back(BuildCache::Record{
         .command = Command{.output = from_text(path),
                            .action = *action,
-                           .text = outputs.text(2)},
-        .hash = outputs.text(3),
+                           .text = outputs.text(2),
+                           .directory = from_text(outputs.text(3))},
+        .hash = outputs.text(4),
         .mtime = std::chrono::file_clock::time_point(
-            std::chrono::file_clock::duration(outputs.integer(4))),
+            std::chrono::file_clock::duration(outputs.integer(5))),
         .inputs = {}});
   }
 
@@ -555,10 +558,10 @@ void BuildCache::record(const Command& command,
     }
     Statement(m_db, "DELETE FROM inputs WHERE output = ?").bind(output).run();
     Statement(m_db,
-              "INSERT OR REPLACE INTO outputs(path, action, command, hash, "
-              "mtime) VALUES (?, ?, ?, ?, ?)")
-        .bind(output, to_text(command.action), command.text, hash,
-              raw_mtime(mtime))
+              "INSERT OR REPLACE INTO outputs(path, action, command, "
+              "directory, hash, mtime) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(output, to_text(command.action), command.text,
+              to_text(command.directory), hash, raw_mtime(mtime))
         .run();
     Statement insert(m_db,
                      "INSERT OR IGNORE INTO inputs(output, path, kind, mtime, "

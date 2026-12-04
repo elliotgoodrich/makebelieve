@@ -5,7 +5,9 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -727,6 +729,288 @@ TEST(ManifestInstantiate, MatchesOutputs) {
       (Made{"site/a.html", "pandoc @/gen/a.md -o %out"}));
   EXPECT_EQ(made("@/site/$n.md = copy @/gen/*{n}.md\n", "gen/a.md"),
             (Made{"site/a.md", "@/gen/a.md"}));
+}
+
+// A manifest imported under `@/blog/`, working in `posts/`, given `$css`.
+makebelieve::Manifest::Context blog_context() {
+  return makebelieve::Manifest::Context{.prefix = "blog",
+                                        .directory = "posts",
+                                        .variables = {{"css", "@/style.css"}},
+                                        .rules = nullptr};
+}
+
+// Every `@/` an imported manifest writes stands for its prefix, and its
+// source paths and commands are relative to its working directory.
+TEST(ManifestImported, ResolvesPathsFromItsPrefixAndDirectory) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "@/index.html = run pandoc index.md -o %out\n"
+      "@/notes.md = copy notes.md\n"
+      "@/latest.html = copy @/index.html\n"
+      "@/$name.txt = capture cat *{name}.txt\n",
+      blog_context());
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 4U);
+
+  const auto& run = manifest.rules()[0];
+  EXPECT_EQ(run.output, std::filesystem::path("blog/index.html"));
+  EXPECT_EQ(run.command, "pandoc index.md -o %out");
+  EXPECT_EQ(run.directory, std::filesystem::path("posts"));
+  EXPECT_EQ(run.text, "@/index.html = run pandoc index.md -o %out");
+
+  const auto& copy = manifest.rules()[1];
+  EXPECT_EQ(copy.output, std::filesystem::path("blog/notes.md"));
+  EXPECT_EQ(copy.command, "posts/notes.md");
+  EXPECT_EQ(copy.directory, std::filesystem::path());
+
+  EXPECT_EQ(manifest.rules()[2].command, "@/blog/index.html");
+
+  const auto& pattern = manifest.rules()[3];
+  ASSERT_TRUE(pattern.is_pattern());
+  EXPECT_EQ(pattern.pattern->directory, std::filesystem::path("posts"));
+  const auto matched =
+      makebelieve::Manifest::instantiate(pattern, "posts/hello.txt");
+  ASSERT_TRUE(matched.has_value());
+  EXPECT_EQ(matched->output, std::filesystem::path("blog/hello.txt"));
+  EXPECT_EQ(matched->command, "cat hello.txt");
+  EXPECT_EQ(matched->directory, std::filesystem::path("posts"));
+}
+
+// A manifest generated at `@/gen/`, imported under `@/blog/`.
+makebelieve::Manifest::Context generated_context() {
+  return makebelieve::Manifest::Context{.prefix = "blog",
+                                        .directory = "@/gen",
+                                        .variables = {},
+                                        .rules = nullptr};
+}
+
+// A generated manifest works in the directory of outputs it is in, so its
+// relative paths name outputs there, and its commands run there.
+TEST(ManifestImported, WorksInADirectoryOfOutputs) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "@/index.html = run pandoc index.md -o %out\n"
+      "@/notes.md = copy notes.md\n"
+      "@/$name.txt = capture cat *{name}.txt\n",
+      generated_context());
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 3U);
+  EXPECT_EQ(manifest.rules()[0].directory, std::filesystem::path("@/gen"));
+  EXPECT_EQ(manifest.rules()[1].command, "@/gen/notes.md");
+
+  const auto& pattern = manifest.rules()[2];
+  ASSERT_TRUE(pattern.is_pattern());
+  EXPECT_TRUE(pattern.pattern->over_outputs);
+  EXPECT_EQ(pattern.pattern->directory, std::filesystem::path("gen"));
+  const auto matched = makebelieve::Manifest::instantiate(pattern, "gen/a.txt");
+  ASSERT_TRUE(matched.has_value());
+  EXPECT_EQ(matched->output, std::filesystem::path("blog/a.txt"));
+  EXPECT_EQ(matched->command, "cat a.txt");
+  EXPECT_EQ(matched->directory, std::filesystem::path("@/gen"));
+}
+
+// The variables an import sets expand on the lines of the outputs, and in
+// the values they set, but are not a rule's: its body has only what it is
+// given.
+TEST(ManifestImported, ExpandsWhatItsImportSetsOnOutputLines) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "!page = run pandoc --css $style %in -o %out\n"
+      "@/a.html = run pandoc --css $css a.md -o %out $$HOME\n"
+      "@/b.html = !page b.md --toc $css\n"
+      "    style = $css\n"
+      "@/c.html = run cat $other > %out\n",
+      blog_context());
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 3U);
+  EXPECT_EQ(manifest.rules()[0].command,
+            "pandoc --css @/style.css a.md -o %out $HOME");
+  EXPECT_EQ(manifest.rules()[1].command,
+            "pandoc --css @/style.css b.md --toc @/style.css -o %out");
+  // Anything else is the shell's.
+  EXPECT_EQ(manifest.rules()[2].command, "cat $other > %out");
+  EXPECT_EQ(manifest.used_variables(),
+            (std::set<std::string, std::less<>>{"css"}));
+
+  // A rule's body sees nothing it is not given.
+  const makebelieve::Manifest unset = makebelieve::Manifest::parse(
+      "!page = run pandoc --css $css %in -o %out\n"
+      "@/a.html = !page a.md\n",
+      blog_context());
+  ASSERT_EQ(unset.errors().size(), 1U);
+  EXPECT_TRUE(unset.errors()[0].message.contains("which has no default"))
+      << unset.errors()[0].message;
+  EXPECT_TRUE(unset.used_variables().empty());
+}
+
+// An imported manifest's outputs stay inside its prefix, and it can neither
+// capture what its import sets nor declare a rule it was given again.
+TEST(ManifestImported, RejectsWhatItsImportRulesOut) {
+  const makebelieve::Manifest given = makebelieve::Manifest::parse(
+      "!cc = run cc %in -o %out\n@/x/ = import x.makebelieve\n");
+  ASSERT_TRUE(given.errors().empty()) << given.errors()[0].message;
+  ASSERT_EQ(given.imports().size(), 1U);
+  makebelieve::Manifest::Context context = blog_context();
+  context.rules = given.imports()[0].rules;
+
+  const std::vector<std::pair<std::string_view, std::string_view>> cases = {
+      {"@/../escape.txt = run echo > %out\n", "is outside `@/blog/`"},
+      {"@/$css.txt = copy *{css}.txt\n", "which the import of its manifest"},
+      {"!cc = run gcc %in -o %out\n", "manifest importing this one"},
+      {"@/o.txt = run echo > %out\n    %cwd = sub\n", "only an import sets"},
+  };
+  for (const auto& [input, message] : cases) {
+    const makebelieve::Manifest manifest =
+        makebelieve::Manifest::parse(input, context);
+    ASSERT_EQ(manifest.errors().size(), 1U) << input;
+    EXPECT_TRUE(manifest.errors()[0].message.contains(message))
+        << input << manifest.errors()[0].message;
+    EXPECT_TRUE(manifest.rules().empty()) << input;
+  }
+
+  // The rules it is given, it can use.
+  const makebelieve::Manifest using_one =
+      makebelieve::Manifest::parse("@/a.o = !cc a.c\n", context);
+  ASSERT_TRUE(using_one.errors().empty()) << using_one.errors()[0].message;
+  ASSERT_EQ(using_one.rules().size(), 1U);
+  EXPECT_EQ(using_one.rules()[0].command, "cc a.c -o %out");
+  EXPECT_EQ(using_one.rules()[0].output, std::filesystem::path("blog/a.o"));
+}
+
+// An import names the directory of outputs the imported file's `@/` stands
+// for and the file, relative to the importer's working directory, with the
+// variables it sets for that file and the working directory it gives it.
+TEST(ManifestImport, CollectsEachImport) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "!cc = run cc %in -o %out\n"
+      "@/ = import extra.makebelieve\n"
+      "@/blog/ = import blog/build.makebelieve\n"
+      "    css = @/style.css\n"
+      "    %cwd = posts/\n"
+      "@/$name/ = import posts/*{name}.makebelieve\n");
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  EXPECT_TRUE(manifest.rules().empty());
+  ASSERT_EQ(manifest.imports().size(), 3U);
+
+  const auto& root = manifest.imports()[0];
+  EXPECT_EQ(root.prefix, std::filesystem::path());
+  EXPECT_EQ(root.path, std::filesystem::path("extra.makebelieve"));
+  EXPECT_FALSE(root.directory.has_value());
+  EXPECT_TRUE(root.variables.empty());
+  EXPECT_EQ(root.line, 2U);
+  ASSERT_NE(root.rules, nullptr);
+
+  const auto& blog = manifest.imports()[1];
+  EXPECT_EQ(blog.prefix, std::filesystem::path("blog"));
+  EXPECT_EQ(blog.path, std::filesystem::path("blog/build.makebelieve"));
+  EXPECT_EQ(blog.directory, std::filesystem::path("posts"));
+  ASSERT_EQ(blog.variables.size(), 1U);
+  EXPECT_EQ(blog.variables.at("css").value, "@/style.css");
+  EXPECT_EQ(blog.variables.at("css").line, 4U);
+  EXPECT_FALSE(blog.variables.at("css").captured);
+  EXPECT_EQ(blog.text, "@/blog/ = import blog/build.makebelieve");
+
+  const auto& posts = manifest.imports()[2];
+  ASSERT_TRUE(posts.is_pattern());
+  EXPECT_EQ(posts.pattern->directory, std::filesystem::path("posts"));
+  EXPECT_FALSE(posts.pattern->recursive);
+  const auto matched =
+      makebelieve::Manifest::instantiate(posts, "posts/2026-11-26.makebelieve");
+  ASSERT_TRUE(matched.has_value());
+  EXPECT_FALSE(matched->is_pattern());
+  EXPECT_EQ(matched->prefix, std::filesystem::path("2026-11-26"));
+  EXPECT_EQ(matched->path,
+            std::filesystem::path("posts/2026-11-26.makebelieve"));
+  ASSERT_EQ(matched->variables.size(), 1U);
+  EXPECT_EQ(matched->variables.at("name").value, "2026-11-26");
+  EXPECT_TRUE(matched->variables.at("name").captured);
+  EXPECT_FALSE(makebelieve::Manifest::instantiate(posts, "posts/a.txt"));
+}
+
+// An imported manifest's imports are under its own prefix and relative to
+// its own working directory, as its `%cwd` is, and its values may hand on
+// what its own import set.
+TEST(ManifestImport, NestsInsideItsOwnImport) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "@/drafts/ = import drafts.makebelieve\n"
+      "    css = $css\n"
+      "    %cwd = ../drafts\n",
+      blog_context());
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.imports().size(), 1U);
+  const auto& drafts = manifest.imports()[0];
+  EXPECT_EQ(drafts.prefix, std::filesystem::path("blog/drafts"));
+  EXPECT_EQ(drafts.path, std::filesystem::path("posts/drafts.makebelieve"));
+  EXPECT_EQ(drafts.directory, std::filesystem::path("drafts"));
+  EXPECT_EQ(drafts.variables.at("css").value, "@/style.css");
+  EXPECT_EQ(manifest.used_variables(),
+            (std::set<std::string, std::less<>>{"css"}));
+}
+
+// An output may be imported, as a generated manifest - but not every output
+// a pattern matches.
+TEST(ManifestImport, ImportsAnOutput) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "@/blog/ = import @/gen/blog.makebelieve\n"
+      "@/drafts/ = import @/gen/drafts.makebelieve\n"
+      "    %cwd = drafts\n");
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.imports().size(), 2U);
+  EXPECT_EQ(manifest.imports()[0].prefix, std::filesystem::path("blog"));
+  EXPECT_EQ(manifest.imports()[0].path,
+            std::filesystem::path("@/gen/blog.makebelieve"));
+  EXPECT_FALSE(manifest.imports()[0].directory.has_value());
+  EXPECT_EQ(manifest.imports()[1].directory, std::filesystem::path("drafts"));
+
+  // From a generated manifest, a relative path is beside it, among outputs.
+  const makebelieve::Manifest nested = makebelieve::Manifest::parse(
+      "@/more/ = import more.makebelieve\n", generated_context());
+  ASSERT_TRUE(nested.errors().empty()) << nested.errors()[0].message;
+  ASSERT_EQ(nested.imports().size(), 1U);
+  EXPECT_EQ(nested.imports()[0].prefix, std::filesystem::path("blog/more"));
+  EXPECT_EQ(nested.imports()[0].path,
+            std::filesystem::path("@/gen/more.makebelieve"));
+}
+
+TEST(ManifestImport, RejectsMalformedImports) {
+  const std::vector<std::pair<std::string_view, std::string_view>> cases = {
+      {"@/blog = import blog.makebelieve\n", "ending in `/`"},
+      {"@/blog/ = import\n", "has no path"},
+      {"@/blog/ = import ../blog.makebelieve\n", "does not name a file"},
+      {"@/$n/ = import @/gen/*{n}.makebelieve\n", "not supported yet"},
+      {"@/blog/ = import *{n}.makebelieve\n", "never uses it in its path"},
+      {"@/blog/ = import blog.makebelieve\n    %cwd = ..\n",
+       "is not inside the manifest's directory"},
+  };
+  for (const auto& [input, message] : cases) {
+    const makebelieve::Manifest manifest = makebelieve::Manifest::parse(input);
+    ASSERT_EQ(manifest.errors().size(), 1U) << input;
+    EXPECT_TRUE(manifest.errors()[0].message.contains(message))
+        << input << manifest.errors()[0].message;
+    EXPECT_TRUE(manifest.imports().empty()) << input;
+  }
+}
+
+// Checked across every file's rules: a copy of an output declared in another
+// file stands, one of an output nobody declares does not.
+TEST(ManifestLink, ChecksCopiesAcrossFiles) {
+  makebelieve::Manifest root = makebelieve::Manifest::parse(
+      "@/style.css = copy style.css\n", makebelieve::Manifest::Context{});
+  makebelieve::Manifest blog = makebelieve::Manifest::parse(
+      "@/style.css = copy $css\n@/missing.css = copy @/nowhere.css\n",
+      blog_context());
+  ASSERT_TRUE(blog.errors().empty()) << blog.errors()[0].message;
+  std::vector<makebelieve::Manifest::Rule> rules(root.rules().begin(),
+                                                 root.rules().end());
+  for (const auto& rule : blog.rules()) {
+    rules.emplace_back(rule).file = "blog.makebelieve";
+  }
+  const std::vector<makebelieve::Manifest::Error> errors =
+      makebelieve::Manifest::link(rules);
+  ASSERT_EQ(errors.size(), 1U);
+  EXPECT_EQ(errors[0].file, std::filesystem::path("blog.makebelieve"));
+  EXPECT_EQ(errors[0].line, 2U);
+  EXPECT_TRUE(errors[0].message.contains("which is not declared"));
+  ASSERT_EQ(rules.size(), 2U);
+  EXPECT_EQ(rules[1].output, std::filesystem::path("blog/style.css"));
+  EXPECT_EQ(rules[1].command, "@/style.css");
 }
 
 }  // namespace
