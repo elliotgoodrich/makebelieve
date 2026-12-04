@@ -3,9 +3,12 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <regex>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -127,13 +130,93 @@ class Manifest {
     /// pattern rule it was instantiated from.
     std::size_t line = 0;
 
+    /// The directory a `Run` or `Capture` command runs in, relative to the
+    /// root manifest's directory: the `%cwd` of the file declaring it. Empty
+    /// for the root itself, and for every other action, whose paths are
+    /// already relative to the root.
+    std::filesystem::path directory;
+
+    /// The manifest file that declared the rule, relative to the root
+    /// manifest's directory. Left empty by @link parse, for whoever read the
+    /// file to fill in.
+    std::filesystem::path file;
+
     [[nodiscard]] bool is_pattern() const { return pattern != nullptr; }
   };
 
-  /// A line that could not be accepted: its 1-based number and why.
+  /// The `!rules` a manifest has declared by some line, which a file it
+  /// imports there can use.
+  struct Scope;
+
+  /// What an import gives the file it imports: where in `@/` its outputs go,
+  /// where its paths are relative to and its commands run, the variables it
+  /// may use, and the rules declared above the import.
+  struct Context {
+    /// The directory of outputs every `@/` in the file stands for, relative
+    /// to the root's `@/`: empty for the root manifest.
+    std::filesystem::path prefix;
+
+    /// The file's working directory, relative to the root manifest's: what
+    /// its source paths are relative to, and where its commands run.
+    std::filesystem::path directory;
+
+    /// The variables its import sets, which its outputs' own lines expand.
+    std::map<std::string, std::string, std::less<>> variables;
+
+    /// The rules declared above its import, or null for none.
+    std::shared_ptr<const Scope> rules;
+  };
+
+  /// A `@/<prefix>/ = import <path>` line: another manifest whose outputs go
+  /// under `@/<prefix>/`. One whose path holds a capture imports each file
+  /// it matches, as @link instantiate makes each.
+  struct Import {
+    /// Where the imported file's outputs go, relative to `@/`, without a
+    /// trailing `/`: empty for `@/` itself. For a pattern, each capture is
+    /// spelled `${name}`.
+    std::filesystem::path prefix;
+
+    /// The file to import, relative to the root manifest's directory. For a
+    /// pattern, each capture is spelled `${name}`.
+    std::filesystem::path path;
+
+    /// The imported file's working directory, relative to the root
+    /// manifest's, as its `%cwd` set it - or nullopt to use the directory
+    /// the file is in.
+    std::optional<std::filesystem::path> directory;
+
+    /// A variable the import sets for the file it imports.
+    struct Variable {
+      std::string value;
+      /// The line setting it, or the import's own for a capture.
+      std::size_t line = 0;
+      /// Whether a capture of the import's path set it, rather than a line.
+      bool captured = false;
+
+      [[nodiscard]] friend bool operator==(const Variable&,
+                                           const Variable&) = default;
+    };
+    std::map<std::string, Variable, std::less<>> variables;
+
+    /// The rules declared above it, which the file it imports may use.
+    std::shared_ptr<const Scope> rules;
+
+    /// What a pattern's path matches, or null for one importing one file.
+    std::shared_ptr<const Pattern> pattern;
+
+    /// The manifest line declaring it, as written, and its 1-based number.
+    std::string text;
+    std::size_t line = 0;
+
+    [[nodiscard]] bool is_pattern() const { return pattern != nullptr; }
+  };
+
+  /// A line that could not be accepted: its 1-based number and why, and -
+  /// from @link link, which looks across files - the file it is in.
   struct Error {
     std::size_t line;
     std::string message;
+    std::filesystem::path file;
   };
 
   /// Parses @a text into a `Manifest`. Blank lines and `#` comments are
@@ -176,7 +259,43 @@ class Manifest {
   ///
   /// Each line that breaks these is reported in @link errors and left out of
   /// @link rules.
+  ///
+  /// This is the root manifest, its rules checked against each other as
+  /// @link link does.
   [[nodiscard]] static Manifest parse(std::string_view text);
+
+  /// Parses @a text as a manifest imported as @a context says, as the other
+  /// overload does, but with every `@/` in it standing for
+  /// `@/<context.prefix>/` - and each output it declares held inside that -
+  /// its source paths relative to `context.directory`, its commands run
+  /// there, its outputs' own lines expanding the variables of
+  /// `context.variables` too, and the rules of `context.rules` declared
+  /// above its first line. `@/<prefix>/ = import <path>` lines are collected
+  /// in @link imports, the path relative to `context.directory`, and the
+  /// indented lines under them giving the variables of the file they import,
+  /// with each of `context.variables` they name expanded, and `%cwd` its
+  /// working directory, relative to `context.directory`.
+  ///
+  /// Its rules are not checked against those of other files: once every file
+  /// is parsed, @link link does that.
+  [[nodiscard]] static Manifest parse(std::string_view text,
+                                      const Context& context);
+
+  /// Checks @a rules, every rule of a manifest and the files it imports,
+  /// against each other: each `copy` of an output must name one declared
+  /// outright, and no pattern over outputs may be able to produce, directly
+  /// or through other patterns, an output its own pattern matches. Each rule
+  /// failing that is removed from @a rules, and returned as an error in its
+  /// file.
+  [[nodiscard]] static std::vector<Error> link(std::vector<Rule>& rules);
+
+  /// The import the pattern import @a import stands for given the file
+  /// @a path, relative to the root manifest's directory, with each capture's
+  /// value put into its prefix and set as a variable of the file it imports,
+  /// or nullopt if @a path does not match or makes no valid prefix.
+  /// @pre `import.is_pattern()`
+  [[nodiscard]] static std::optional<Import> instantiate(const Import& import,
+                                                         std::string_view path);
 
   /// The simple rule the pattern rule @a rule stands for given the path
   /// @a path - relative to the manifest's directory, or for a pattern over
@@ -192,9 +311,23 @@ class Manifest {
   /// The lines that could not be accepted, in the order they appeared.
   [[nodiscard]] std::span<const Error> errors() const { return m_errors; }
 
+  /// The imports the manifest declares, in the order they appeared.
+  [[nodiscard]] std::span<const Import> imports() const { return m_imports; }
+
+  /// Which of the variables its import set the manifest used.
+  [[nodiscard]] const std::set<std::string, std::less<>>& used_variables()
+      const {
+    return m_used;
+  }
+
  private:
+  [[nodiscard]] static Manifest parse_file(std::string_view text,
+                                           const Context& context);
+
   std::vector<Rule> m_rules;
   std::vector<Error> m_errors;
+  std::vector<Import> m_imports;
+  std::set<std::string, std::less<>> m_used;
 };
 
 }  // namespace makebelieve

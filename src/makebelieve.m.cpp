@@ -254,10 +254,11 @@ int mount(const MountOptions& options) {
   const BuildDirectoryTree build_tree(
       tree, run, coordinator,
       [](const std::string& problems) {
-        // Best-effort, as this runs on the IoContext's thread.
+        // Best-effort, as this runs on the IoContext's thread, or wherever a
+        // generated manifest's build finished.
         try {
           std::println(stderr,
-                       "makebelieve: ignoring the change to build.makebelieve "
+                       "makebelieve: ignoring the change to the manifest "
                        "until it is fixed:\n{}",
                        problems);
         } catch (...) {  // NOLINT(bugprone-empty-catch)

@@ -909,11 +909,16 @@ exec::task<ProcessUtil::Result> ProcessUtil::run_task(
     }
   });
 
+  // Traced under the working directory, whichever directory beneath it the
+  // command runs in.
+  const std::filesystem::path run_in =
+      options.directory.empty() ? working_directory
+                                : working_directory / options.directory;
   std::expected<std::unique_ptr<ChildProcess>, std::error_code> child =
       ChildProcess::launch({.command_line = command_line,
                             .environment = (*tracing)->environment(),
                             .hook = (*tracing)->hook(),
-                            .working_directory = working_directory,
+                            .working_directory = run_in,
                             .standard_output = write_end.get(),
                             .standard_error = error_write_end.get(),
                             .tracker = tracker,

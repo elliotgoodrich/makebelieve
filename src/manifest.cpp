@@ -23,6 +23,29 @@
 
 namespace makebelieve {
 
+struct Manifest::Scope {
+  // A variable set by an indented `name = value` line.
+  struct Binding {
+    std::string value;
+    std::size_t line;
+  };
+  using Bindings = std::map<std::string, Binding, std::less<>>;
+
+  // A `!name = <action> <body>` rule, which outputs declared below it use.
+  struct Declared {
+    Manifest::Action action;
+    std::string body;
+    // The variables its body names, and the values of those given a default.
+    std::set<std::string, std::less<>> variables;
+    Bindings defaults;
+    // Whether its body holds a `%in` for a use's argument.
+    bool takes_input;
+    std::size_t line;
+  };
+
+  std::map<std::string, Declared, std::less<>> rules;
+};
+
 namespace {
 
 bool is_space(char c) {
@@ -542,33 +565,68 @@ bool overlaps(const std::vector<GlobStep>& a, const std::vector<GlobStep>& b) {
   }
   return false;
 }
-// A line of the manifest that is neither blank nor a comment, trimmed.
+// A line of the manifest that is neither blank nor a comment, trimmed: as
+// it is read, every `@/` standing for its file's prefix, and as written.
 struct Line {
   std::size_t number;
   std::string_view text;
+  std::string_view written;
   // Whether it began with whitespace, which makes it a variable of the line
   // above it.
   bool indented;
 };
 
-// A variable set by an indented `name = value` line.
-struct Binding {
-  std::string value;
-  std::size_t line;
-};
-using Bindings = std::map<std::string, Binding, std::less<>>;
+using Binding = Manifest::Scope::Binding;
+using Bindings = Manifest::Scope::Bindings;
+using Declared = Manifest::Scope::Declared;
 
-// A `!name = <action> <body>` rule, which outputs declared below it use.
-struct Declared {
-  Manifest::Action action;
-  std::string body;
-  // The variables its body names, and the values of those given a default.
-  std::set<std::string, std::less<>> variables;
-  Bindings defaults;
-  // Whether its body holds a `%in` for a use's argument.
-  bool takes_input;
-  std::size_t line;
-};
+// The name an indented line under an import gives its working directory.
+constexpr std::string_view k_cwd_name = "%cwd";
+
+// @a text with every `@/` in it naming the directory @a prefix of `@/`
+// instead - as a command's are found, wherever they are.
+std::string with_prefix(std::string_view text,
+                        const std::filesystem::path& prefix) {
+  if (prefix.empty()) {
+    return std::string(text);
+  }
+  const std::string replacement = "@/" + prefix.generic_string() + "/";
+  std::string result;
+  for (std::size_t at = 0; at < text.size();) {
+    if (text.substr(at).starts_with("@/")) {
+      result += replacement;
+      at += 2;
+    } else {
+      result += text[at++];
+    }
+  }
+  return result;
+}
+
+// @a text with each reference to one of @a passed replaced by its value,
+// adding each such name to @a used, and everything else left as it is.
+std::string expand_passed(std::string_view text,
+                          const Bindings& passed,
+                          std::set<std::string, std::less<>>& used) {
+  std::string result;
+  for (std::size_t at = 0; at < text.size();) {
+    const std::optional<Reference> reference =
+        text[at] == '$' ? reference_at(text, at) : std::nullopt;
+    if (!reference.has_value() || reference->name.empty()) {
+      result += text[at++];
+      continue;
+    }
+    const auto set = passed.find(reference->name);
+    if (set == passed.end()) {
+      result += text[at++];
+      continue;
+    }
+    used.insert(set->first);
+    result += set->second.value;
+    at = reference->end;
+  }
+  return result;
+}
 
 // What a marker turns out to be once the captures are known: text to put in,
 // or the capture whose value goes there.
@@ -612,20 +670,23 @@ void expand_own(Expanded& into,
 }
 
 // Appends the body of @a rule to @a into, as used with @a input for its `%in`
-// - expanded as expand_own() does - and each of its variables replaced by
+// - expanded as expand_own() does with @a line_given, the variables of the
+// output's own line - and each of its variables replaced by
 // the value @a given sets or, unless it is one of @a deferred, by its
 // default; any other is marked, to be decided once the captures are known.
 // `$$` is a `$`.
 void expand_body(Expanded& into,
                  const Declared& rule,
                  std::string_view input,
+                 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
                  const Bindings& given,
+                 const Bindings& line_given,
                  const Names& deferred,
                  Names& named) {
   const std::string_view body = rule.body;
   for (std::size_t at = 0; at < body.size();) {
     if (body.substr(at).starts_with(k_in_placeholder)) {
-      expand_own(into, input, given, named);
+      expand_own(into, input, line_given, named);
       at += k_in_placeholder.size();
       continue;
     }
@@ -699,9 +760,55 @@ std::optional<Manifest::Rule> Manifest::instantiate(const Rule& rule,
               .command = pattern.command.fill(values),
               .text = rule.text,
               .pattern = nullptr,
-              .line = rule.line};
+              .line = rule.line,
+              .directory = rule.directory,
+              .file = rule.file};
 }
+
+std::optional<Manifest::Import> Manifest::instantiate(const Import& import,
+                                                      std::string_view path) {
+  const Pattern& pattern = *import.pattern;
+  std::match_results<std::string_view::const_iterator> match;
+  if (!std::regex_match(path.begin(), path.end(), match, pattern.regex)) {
+    return std::nullopt;
+  }
+  std::vector<std::string> values;
+  values.reserve(pattern.groups.size());
+  for (const std::size_t group : pattern.groups) {
+    values.push_back(match[static_cast<int>(group)].str());
+  }
+  std::optional<std::filesystem::path> prefix =
+      to_inside_path(pattern.output.fill(values));
+  if (!prefix.has_value()) {
+    return std::nullopt;
+  }
+  Import made = import;
+  made.prefix = std::move(*prefix);
+  made.path = std::filesystem::path(path);
+  made.pattern = nullptr;
+  for (std::size_t i = 0; i < pattern.names.size(); ++i) {
+    made.variables.insert_or_assign(
+        pattern.names[i],
+        Import::Variable{
+            .value = values[i], .line = import.line, .captured = true});
+  }
+  return made;
+}
+
 Manifest Manifest::parse(std::string_view text) {
+  Manifest manifest = parse_file(text, Context{});
+  std::vector<Error> errors = link(manifest.m_rules);
+  manifest.m_errors.insert(manifest.m_errors.end(), errors.begin(),
+                           errors.end());
+  std::ranges::stable_sort(manifest.m_errors, {}, &Manifest::Error::line);
+  return manifest;
+}
+
+Manifest Manifest::parse(std::string_view text, const Context& context) {
+  return parse_file(text, context);
+}
+
+Manifest Manifest::parse_file(std::string_view text, const Context& context) {
   Manifest manifest;
 
   // Where each accepted output, and each directory above one, was declared, so
@@ -709,18 +816,22 @@ Manifest Manifest::parse(std::string_view text) {
   std::map<std::filesystem::path, std::size_t> files;
   std::map<std::filesystem::path, std::size_t> directories;
 
-  // Accepted copies of outputs, checked once every output is known.
-  struct CopyOfOutput {
-    std::size_t rule;
-    std::size_t line;
-    std::string left;
-    std::filesystem::path source;
-  };
-  std::vector<CopyOfOutput> copies;
-
-  // The rules declared so far, by name without the `!`.
+  // The rules declared so far, by name without the `!`: those the import
+  // gives, then this file's own.
   std::map<std::string, Declared, std::less<>> declared;
+  if (context.rules != nullptr) {
+    declared = context.rules->rules;
+  }
+  const std::size_t inherited_rules = declared.size();
 
+  // The variables the import sets, which the outputs' own lines expand.
+  Bindings passed;
+  for (const auto& [name, value] : context.variables) {
+    passed.emplace(name, Binding{.value = value, .line = 0});
+  }
+
+  // Each line as read, with every `@/` standing for the prefix.
+  std::vector<std::string> read;
   std::vector<Line> lines;
   std::size_t start = 0;
   for (std::size_t number = 1; start <= text.size(); ++number) {
@@ -731,15 +842,37 @@ Manifest Manifest::parse(std::string_view text) {
     const std::string_view line = trim(raw);
     start = end + 1;
     if (!line.empty() && line.front() != '#') {
+      read.push_back(with_prefix(line, context.prefix));
       lines.push_back({.number = number,
-                       .text = line,
+                       .text = {},
+                       .written = line,
                        .indented = raw.front() == ' ' || raw.front() == '\t'});
     }
   }
+  for (std::size_t i = 0; i < lines.size(); ++i) {
+    lines[i].text = read[i];
+  }
+
+  // @a relative, a source path of this file, relative to the root manifest's
+  // directory instead - joined as text, as it may hold a capture's
+  // expression, whose `\` is no separator. One that is absolute stays so, to
+  // be rejected as one.
+  const auto from_root = [&](std::string_view relative) {
+    if (context.directory.empty() || relative.starts_with('/') ||
+        relative.starts_with('\\') ||
+        (relative.size() > 1 && relative[1] == ':')) {
+      return std::string(relative);
+    }
+    return context.directory.generic_string() + "/" + std::string(relative);
+  };
+  const std::string prefix_text = context.prefix.empty()
+                                      ? std::string()
+                                      : context.prefix.generic_string() + "/";
 
   for (std::size_t next = 0; next < lines.size();) {
     const std::size_t number = lines[next].number;
     const std::string_view line = lines[next].text;
+    const std::string_view written_line = lines[next].written;
     const bool indented = lines[next].indented;
     ++next;
 
@@ -766,22 +899,32 @@ Manifest Manifest::parse(std::string_view text) {
     const std::span<const Line> under =
         std::span<const Line>(lines).subspan(first_under, next - first_under);
 
-    // The variables @a under sets, or nullopt, having rejected the lines at
-    // fault, when any is not a `name = value` or sets a variable again.
-    const auto bindings_of = [&]() -> std::optional<Bindings> {
+    // The variables @a under sets, each value with the variables the import
+    // sets put in, or nullopt, having rejected the lines at fault, when any
+    // is not a `name = value` or sets a variable again - or, unless
+    // @a import, sets `%cwd`, which only an import has.
+    const auto bindings_of = [&](bool import =
+                                     false) -> std::optional<Bindings> {
       Bindings bindings;
       bool accepted = true;
       for (const Line& binding : under) {
         const std::size_t equals = binding.text.find('=');
         const std::string_view name = trim(binding.text.substr(0, equals));
-        if (equals == std::string_view::npos || !is_name(name)) {
+        if (equals == std::string_view::npos ||
+            (!is_name(name) && name != k_cwd_name)) {
           reject_at(binding.number, "expected `<variable> = <value>`");
           accepted = false;
+        } else if (name == k_cwd_name && !import) {
+          reject_at(binding.number,
+                    std::format("only an import sets `{}`", k_cwd_name));
+          accepted = false;
         } else if (!bindings
-                        .emplace(name,
-                                 Binding{.value = std::string(trim(
-                                             binding.text.substr(equals + 1))),
-                                         .line = binding.number})
+                        .emplace(
+                            name,
+                            Binding{.value = expand_passed(
+                                        trim(binding.text.substr(equals + 1)),
+                                        passed, manifest.m_used),
+                                    .line = binding.number})
                         .second) {
           reject_at(binding.number, std::format("`{}` is already set", name));
           accepted = false;
@@ -840,8 +983,12 @@ Manifest Manifest::parse(std::string_view text) {
         continue;
       }
       if (const auto it = declared.find(name); it != declared.end()) {
-        reject(std::format("rule `{}` is already declared on line {}", left,
-                           it->second.line));
+        reject(inherited_rules > 0 && context.rules->rules.contains(name)
+                   ? std::format("rule `{}` is already declared by the "
+                                 "manifest importing this one",
+                                 left)
+                   : std::format("rule `{}` is already declared on line {}",
+                                 left, it->second.line));
         continue;
       }
       std::optional<Bindings> defaults = bindings_of();
@@ -895,11 +1042,32 @@ Manifest Manifest::parse(std::string_view text) {
     // body with `%in` replaced by the rest of the line and each variable by
     // its value: the one set under this line, or captured, or else the rule's
     // default.
+    //
+    // `import` takes a path as `copy` does, of the manifest to import, and
+    // the output it is assigned to is the directory of outputs that
+    // manifest's `@/` stands for, written with a trailing `/`.
+    const bool is_import = word == "import";
+    std::string_view own_path = left.substr(2);
+    if (is_import) {
+      if (!own_path.empty() && !own_path.ends_with('/')) {
+        reject(std::format(
+            "`{}` imports a manifest, so must name the directory of outputs "
+            "its `@/` stands for, ending in `/`: `@/` or `@/<directory>/`",
+            left));
+        continue;
+      }
+      if (!own_path.empty()) {
+        own_path.remove_suffix(1);
+      }
+    }
     const Declared* rule = nullptr;
     std::optional<Manifest::Action> action;
     std::string_view input;
     std::string_view argument;
-    if (word.starts_with('!')) {
+    if (is_import) {
+      action = Manifest::Action::Copy;
+      argument = trim(value.substr(word.size()));
+    } else if (word.starts_with('!')) {
       const auto it = declared.find(word.substr(1));
       if (it == declared.end()) {
         reject(std::format("`{}` uses `{}`, which no rule above it declares",
@@ -933,23 +1101,44 @@ Manifest Manifest::parse(std::string_view text) {
                       left));
       continue;
     }
-    const std::optional<Bindings> given = bindings_of();
+    std::optional<Bindings> given = bindings_of(is_import);
     if (!given.has_value()) {
       continue;
     }
+
+    // An import's variables are for the file it imports, not its own line,
+    // and its `%cwd` that file's working directory.
+    std::optional<Binding> cwd;
+    Bindings to_pass;
+    if (is_import) {
+      for (auto& [name, binding] : *given) {
+        if (name == k_cwd_name) {
+          cwd = std::move(binding);
+        } else {
+          to_pass.emplace(name, std::move(binding));
+        }
+      }
+      given->clear();
+    }
+
+    // What the output's own line expands: what it sets, and what the file's
+    // import sets that it does not.
+    Bindings line_given = *given;
+    line_given.insert(passed.begin(), passed.end());
 
     // Expanded as far as it can be before the captures are known, which are
     // found in the argument once any rule is expanded. A capture overriding
     // a rule's default needs that default left out, so it is expanded again.
     Names named;
     Expanded path;
-    expand_own(path, left.substr(2), *given, named);
+    expand_own(path, own_path, line_given, named);
     const auto expand_argument = [&](const Names& deferred) {
       Expanded expanded;
       if (rule != nullptr) {
-        expand_body(expanded, *rule, input, *given, deferred, named);
+        expand_body(expanded, *rule, input, *given, line_given, deferred,
+                    named);
       } else {
-        expand_own(expanded, argument, *given, named);
+        expand_own(expanded, argument, line_given, named);
       }
       return expanded;
     };
@@ -972,6 +1161,13 @@ Manifest Manifest::parse(std::string_view text) {
       continue;
     }
     const std::vector<Capture>& captures = *found;
+    bool uses_passed = false;
+    for (const std::string& name : named) {
+      if (passed.contains(name)) {
+        manifest.m_used.insert(name);
+        uses_passed = true;
+      }
+    }
 
     bool all_named = true;
     for (const auto& [variable, binding] : *given) {
@@ -1034,6 +1230,10 @@ Manifest Manifest::parse(std::string_view text) {
         } else if (given->contains(capture.name)) {
           problem = std::format("`{}` both captures and sets `${}`", left,
                                 capture.name);
+        } else if (passed.contains(capture.name)) {
+          problem = std::format(
+              "`{}` captures `${}`, which the import of its manifest sets",
+              left, capture.name);
         } else if (!index_of.emplace(capture.name, index_of.size()).second) {
           problem =
               std::format("`{}` captures `${}` twice", left, capture.name);
@@ -1047,7 +1247,8 @@ Manifest Manifest::parse(std::string_view text) {
         continue;
       }
     }
-    const bool expands_anything = !given->empty() || !captures.empty();
+    const bool expands_anything =
+        !given->empty() || !captures.empty() || uses_passed;
 
     // What each marker turns out to be, or nullopt having said why in
     // @a problem. In the path, a variable must be captured or set.
@@ -1147,7 +1348,6 @@ Manifest Manifest::parse(std::string_view text) {
 
     std::string command;
     std::optional<std::filesystem::path> output;
-    std::optional<std::filesystem::path> copied_output;
     std::shared_ptr<Manifest::Pattern> pattern;
     // The directory the output is in, as far as it is known here.
     std::filesystem::path output_directory;
@@ -1158,12 +1358,19 @@ Manifest Manifest::parse(std::string_view text) {
       // no escaping - so every copy's source is one the build can watch, and
       // stored normalised. One under `@/` is another output.
       const std::string_view whole = trim(command_pieces->literals.front());
-      output = to_inside_path(output_pieces->literals.front());
+      output = is_import && output_pieces->literals.front().empty()
+                   ? std::optional(std::filesystem::path())
+                   : to_inside_path(output_pieces->literals.front());
       command = std::string(whole);
       if (*action == Manifest::Action::Copy) {
-        const bool generated = whole.starts_with("@/");
+        // Relative to the working directory, which may be a directory of
+        // outputs - so naming one too.
+        const std::string joined =
+            whole.starts_with("@/") ? std::string(whole) : from_root(whole);
+        const bool generated = joined.starts_with("@/");
         const std::optional<std::filesystem::path> source =
-            to_inside_path(generated ? whole.substr(2) : whole);
+            to_inside_path(generated ? std::string_view(joined).substr(2)
+                                     : std::string_view(joined));
         if (!source.has_value()) {
           reject(std::format(
               "`{}` copies `{}`, which does not name a file "
@@ -1176,7 +1383,6 @@ Manifest Manifest::parse(std::string_view text) {
             reject(std::format("`{}` copies itself", left));
             continue;
           }
-          copied_output = source;
           command = "@/" + source->generic_string();
         } else {
           command = source->generic_string();
@@ -1207,8 +1413,17 @@ Manifest Manifest::parse(std::string_view text) {
             spell_source(*source)));
         continue;
       }
+      if (!source->literals.front().starts_with("@/")) {
+        source->literals.front() = from_root(source->literals.front());
+      }
       const bool over_outputs = source->literals.front().starts_with("@/");
       if (over_outputs) {
+        if (is_import) {
+          reject(std::format(
+              "`{}` imports `{}`, matching outputs, which is not supported yet",
+              left, spell_source(*source)));
+          continue;
+        }
         source->literals.front().erase(0, 2);
       }
       const bool quoted =
@@ -1331,6 +1546,56 @@ Manifest Manifest::parse(std::string_view text) {
       }
     }
 
+    // Whatever it declares stays in the directory of outputs the import of
+    // its manifest gave it.
+    if (!prefix_text.empty() &&
+        !(output->generic_string() + "/").starts_with(prefix_text)) {
+      reject(std::format(
+          "`{}` is outside `@/{}`, the directory of outputs its manifest's "
+          "import gives it",
+          left, prefix_text));
+      continue;
+    }
+
+    if (is_import) {
+      Import import{
+          .prefix = std::move(*output),
+          .path = std::filesystem::path(command),
+          .directory = std::nullopt,
+          .variables = {},
+          .rules = std::make_shared<const Scope>(Scope{.rules = declared}),
+          .pattern = std::move(pattern),
+          .text = std::string(written_line),
+          .line = number};
+      if (cwd.has_value()) {
+        std::filesystem::path directory =
+            std::filesystem::path(from_root(cwd->value)).lexically_normal();
+        if (!directory.empty() && !directory.has_filename()) {
+          directory = directory.parent_path();
+        }
+        if (directory == ".") {
+          directory.clear();
+        }
+        if (directory.has_root_path() ||
+            (!directory.empty() && *directory.begin() == "..")) {
+          reject_at(cwd->line,
+                    std::format("`{}` sets `{}` to `{}`, which is not inside "
+                                "the manifest's directory",
+                                left, k_cwd_name, cwd->value));
+          continue;
+        }
+        import.directory = std::move(directory);
+      }
+      for (auto& [name, binding] : to_pass) {
+        import.variables.emplace(
+            name, Import::Variable{.value = std::move(binding.value),
+                                   .line = binding.line,
+                                   .captured = false});
+      }
+      manifest.m_imports.push_back(std::move(import));
+      continue;
+    }
+
     if (pattern == nullptr) {
       if (const auto it = files.find(*output); it != files.end()) {
         reject(std::format("`{}` is already declared on line {}", left,
@@ -1365,31 +1630,54 @@ Manifest Manifest::parse(std::string_view text) {
          parent = parent.parent_path()) {
       directories.emplace(parent, number);
     }
-    if (copied_output.has_value()) {
-      copies.push_back({.rule = manifest.m_rules.size(),
-                        .line = number,
-                        .left = std::string(left),
-                        .source = std::move(*copied_output)});
+    const bool runs = *action == Manifest::Action::Run ||
+                      *action == Manifest::Action::Capture;
+    manifest.m_rules.push_back(
+        {.output = std::move(*output),
+         .action = *action,
+         .command = std::move(command),
+         .text = std::string(written_line),
+         .pattern = std::move(pattern),
+         .line = number,
+         .directory = runs ? context.directory : std::filesystem::path(),
+         .file = {}});
+  }
+
+  std::ranges::stable_sort(manifest.m_errors, {}, &Manifest::Error::line);
+  return manifest;
+}
+
+std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
+  std::vector<Error> errors;
+  const auto reject = [&](const Rule& rule, std::string message) {
+    errors.push_back(
+        {.line = rule.line, .message = std::move(message), .file = rule.file});
+  };
+
+  // Every output declared outright, which a copy of an output must name.
+  std::set<std::filesystem::path> files;
+  for (const Rule& rule : rules_in) {
+    if (!rule.is_pattern()) {
+      files.insert(rule.output);
     }
-    manifest.m_rules.push_back({.output = std::move(*output),
-                                .action = *action,
-                                .command = std::move(command),
-                                .text = std::string(line),
-                                .pattern = std::move(pattern),
-                                .line = number});
   }
 
   // The rules that turn out not to stand once every rule is known, by index.
   std::set<std::size_t> dropped;
 
-  // A copy may name an output declared after it.
-  for (const CopyOfOutput& copy : copies) {
-    if (!files.contains(copy.source)) {
-      manifest.m_errors.push_back(
-          {.line = copy.line,
-           .message = std::format("`{}` copies `@/{}`, which is not declared",
-                                  copy.left, copy.source.generic_string())});
-      dropped.insert(copy.rule);
+  // A copy may name an output declared after it, or in another file.
+  for (std::size_t index = 0; index < rules_in.size(); ++index) {
+    const Rule& rule = rules_in[index];
+    if (rule.is_pattern() || rule.action != Action::Copy ||
+        !rule.command.starts_with("@/")) {
+      continue;
+    }
+    const std::filesystem::path source = rule.command.substr(2);
+    if (!files.contains(source)) {
+      reject(rule, std::format("`@/{}` copies `@/{}`, which is not declared",
+                               rule.output.generic_string(),
+                               source.generic_string()));
+      dropped.insert(index);
     }
   }
 
@@ -1397,7 +1685,7 @@ Manifest Manifest::parse(std::string_view text) {
   // or through others, or its outputs would never end: `feeds[a][b]` once
   // something rule `a` could produce is something rule `b` could match, then
   // closed over every chain of such rules.
-  const std::span<const Rule> rules = manifest.m_rules;
+  const std::span<const Rule> rules = rules_in;
   std::vector<std::vector<GlobStep>> produces(rules.size());
   std::vector<std::vector<GlobStep>> matches(rules.size());
   for (std::size_t i = 0; i < rules.size(); ++i) {
@@ -1424,24 +1712,19 @@ Manifest Manifest::parse(std::string_view text) {
   }
   for (std::size_t rule = 0; rule < rules.size(); ++rule) {
     if (feeds[rule][rule]) {
-      manifest.m_errors.push_back(
-          {.line = rules[rule].line,
-           .message = std::format(
-               "`@/{}` could produce its own sources, so its outputs would "
-               "never end",
-               rules[rule].output.generic_string())});
+      reject(rules[rule],
+             std::format("`@/{}` could produce its own sources, so its outputs "
+                         "would never end",
+                         rules[rule].output.generic_string()));
       dropped.insert(rule);
     }
   }
 
   // Dropped last first, so earlier indices still hold.
   for (const std::size_t rule : std::views::reverse(dropped)) {
-    manifest.m_rules.erase(manifest.m_rules.begin() +
-                           static_cast<std::ptrdiff_t>(rule));
+    rules_in.erase(rules_in.begin() + static_cast<std::ptrdiff_t>(rule));
   }
-  std::ranges::stable_sort(manifest.m_errors, {}, &Manifest::Error::line);
-
-  return manifest;
+  return errors;
 }
 
 }  // namespace makebelieve

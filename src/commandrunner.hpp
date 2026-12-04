@@ -83,6 +83,12 @@ struct Command {
   /// and `Status`.
   std::string text;
 
+  /// The directory a `Run` or `Capture` command runs in, relative to the
+  /// source tree's root - empty for the root itself, and for every other
+  /// action - or, under `@/`, a directory of outputs. Set by the import that
+  /// declared it: its `%cwd`, or the directory of the manifest it imports.
+  std::filesystem::path directory;
+
   [[nodiscard]] friend bool operator==(const Command&,
                                        const Command&) = default;
 };
