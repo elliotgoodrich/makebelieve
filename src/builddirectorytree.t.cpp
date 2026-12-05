@@ -602,7 +602,7 @@ TEST_F(BuildDirectoryTreeTest, DestructionStopsBuildsUnderWay) {
         BuildOutput{.content = std::string("v1"), .inputs = {"input.txt"}});
     first.join();
 
-    // An eager rebuild, left in flight.
+    // An unasked rebuild, left in flight.
     source.write_file("input.txt", "v2");
     ASSERT_TRUE(builds.wait_for_runs(2));
     EXPECT_EQ(builds.stopped(), 0);
@@ -752,7 +752,7 @@ TEST_F(BuildDirectoryTreeTest, LettingGoOfAHoldLetsLooksThrough) {
 // ---------------------------------------------------------------------------
 
 // Once an output has been read, a change to one of the inputs its build traced
-// rebuilds it eagerly - the new content is in place before anyone reads again.
+// rebuilds it unasked - the new content is in place before anyone reads again.
 TEST_F(BuildDirectoryTreeTest, RebuildsAReadOutputWhenATracedInputChanges) {
   source.write_file("input.txt", "v1");
   write_manifest("@/output.txt = run build input.txt %out\n");
@@ -774,9 +774,9 @@ TEST_F(BuildDirectoryTreeTest, RebuildsAReadOutputWhenATracedInputChanges) {
   EXPECT_EQ(runs, 2);  // that read did not trigger yet another build
 }
 
-// The eager rebuild's new content reaches the tree's own subscribers, so a
+// The unasked rebuild's new content reaches the tree's own subscribers, so a
 // downstream watcher learns the output changed.
-TEST_F(BuildDirectoryTreeTest, AnEagerRebuildNotifiesSubscribers) {
+TEST_F(BuildDirectoryTreeTest, AnUnaskedRebuildNotifiesSubscribers) {
   source.write_file("input.txt", "v1");
   write_manifest("@/output.txt = run build input.txt %out\n");
 
@@ -791,7 +791,7 @@ TEST_F(BuildDirectoryTreeTest, AnEagerRebuildNotifiesSubscribers) {
         append_named(changed, diff);
       });
 
-  source.write_file("input.txt", "v2");  // eager rebuild -> notification
+  source.write_file("input.txt", "v2");  // rebuild -> notification
 
   EXPECT_EQ(runs, 2);
   ASSERT_EQ(changed.size(), 1U);
@@ -829,6 +829,128 @@ TEST_F(BuildDirectoryTreeTest, DoesNotEagerlyBuildAnUnreadOutput) {
 
   EXPECT_EQ(read_output(tree, "output.txt"), "build 1");  // built on first read
   EXPECT_EQ(runs, 1);
+}
+
+// Building only what is opened, a change to a read output's input marks it
+// stale and tells its subscribers, but builds nothing until it is read again.
+TEST_F(BuildDirectoryTreeTest, RequestedLeavesAStaleOutputUntilRead) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build input.txt %out\n");
+
+  int runs = 0;
+  const BuildDirectoryTree tree(source,
+                                counting_with_inputs(runs, {"input.txt"}));
+  tree.keep_built(BuildMode::requested);
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+
+  std::vector<std::filesystem::path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 1);
+  ASSERT_EQ(changed.size(), 1U);
+  EXPECT_EQ(changed[0], std::filesystem::path("output.txt"));
+
+  // Told again, though it is already stale: nothing rebuilt it to tell them.
+  source.write_file("input.txt", "v3");
+  EXPECT_EQ(runs, 1);
+  EXPECT_EQ(changed.size(), 2U);
+
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
+// Building only what is opened, a stale output read by another is told of too,
+// and neither is built until opened - then each only once.
+TEST_F(BuildDirectoryTreeTest, RequestedLeavesWhatReadAStaleOutputUntilRead) {
+  source.write_file("input.txt", "v1");
+  write_manifest(
+      "@/a.txt = run build input.txt %out\n"
+      "@/b.txt = copy @/a.txt\n");
+
+  int runs = 0;
+  const BuildDirectoryTree tree(source,
+                                counting_with_inputs(runs, {"input.txt"}));
+  tree.keep_built(BuildMode::requested);
+  EXPECT_EQ(read_output(tree, "b.txt"), "build 1");
+
+  std::vector<std::filesystem::path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 1);
+  std::ranges::sort(changed);
+  EXPECT_EQ(changed, (std::vector<std::filesystem::path>{"a.txt", "b.txt"}));
+
+  EXPECT_EQ(read_output(tree, "b.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+  EXPECT_EQ(read_output(tree, "a.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
+// Building only what is opened, a change to what an output that was never
+// opened read tells nobody, as nobody has seen it.
+TEST_F(BuildDirectoryTreeTest, RequestedTellsNothingOfAnUnopenedOutput) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build input.txt %out\n");
+
+  int runs = 0;
+  const BuildDirectoryTree tree(source,
+                                counting_with_inputs(runs, {"input.txt"}));
+  tree.keep_built(BuildMode::requested);
+
+  std::vector<std::filesystem::path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 0);
+  EXPECT_TRUE(changed.empty());
+}
+
+// Building only what is opened, a change landing while an open's build is in
+// flight is not built once it finishes, unless an open waits for that.
+TEST_F(BuildDirectoryTreeTest, RequestedDoesNotRerunABuildThatWentStale) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build %out\n");
+
+  const DeferredRunner builds;
+  const BuildDirectoryTree tree(source, builds.runner());
+  tree.keep_built(BuildMode::requested);
+  const auto result = [](std::string bytes) {
+    return BuildOutput{.content = std::move(bytes), .inputs = {"input.txt"}};
+  };
+
+  std::thread first([&] { EXPECT_EQ(read_output(tree, "output.txt"), "v1"); });
+  ASSERT_TRUE(builds.wait_for_runs(1));
+  builds.complete(result("v1"));
+  first.join();
+
+  // Opened again while stale, its build held in flight.
+  source.write_file("input.txt", "v2");
+  std::thread second([&] { EXPECT_EQ(read_output(tree, "output.txt"), "v2"); });
+  ASSERT_TRUE(builds.wait_for_runs(2));
+
+  // Stale again mid-build; the open still gets the build it waited on.
+  source.write_file("input.txt", "v3");
+  builds.complete(result("v2"));
+  second.join();
+  EXPECT_EQ(builds.runs(), 2);
+
+  // The next open builds it.
+  std::thread third([&] { EXPECT_EQ(read_output(tree, "output.txt"), "v3"); });
+  ASSERT_TRUE(builds.wait_for_runs(3));
+  builds.complete(result("v3"));
+  third.join();
+  EXPECT_EQ(builds.runs(), 3);
 }
 
 // A rebuild replaces the tracked dependency set: an input the command stops
@@ -891,7 +1013,7 @@ TEST_F(BuildDirectoryTreeTest, CoalescesInputChangesDuringAnInFlightRebuild) {
   EXPECT_EQ(runs, 1);
   EXPECT_EQ(deferred.runs(), 0);
 
-  // An input change starts eager rebuild #2 (in flight, not yet reported).
+  // An input change starts unasked rebuild #2 (in flight, not yet reported).
   source.write_file("input.txt", "v2");
   EXPECT_EQ(runs, 2);
   EXPECT_EQ(deferred.runs(), 1);
@@ -929,7 +1051,7 @@ TEST_F(BuildDirectoryTreeTest, OpeningADirtyOutputWaitsForItsRebuild) {
   builds.complete(result("v1"));
   first.join();
 
-  // Starts an eager rebuild, held in flight.
+  // Starts an unasked rebuild, held in flight.
   source.write_file("input.txt", "v2 is longer");
   ASSERT_TRUE(builds.wait_for_runs(2));
   EXPECT_EQ(output_size(tree, "output.txt"), 2U);
@@ -1070,7 +1192,7 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllBuildsEveryOutputButATrace) {
   const BuildDirectoryTree tree(source, echoing(commands));
   EXPECT_TRUE(commands.empty());
 
-  tree.materialize_all();
+  tree.keep_built(BuildMode::all);
 
   std::ranges::sort(commands);
   EXPECT_EQ(commands, (std::vector<std::string>{"a %out", "b %out"}));
@@ -1087,7 +1209,7 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllCoversLaterOutputsAndChanges) {
   int runs = 0;
   const BuildDirectoryTree tree(source,
                                 counting_with_inputs(runs, {"input.txt"}));
-  tree.materialize_all();
+  tree.keep_built(BuildMode::all);
   EXPECT_EQ(runs, 1);
 
   source.write_file("input.txt", "v2");
@@ -1315,7 +1437,7 @@ TEST_F(BuildDirectoryTreeTracingTest, ABuildsArrowLeavesTheSpanThatAskedForIt) {
       << trace;
   EXPECT_EQ(flow_ends(trace, 'f').size(), 1U) << trace;
 
-  // Eager rebuilds - both read input.txt - draw theirs from the source change
+  // Unasked rebuilds - both read input.txt - draw theirs from the source change
   // that dirtied them, traced on the thread that reported the change.
   source.write_file("input.txt", "v2");
   ASSERT_EQ(runs, 4);
@@ -1387,7 +1509,7 @@ TEST_F(BuildDirectoryTreeTest, ChangingAnInputOfAFailedBuildRetriesIt) {
                      .content = std::string(compiles ? "compiled" : "read"),
                      .inputs = std::move(inputs)}));
   });
-  tree.materialize_all();
+  tree.keep_built(BuildMode::all);
   // Each is still the placeholder of an unbuilt output.
   EXPECT_EQ(output_size(tree, "compiled.txt"), 1U);
   EXPECT_EQ(output_size(tree, "copied.txt"), 1U);
@@ -1427,6 +1549,39 @@ TEST_F(BuildDirectoryTreeTest, ChangingAnInputOfAnOpenedFailureRetriesIt) {
   broken = false;
   source.write_file("input.txt", "v2");
   EXPECT_EQ(runs, 2);
+  EXPECT_EQ(read_output(tree, "output.txt"), "built");
+  EXPECT_EQ(runs, 2);
+}
+
+// Building only what is opened, a failure is retried only when opened again,
+// though its subscribers are told when what it read changes.
+TEST_F(BuildDirectoryTreeTest, RequestedRetriesAFailureOnlyWhenOpened) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build input.txt %out\n");
+
+  int runs = 0;
+  bool broken = true;
+  const BuildDirectoryTree tree(source, [&](const Command& /*command*/) {
+    ++runs;
+    return TestSupportUtil::finished(
+        broken ? BuildResult(std::unexpected(
+                     BuildFailure(exit_status_error(1), {"input.txt"})))
+               : built("built"));
+  });
+  tree.keep_built(BuildMode::requested);
+  EXPECT_FALSE(DirectoryTreeUtil::open(tree, "output.txt").has_value());
+  EXPECT_EQ(runs, 1);
+
+  std::vector<std::filesystem::path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+
+  broken = false;
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 1);
+  EXPECT_EQ(changed, (std::vector<std::filesystem::path>{"output.txt"}));
   EXPECT_EQ(read_output(tree, "output.txt"), "built");
   EXPECT_EQ(runs, 2);
 }
@@ -1699,7 +1854,7 @@ TEST_F(BuildDirectoryTreeTest, AStatusOutputShowsABuildWaitingItsTurn) {
                                pool.get_scheduler());
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner(), coordinator);
-  tree.materialize_all();
+  tree.keep_built(BuildMode::all);
   ASSERT_TRUE(builds.wait_for_runs(1));
   EXPECT_EQ(tree.status_report(),
             "@/a.txt building: run build a %out\n"
@@ -1894,7 +2049,7 @@ TEST_F(BuildDirectoryTreeTest, ARuleChangedFromStatusIsBuiltWhenAllAre) {
 
   int runs = 0;
   const BuildDirectoryTree tree(source, counting_with_inputs(runs, {}));
-  tree.materialize_all();
+  tree.keep_built(BuildMode::all);
   EXPECT_EQ(runs, 0);
 
   write_manifest("@/out.txt = run build %out\n");
@@ -1941,7 +2096,7 @@ TEST_F(BuildDirectoryTreeTest, AStatusOutputForgetsAWaitingBuildWhoseRuleWent) {
                                pool.get_scheduler());
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner(), coordinator);
-  tree.materialize_all();
+  tree.keep_built(BuildMode::all);
   ASSERT_TRUE(builds.wait_for_runs(1));
   EXPECT_EQ(tree.status_report(),
             "@/a.txt building: run build a %out\n"
@@ -2274,7 +2429,7 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllLeavesAStatusOutputAlone) {
 
   int runs = 0;
   const BuildDirectoryTree tree(source, counting_with_inputs(runs, {}));
-  tree.materialize_all();
+  tree.keep_built(BuildMode::all);
   EXPECT_EQ(output_size(tree, "status.txt"), 0U);
   EXPECT_EQ(runs, 0);
 }
@@ -2820,7 +2975,7 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllLeavesAConflictUnbuilt) {
 
   std::vector<std::string> commands;
   const BuildDirectoryTree tree(source, echoing(commands));
-  tree.materialize_all();
+  tree.keep_built(BuildMode::all);
   EXPECT_EQ(commands, (std::vector<std::string>{"other"}));
 
   source.remove("src/index.md");
@@ -4063,6 +4218,24 @@ TEST_F(BuildDirectoryTreeTest, ServesAGeneratedManifestOnceBuilt) {
   EXPECT_EQ(generator.runs(), 2);
   EXPECT_FALSE(tree.status_sync("blog/a.txt").has_value());
   EXPECT_EQ(read_output(tree, "blog/c.txt"), "ran c %out in @/gen");
+}
+
+// Building only what is opened, a generated manifest is still rebuilt as soon
+// as what it read changes, so the outputs it declares follow.
+TEST_F(BuildDirectoryTreeTest, RequestedStillRebuildsAGeneratedManifest) {
+  source.write_file("gen.txt", "v1");
+  write_manifest(k_generating);
+  Generator generator;
+  generator.set("@/a.txt = run a %out\n");
+  const BuildDirectoryTree tree(source, generator.runner());
+  tree.keep_built(BuildMode::requested);
+  EXPECT_TRUE(found(tree, "blog/a.txt"));
+  EXPECT_EQ(generator.runs(), 1);
+
+  generator.set("@/c.txt = run c %out\n");
+  source.write_file("gen.txt", "v2");
+  EXPECT_EQ(generator.runs(), 2);
+  EXPECT_TRUE(tree.status_sync("blog/c.txt").has_value());
 }
 
 // A generated manifest with bad lines, or whose build fails, is reported and

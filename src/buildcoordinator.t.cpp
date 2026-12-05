@@ -1043,7 +1043,7 @@ TEST(BuildCoordinator, AnOpenOvertakesBuildsNobodyWaitsOn) {
   Fixture fixture(1);
   fixture.declare(
       "@/a = run wait go\n@/b = run signal b\n@/c = run signal c\n");
-  fixture.tree->materialize_all();
+  fixture.tree->keep_built(BuildMode::all);
   ASSERT_TRUE(fixture.until([&](const auto& stats) {
     return stats.held == 1 && fixture.commands.runs("a") == 1;
   }));
@@ -1065,7 +1065,7 @@ TEST(BuildCoordinator, AHurriedBuildHurriesWhatItOpens) {
   fixture.declare(
       "@/a = run wait go\n@/b = run signal b\n@/c = run open d\n"
       "@/d = run signal d\n");
-  fixture.tree->materialize_all();
+  fixture.tree->keep_built(BuildMode::all);
   ASSERT_TRUE(fixture.until([&](const auto& stats) {
     return stats.held == 1 && fixture.commands.runs("a") == 1;
   }));
@@ -1087,7 +1087,7 @@ TEST(BuildCoordinator, HurryingABuildHurriesWhatItAlreadyWaitsOn) {
   fixture.declare(
       "@/a = run wait queued; open d\n@/b = run wait go\n@/c = run signal c\n"
       "@/d = run signal d\n");
-  fixture.tree->materialize_all();
+  fixture.tree->keep_built(BuildMode::all);
   // Only now are b, c and d all in line. Opened any sooner, d would join the
   // line ahead of whatever had yet to, and take a's permit before b could.
   fixture.commands.raise("queued");

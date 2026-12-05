@@ -794,12 +794,13 @@ class BuildDirectoryTree::Impl {
   std::map<std::filesystem::path, std::set<std::filesystem::path>>
       m_saw_out_of_date;
 
-  // Outputs opened at least once, which an input change rebuilds eagerly.
+  // Outputs opened at least once - or, with BuildMode::all, every output but a
+  // report, as soon as it is declared - which an input change rebuilds unasked
+  // unless m_mode is BuildMode::requested; see rebuilds_unasked().
   std::set<std::filesystem::path> m_materialized;
 
-  // Whether every output but a trace counts as opened, as soon as it is
-  // declared: set by materialize_all().
-  bool m_materialize_all = false;
+  // Which outputs are built unasked: set by keep_built().
+  BuildMode m_mode = BuildMode::predicted;
 
   // The id of the last build started, which ties the arrow drawn from the open
   // that asked for it to the build itself.
@@ -1294,11 +1295,14 @@ class BuildDirectoryTree::Impl {
     co_return co_await m_structure.open(path);
   }
 
-  void materialize_all() {
+  void keep_built(BuildMode mode) {
     std::vector<std::filesystem::path> outputs;
     {
       const std::lock_guard lock(m_mutex);
-      m_materialize_all = true;
+      m_mode = mode;
+      if (mode != BuildMode::all) {
+        return;
+      }
       for (const auto& [output, command] : m_commands) {
         if (!Manifest::is_report(command.action)) {
           m_materialized.insert(output);
@@ -1337,7 +1341,7 @@ class BuildDirectoryTree::Impl {
 
  private:
   // Tells @a callback of every change to m_structure but the rewrite of a
-  // `tracing` or `status` output - the second told of by tell_of_status().
+  // `tracing` or `status` output - the second told of by tell_of().
   [[nodiscard]] Subscription subscribe_to_structure(
       const std::function<void(const DirectoryTreeDiff&)>& callback) {
     return m_structure.subscribe_to_changes(
@@ -1364,9 +1368,10 @@ class BuildDirectoryTree::Impl {
         });
   }
 
-  // Tells every subscriber that @a outputs, all `status` outputs, changed.
+  // Tells every subscriber that @a outputs changed, of which m_structure says
+  // nothing: `status` outputs rewritten, or outputs gone stale unrebuilt.
   // @pre No lock of the tree's is held.
-  void tell_of_status(std::vector<std::filesystem::path> outputs) {
+  void tell_of(std::vector<std::filesystem::path> outputs) {
     if (outputs.empty()) {
       return;
     }
@@ -1665,6 +1670,17 @@ class BuildDirectoryTree::Impl {
       const std::filesystem::path& output) const {
     return m_generated_outputs.contains(output) &&
            m_failures.contains(output) && !m_in_flight.contains(output);
+  }
+
+  // Whether a change to @a output's inputs - or a failure of its build -
+  // builds it again without anyone opening it: one materialized, unless only
+  // what is opened is built, when only a generated manifest is, as the rules
+  // it declares are needed to look anything up beneath it.
+  // @pre m_mutex is held.
+  [[nodiscard]] bool rebuilds_unasked(
+      const std::filesystem::path& output) const {
+    return m_mode == BuildMode::requested ? m_generated_outputs.contains(output)
+                                          : m_materialized.contains(output);
   }
 
   // As passed_over_locked(), taking m_mutex.
@@ -2012,10 +2028,11 @@ class BuildDirectoryTree::Impl {
       } else {
         // Nothing but a change to its inputs or rule marks an output stale
         // while its build runs, so one stale now changed mid-build: rebuild it
-        // if watched, or if an open waits on the next build. A failure is
-        // retried the same way, as the change may be its fix - unless it was
-        // stopped, as the tree is going. An output whose first build is
-        // running has no inputs recorded yet, so a change to them goes unseen.
+        // if it is rebuilt unasked, or if an open waits on the next build. A
+        // failure is retried the same way, as the change may be its fix -
+        // unless it was stopped, as the tree is going. An output whose first
+        // build is running has no inputs recorded yet, so a change to them goes
+        // unseen.
         const bool changed = m_stale.contains(output);
         const bool stopped =
             !result.has_value() &&
@@ -2026,8 +2043,8 @@ class BuildDirectoryTree::Impl {
             !Manifest::is_report(m_commands.at(output).action)) {
           m_stale.insert(output);
         }
-        rebuild = waited_on ||
-                  (changed && !stopped && m_materialized.contains(output));
+        rebuild =
+            waited_on || (changed && !stopped && rebuilds_unasked(output));
       }
       if (rebuild) {
         next = claim_build(output);
@@ -2070,7 +2087,7 @@ class BuildDirectoryTree::Impl {
       free_lane(output);
     }
 
-    // Once nothing is held, as an eager rebuild of one may start here.
+    // Once nothing is held, as an unasked rebuild of one may start here.
     if (!saw_before.empty()) {
       invalidate(std::move(saw_before));
     }
@@ -2249,7 +2266,7 @@ class BuildDirectoryTree::Impl {
         m_status_announced = false;
         continue;
       }
-      tell_of_status(std::move(written));
+      tell_of(std::move(written));
     }
   }
 
@@ -2988,9 +3005,9 @@ class BuildDirectoryTree::Impl {
 
   // Brings the declared outputs in line with @a commands: a new rule's output
   // appears unbuilt, a removed rule's output disappears, and an output whose
-  // command changed goes stale (rebuilt eagerly if opened). Outputs whose rule
-  // is unchanged keep their built content, unless they read one that was
-  // added, removed or changed.
+  // command changed goes stale (rebuilt unasked if opened, see
+  // rebuilds_unasked()). Outputs whose rule is unchanged keep their built
+  // content, unless they read one that was added, removed or changed.
   //
   // A path that more than one rule claims is shown, with its placeholder, but
   // has no command: it is removed as an output, if it was one, and added again
@@ -3035,7 +3052,8 @@ class BuildDirectoryTree::Impl {
             } else {
               m_stale.insert(output);
             }
-            if (m_materialize_all && !Manifest::is_report(command.action)) {
+            if (m_mode == BuildMode::all &&
+                !Manifest::is_report(command.action)) {
               m_materialized.insert(output);
               // Invalidated below, which builds it as it is now materialized.
               changed.push_back(output);
@@ -3051,7 +3069,8 @@ class BuildDirectoryTree::Impl {
               now_status.push_back(output);
             } else {
               // A report's output was never treated as opened.
-              if (m_materialize_all && !Manifest::is_report(command.action)) {
+              if (m_mode == BuildMode::all &&
+                  !Manifest::is_report(command.action)) {
                 m_materialized.insert(output);
               }
               changed.push_back(output);
@@ -3180,7 +3199,7 @@ class BuildDirectoryTree::Impl {
     std::erase_if(now_status, [&](const std::filesystem::path& output) {
       return std::ranges::contains(added, output);
     });
-    tell_of_status(std::move(now_status));
+    tell_of(std::move(now_status));
 
     // A rule removed or changed takes its failure with it, and one under way
     // shows differently, or not at all. Nothing is announced if nothing shows
@@ -3192,14 +3211,14 @@ class BuildDirectoryTree::Impl {
       }
     }
 
-    // Outside the layout lock, since an eager rebuild writes its result.
+    // Outside the layout lock, since an unasked rebuild writes its result.
     invalidate(std::move(changed));
   }
 
   // Reloads the manifest if it may have changed, or matches its patterns
   // again if the files they match may have, then collects the outputs
   // depending on whatever changed and invalidates each. Invalidation runs
-  // outside the lock, since it may start an eager rebuild.
+  // outside the lock, since it may start an unasked rebuild.
   void on_source_change(const DirectoryTreeDiff& diff) {
     MB_TRACE_SCOPE("build", "source change", "changed",
                    diff.changed_paths.size() + diff.changed_listings.size() +
@@ -3228,11 +3247,15 @@ class BuildDirectoryTree::Impl {
   }
 
   // Marks @a outputs stale along with everything that read them, transitively,
-  // then starts the eager rebuilds - only once all are marked, so nothing
-  // downstream is served old content meanwhile.
+  // then starts the rebuilds made unasked - only once all are marked, so
+  // nothing downstream is served old content meanwhile. An output opened
+  // before that is not rebuilt unasked has its subscribers told instead, as no
+  // rebuild will tell them: whatever reads it again then builds it.
+  // @pre No lock of the tree's is held, as subscribers are told here.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   void invalidate(std::vector<std::filesystem::path> outputs) {
-    std::vector<std::filesystem::path> eager;
+    std::vector<std::filesystem::path> unasked;
+    std::vector<std::filesystem::path> untold;
     // Outputs that read each other must not loop.
     std::set<std::filesystem::path> seen;
     {
@@ -3247,22 +3270,29 @@ class BuildDirectoryTree::Impl {
         }
         m_stale.insert(output);
         ++m_invalidations[output];
-        // Eager only if opened and idle; an in-flight build re-runs if stale.
-        if (m_materialized.contains(output) && !m_in_flight.contains(output)) {
-          eager.push_back(output);
+        if (!rebuilds_unasked(output)) {
+          // Even one building: its build may fail, and so publish nothing.
+          if (m_materialized.contains(output)) {
+            untold.push_back(output);
+          }
+        } else if (!m_in_flight.contains(output)) {
+          // One in flight re-runs as it finishes, as it is stale.
+          unasked.push_back(output);
         }
         add_dependents(outputs, as_input(output), false);
       }
     }
-    // Before any rebuild starts, so a record of the stale content never
-    // outlives it.
+    // Before any rebuild starts, or anyone told reads, so a record of the
+    // stale content never outlives it.
     forget_in_cache({seen.begin(), seen.end()});
+
+    tell_of(std::move(untold));
 
     // Called only from within on_source_change, whose span is what the
     // rebuilds' arrows leave.
     const std::optional<TraceLane> origin =
         g_tracer != nullptr ? std::optional(g_tracer->here()) : std::nullopt;
-    for (const std::filesystem::path& output : eager) {
+    for (const std::filesystem::path& output : unasked) {
       start_build(output, origin);
     }
   }
@@ -3336,8 +3366,8 @@ Subscription BuildDirectoryTreeTestUtil::hold_lookups(
   return tree.m_impl->hold_lookups(directory, output);
 }
 
-void BuildDirectoryTree::materialize_all() const {
-  m_impl->materialize_all();
+void BuildDirectoryTree::keep_built(BuildMode mode) const {
+  m_impl->keep_built(mode);
 }
 
 std::string BuildDirectoryTree::status_report() const {
