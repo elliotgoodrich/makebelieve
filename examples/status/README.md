@@ -63,8 +63,9 @@ its output.
 Fixing a failure clears it once the output builds again. A failed build is
 retried when a file it read changes, so change `two` to `2` in `source.txt`
 and, with `--build=all`, `compiled.txt` and then `downstream.txt` rebuild at
-once and leave the report - nothing has to open them. Without `--build=all`,
-that happens for outputs that have been opened. Once nothing is building and
+once and leave the report - nothing has to open them. With the default,
+`--build=predicted`, that happens for outputs that have been opened; with
+`--build=requested`, only when they are next opened. Once nothing is building and
 every failure is fixed `status.txt` is empty, which is the check that
 everything built.
 

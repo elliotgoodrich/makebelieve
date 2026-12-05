@@ -80,7 +80,8 @@ to standard error (or, for a `run` command, standard output) - is in a
 under a line naming the output. A failed output is retried the next
 time it is opened, or when a file its build read changes - the fix for
 what it failed on, say, or the missing source of a `copy` appearing - just
-as a built output is rebuilt.
+as a built output is rebuilt (unless mounted with `--build=requested`,
+which waits for the next open; see [Serving](#serving)).
 
 `tracing` takes no argument: the output is a trace of what
 **makebelieve** itself has been doing - every file opened through the
@@ -585,10 +586,20 @@ Options may also follow the directory: `makebelieve mount <directory> -j 2`.
 Opening an output always builds it if it is not up to date, and waits.
 `--build=<mode>` sets which outputs are kept built without being asked:
 
-- `requested`, the default: those that have been opened. Nothing is built
-  until it is first opened; after that it is rebuilt whenever one of its
-  inputs changes.
+- `requested`: none. An output is built only when it is opened and out of
+  date. When one of its inputs changes, an output that has been opened is
+  marked out of date and whatever watches it is told it changed, but
+  nothing is built until something opens it again. A failed build is
+  likewise retried only when next opened.
+- `predicted`, the default: those that have been opened. Nothing is built
+  until it is first opened; after that it is rebuilt - or its failed build
+  retried - whenever one of its inputs changes, so the new content is
+  usually ready by the time something reads it again.
 - `all`: every output, from the moment the mount is up.
+
+A generated manifest (see [Generated manifests](#generated-manifests)) is
+kept up to date in every mode, as what it declares is needed to look up
+anything beneath it.
 
 ```sh
 makebelieve mount --build=all <directory>

@@ -66,7 +66,8 @@ void raise_open_file_limit() {
 int usage(const char* program) {
   std::println(
       stderr,
-      "usage: {0} mount [-j <builds>] [--build=requested|all] <directory>\n"
+      "usage: {0} mount [-j <builds>] [--build=requested|predicted|all]\n"
+      "                <directory>\n"
       "       {0} unmount <directory>\n"
       "       {0} deps [-i|--invert] [--depth <n>] "
       "[--prefix <indent|depth|none>]\n"
@@ -113,19 +114,13 @@ int wait_for_stop(const Reasons&... reasons) {
       {(reasons.token.stop_requested() ? reasons.exit_status : 0)...});
 }
 
-// Which outputs a mount keeps built without being asked.
-enum class BuildMode : std::uint8_t {
-  requested,  // those that have been opened
-  all,        // every output, from the moment the mount is up
-};
-
 // How `mount` was asked to serve.
 struct MountOptions {
   // Holds the mount and the cache.
   const char* directory = nullptr;
   // At most this many builds hold a permit at once; one per core if 0.
   unsigned jobs = 0;
-  // Which outputs to keep built; `requested` if not given.
+  // Which outputs to keep built; `predicted` if not given.
   std::optional<BuildMode> build;
 };
 
@@ -133,6 +128,9 @@ struct MountOptions {
 std::optional<BuildMode> parse_build_mode(std::string_view name) {
   if (name == "requested") {
     return BuildMode::requested;
+  }
+  if (name == "predicted") {
+    return BuildMode::predicted;
   }
   if (name == "all") {
     return BuildMode::all;
@@ -282,9 +280,7 @@ int mount(const MountOptions& options) {
 
   // Only once the mount is up, as a command may read another output through
   // it the moment its build starts.
-  if (options.build == BuildMode::all) {
-    build_tree.materialize_all();
-  }
+  build_tree.keep_built(options.build.value_or(BuildMode::predicted));
 
   std::println(stderr,
                "makebelieve serving [{}], press Ctrl+C or run "

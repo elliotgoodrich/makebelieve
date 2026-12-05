@@ -6,6 +6,7 @@
 #include "manifest.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <expected>
 #include <filesystem>
@@ -19,6 +20,18 @@ namespace makebelieve {
 
 class BuildCache;
 class BuildCoordinator;
+
+/// Which outputs a @link BuildDirectoryTree builds without being asked, as
+/// `mount --build=` names them. Opening an output builds it if it is not up
+/// to date, and waits, whichever is chosen.
+enum class BuildMode : std::uint8_t {
+  /// None: an output is built only when opened while not up to date.
+  requested,
+  /// Those opened at least once, rebuilt as their inputs change.
+  predicted,
+  /// Every output, as soon as it is declared.
+  all,
+};
 
 /// @class BuildDirectoryTree
 /// A `DirectoryTree` whose contents are the outputs declared in a
@@ -48,7 +61,7 @@ class BuildCoordinator;
 ///
 /// It then observes @a source for the rest of its life, recording the inputs
 /// each build reads, so a change to one of those inputs rebuilds the outputs
-/// that depend on it: eagerly if opened before, otherwise on the next open.
+/// that depend on it: at once or on the next open, as keep_built() sets.
 /// @a source must outlive this tree. The outputs a build's commands open
 /// through this tree are its inputs too, as `@/<path>`: when one goes out of
 /// date, so does everything that read it, transitively.
@@ -207,20 +220,31 @@ class BuildDirectoryTree : public DirectoryTree {
   /// @a context says it cannot let wait.
   [[nodiscard]] OpenSender open(const std::filesystem::path& path,
                                 const OpenContext& context = {}) const override;
-  /// From now on treats every declared output as already opened: starts
-  /// building each that is not up to date, so it is in place before anyone
-  /// opens it, and does the same for every output declared later - by a
-  /// changed manifest, or a file a pattern comes to match - and rebuilds any
-  /// whose inputs change, as it would an output that had been opened. A
-  /// `tracing` or `status` output is left alone, as opening one is what
-  /// brings it up to date. Returns
-  /// once the builds are started, without waiting for them.
+  /// From now on builds unasked the outputs @a mode names; a new tree acts as
+  /// for `BuildMode::predicted`. Call it at most once.
   ///
-  /// These builds are nobody's request, so builds that someone does open
-  /// overtake them in the coordinator's line for a permit. Call this only once
-  /// whatever serves the outputs to the commands that read them - the mount -
-  /// is up, as their builds may open those outputs at once.
-  void materialize_all() const;
+  /// - `BuildMode::requested`: an output whose input changes is marked out of
+  ///   date and its subscribers told, but it is built only when opened. A
+  ///   build that finishes after its output went out of date is not run again
+  ///   unless an open waits on the next one, nor is a failure retried. The
+  ///   exception is a generated manifest, which is always kept up to date, as
+  ///   what it declares depends on it.
+  /// - `BuildMode::predicted`: an output opened at least once is rebuilt -
+  ///   or its failed build retried - whenever its inputs change.
+  /// - `BuildMode::all`: every declared output is treated as already opened:
+  ///   starts building each that is not up to date, so it is in place before
+  ///   anyone opens it, and does the same for every output declared later -
+  ///   by a changed manifest, or a file a pattern comes to match - and
+  ///   rebuilds any whose inputs change, as it would an output that had been
+  ///   opened. A `tracing` or `status` output is left alone, as opening one
+  ///   is what brings it up to date. Returns once the builds are started,
+  ///   without waiting for them.
+  ///
+  /// Builds started unasked are nobody's request, so builds that someone does
+  /// open overtake them in the coordinator's line for a permit. Call this only
+  /// once whatever serves the outputs to the commands that read them - the
+  /// mount - is up, as their builds may open those outputs at once.
+  void keep_built(BuildMode mode) const;
 
   /// What makebelieve is doing and what went wrong, as a `status` output
   /// holds it:
