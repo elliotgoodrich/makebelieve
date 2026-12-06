@@ -164,6 +164,12 @@ class BuildCoordinator {
   /// known it will never run.
   void complete(const AttemptPtr& attempt, std::error_code result);
 
+  /// Stops @a attempt's work - at once if it is running, and as soon as it
+  /// starts if it is waiting for a permit - as a stop of whatever runs it
+  /// would, answering its own requests' waits as canceled. Its result still
+  /// comes from `run`, and its waits are answered only by `complete`.
+  void stop(const AttemptPtr& attempt);
+
   /// Suspends until the target completes and the requester's permit is back,
   /// hurrying the target if the requester is no attempt or a hurried one.
   /// Cancellation comes from the receiver environment and detaches this waiter.

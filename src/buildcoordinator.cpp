@@ -367,6 +367,10 @@ void BuildCoordinator::complete(const AttemptPtr& attempt,
   m_impl->complete(attempt, result);
 }
 
+void BuildCoordinator::stop(const AttemptPtr& attempt) {
+  m_impl->on_outer_stop(*attempt);
+}
+
 exec::task<std::error_code> BuildCoordinator::wait(
     AttemptPtr target,
     std::uint32_t requester_pid) {

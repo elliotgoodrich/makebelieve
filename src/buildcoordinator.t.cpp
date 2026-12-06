@@ -813,27 +813,35 @@ TEST(BuildCoordinator, WaitingOpensNeitherDoubleReleaseNorSpin) {
 
 // Two opens from one attempt on the same output: the edge between them lasts
 // until neither waits. Here the second joins the next build, so the first
-// finishing leaves it.
+// finishing leaves it - which takes a build of b let finish though b changed,
+// as one is once a few builds in a row have been abandoned for the first.
 TEST(BuildCoordinator, AnEdgeOutlivesTheFirstOfItsWaitsToFinish) {
   Fixture fixture(3);
   fixture.check_active = false;
-  fixture.declare(
-      "@/a = run open b | wait again; open b\n"
-      "@/b = run wait b1\n");
+  const auto manifest = [](const std::string& b) {
+    return "@/a = run open b | wait again; open b\n@/b = run wait " + b + "\n";
+  };
+  fixture.declare(manifest("b0"));
   Fixture::Opening a(fixture, "a");
   ASSERT_TRUE(
       fixture.until([](const auto& stats) { return stats.edges == 1; }));
+  // Each change abandons the build of b that a waits on, up to the limit.
+  for (int i = 1; i <= 3; ++i) {
+    fixture.redeclare(manifest("b" + std::to_string(i)));
+    ASSERT_TRUE(fixture.until([&fixture, i](const auto& stats) {
+      return fixture.commands.runs("b") == i + 1 && stats.edges == 1;
+    }));
+  }
+  EXPECT_EQ(fixture.commands.stopped(), 3);
   // b changes mid-build, so a's second open waits on the next build of b.
-  fixture.redeclare(
-      "@/a = run open b | wait again; open b\n"
-      "@/b = run wait b2\n");
+  fixture.redeclare(manifest("b4"));
   fixture.commands.raise("again");
   ASSERT_TRUE(
       fixture.until([](const auto& stats) { return stats.edges == 2; }));
-  fixture.commands.raise("b1");
+  fixture.commands.raise("b3");
   ASSERT_TRUE(
       fixture.until([](const auto& stats) { return stats.edges == 1; }));
-  fixture.commands.raise("b2");
+  fixture.commands.raise("b4");
   EXPECT_EQ(a.get(), "ok");
 }
 
@@ -949,10 +957,10 @@ TEST(BuildCoordinator, CancellationRacingCompletionLeaksNothing) {
   }
 }
 
-// An open waiting on a build when its output changes gets that build's
-// result; an open made after the change waits for the next build, and never
-// gets the earlier one's.
-TEST(BuildCoordinator, EachOpenGetsTheResultOfTheGenerationItJoined) {
+// An open waiting on a build when its output changes is not handed what that
+// build gives, which is already out of date: the build is abandoned, and the
+// open gets the next build's result, as does an open made after the change.
+TEST(BuildCoordinator, OpensWaitingWhenTheOutputChangesGetTheNextBuild) {
   Fixture fixture(2);
   fixture.declare("@/b = run wait k; fail\n");
   Fixture::Opening first(fixture, "b");
@@ -961,15 +969,19 @@ TEST(BuildCoordinator, EachOpenGetsTheResultOfTheGenerationItJoined) {
 
   fixture.redeclare("@/b = run wait k1\n");
   Fixture::Opening second(fixture, "b");
-  ASSERT_TRUE(
-      fixture.until([](const auto& stats) { return stats.waits == 2; }));
+  ASSERT_TRUE(fixture.until([&fixture](const auto& stats) {
+    return stats.waits == 2 && fixture.commands.runs("b") == 2;
+  }));
+  EXPECT_EQ(fixture.commands.stopped(), 1);
 
+  // Too late: that build is gone.
   fixture.commands.raise("k");
-  EXPECT_EQ(first.get(), error_of(std::errc::io_error));
   std::this_thread::sleep_for(50ms);
+  EXPECT_FALSE(first.done());
   EXPECT_FALSE(second.done());
 
   fixture.commands.raise("k1");
+  EXPECT_EQ(first.get(), "ok");
   EXPECT_EQ(second.get(), "ok");
   EXPECT_EQ(fixture.commands.runs("b"), 2);
 }

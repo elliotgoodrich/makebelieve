@@ -126,6 +126,28 @@ class ScratchFile {
   }
 };
 
+// How many builds of an output in a row may be abandoned because it changed
+// while something waited on them. The next is let finish whatever happens,
+// so an output that changes faster than it builds is still served.
+constexpr unsigned k_max_abandoned_in_a_row = 3;
+
+// The error a wait on an abandoned build gets, which never leaves the tree:
+// the waiter goes on to wait for the build that replaced it.
+class SupersededCategory final : public std::error_category {
+ public:
+  [[nodiscard]] const char* name() const noexcept override {
+    return "superseded";
+  }
+  [[nodiscard]] std::string message(int /*value*/) const override {
+    return "build abandoned as its output changed";
+  }
+};
+
+[[nodiscard]] std::error_code superseded() {
+  static const SupersededCategory category;
+  return {1, category};
+}
+
 // What BuildDirectoryTreeTestUtil::before_next_status_write() was last given,
 // and not yet taken.
 std::mutex g_status_write_hook_mutex;
@@ -775,6 +797,19 @@ class BuildDirectoryTree::Impl {
     // The output's count of m_invalidations when `current` started, so its
     // result is kept in the cache only if nothing invalidated it since.
     std::uint64_t invalidations_at_start = 0;
+
+    // Whether `current` was stopped because its output changed while
+    // something waited on it, or on `next`: whatever it gives is thrown away
+    // and the next build started, which those waiting go on to wait for.
+    bool abandoned = false;
+
+    // How many builds in a row have been abandoned, up to
+    // k_max_abandoned_in_a_row.
+    unsigned abandoned_in_a_row = 0;
+
+    // How many waits are on `current` or `next`, as bring_up_to_date() counts
+    // them.
+    unsigned waiters = 0;
   };
   std::map<std::filesystem::path, Attempts> m_attempts;
 
@@ -1239,11 +1274,50 @@ class BuildDirectoryTree::Impl {
     if (is_conflicting(output)) {
       co_return std::make_error_code(std::errc::io_error);
     }
-    const BuildCoordinator::AttemptPtr target = bring_up_to_date(output, lane);
-    if (target == nullptr) {
-      co_return std::error_code{};
+    co_return co_await wait_up_to_date(output, std::move(requester), lane);
+  }
+
+  // Counts one wait fewer on a build of @a output, as bring_up_to_date()
+  // says.
+  void stop_waiting(const std::filesystem::path& output) {
+    const std::lock_guard lock(m_mutex);
+    // Its rule may have left the manifest, and come back, meanwhile.
+    if (const auto attempts = m_attempts.find(output);
+        attempts != m_attempts.end() && attempts->second.waiters > 0) {
+      --attempts->second.waiters;
     }
-    co_return co_await m_coordinator->wait_as(target, requester);
+  }
+
+  // Waits, as a request from the build of @a requester or from none, for the
+  // build that brings the declared @a output up to date, if it needs one, and
+  // returns its error. One abandoned as its output changed is waited through,
+  // on to the build that replaced it.
+  // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
+  [[nodiscard]] exec::task<std::error_code> wait_up_to_date(
+      std::filesystem::path output,
+      std::optional<std::filesystem::path> requester,
+      std::optional<TraceLane> lane) {
+    // Counted once for every build waited on in turn, so it is never seen
+    // waiting on nothing between them; and uncounted however this ends -
+    // stopped, even.
+    bool counted = false;
+    const ScopeGuard waited([this, &output, &counted] {
+      if (counted) {
+        stop_waiting(output);
+      }
+    });
+    while (true) {
+      const BuildCoordinator::AttemptPtr target =
+          bring_up_to_date(output, lane, counted);
+      if (target == nullptr) {
+        co_return std::error_code{};
+      }
+      const std::error_code error =
+          co_await m_coordinator->wait_as(target, requester);
+      if (error != superseded()) {
+        co_return error;
+      }
+    }
   }
 
   // Makes looks beneath @a directory wait for @a output, as
@@ -1368,8 +1442,7 @@ class BuildDirectoryTree::Impl {
         });
   }
 
-  // Tells every subscriber that @a outputs changed, of which m_structure says
-  // nothing: `status` outputs rewritten, or outputs gone stale unrebuilt.
+  // Tells every subscriber that @a outputs, all `status` outputs, changed.
   // @pre No lock of the tree's is held.
   void tell_of(std::vector<std::filesystem::path> outputs) {
     if (outputs.empty()) {
@@ -1477,11 +1550,14 @@ class BuildDirectoryTree::Impl {
 
   // The build that brings @a output up to date, as build_now describes, or
   // nullptr if it is up to date already or not declared. A build started here
-  // is traced as asked for by @a origin's span.
+  // is traced as asked for by @a origin's span. Unless @a counted, the caller
+  // is counted as waiting on the build returned, and @a counted set, until it
+  // calls stop_waiting().
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   BuildCoordinator::AttemptPtr bring_up_to_date(
       const std::filesystem::path& output,
-      std::optional<TraceLane> origin) {
+      std::optional<TraceLane> origin,
+      bool& counted) {
     BuildCoordinator::AttemptPtr target;
     std::optional<Launch> launch;
     bool status_output = false;
@@ -1533,6 +1609,11 @@ class BuildDirectoryTree::Impl {
       } else {
         return nullptr;
       }
+      // Before the build can start, so that a change landing before the
+      // caller's wait is registered still finds it waited on.
+      if (!std::exchange(counted, true)) {
+        ++attempts.waiters;
+      }
     }
     // Unlocked: a build that completes inline calls finish_build from inside.
     if (launch.has_value()) {
@@ -1555,12 +1636,9 @@ class BuildDirectoryTree::Impl {
       co_return std::unexpected(BuildFailure(
           std::make_error_code(std::errc::io_error), {as_input(source)}));
     }
-    if (const BuildCoordinator::AttemptPtr target =
-            bring_up_to_date(source, lane)) {
-      if (const std::error_code error = co_await m_coordinator->wait_as(
-              target, BuildCoordinator::output_of(self))) {
-        co_return std::unexpected(BuildFailure(error, {as_input(source)}));
-      }
+    if (const std::error_code error = co_await wait_up_to_date(
+            source, BuildCoordinator::output_of(self), lane)) {
+      co_return std::unexpected(BuildFailure(error, {as_input(source)}));
     }
     std::expected<std::shared_ptr<const OpenedFile>, std::error_code> opened =
         co_await m_structure.open(source);
@@ -1734,6 +1812,7 @@ class BuildDirectoryTree::Impl {
         attempts.next != nullptr ? std::exchange(attempts.next, nullptr)
                                  : m_coordinator->create_attempt(output);
     attempts.current = attempt;
+    attempts.abandoned = false;
     attempts.invalidations_at_start = m_invalidations[output];
     m_stale.erase(output);
     m_in_flight.insert(output);
@@ -1917,13 +1996,27 @@ class BuildDirectoryTree::Impl {
 
   // Records the outcome of @a attempt, a build of @a output by @a ran, then
   // hands it to everything waiting on that attempt. @a build_id is 0 for one
-  // left out of the trace.
+  // left out of the trace. One abandoned records nothing, and those waiting
+  // on it go on to the build started to replace it.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   void finish_build(const std::filesystem::path& output,
                     const Command& ran,
                     const BuildCoordinator::AttemptPtr& attempt,
                     std::uint64_t build_id,
                     Outcome result) {
+    bool abandoned = false;
+    {
+      const std::lock_guard lock(m_mutex);
+      const auto attempts = m_attempts.find(output);
+      abandoned = attempts != m_attempts.end() && attempts->second.abandoned;
+    }
+    if (abandoned) {
+      // Built from what the output no longer is, so nothing of it is kept:
+      // not its content, what it read, nor how it failed. One abandoned only
+      // once it is past this point is published as it would have been, as
+      // what it built is already being served.
+      result = std::unexpected(BuildFailure(superseded()));
+    }
     // What to keep in the cache once waiters are released, if anything.
     std::optional<Keep> keep;
     // What saw the output before this build, and is out of date once it is
@@ -1992,13 +2085,15 @@ class BuildDirectoryTree::Impl {
       // A failure that read nothing - one stopped, or that never got to run
       // its command - says nothing of what the output depends on, so keeps
       // the dependencies it had. Never cached: a failure is not kept.
-      if (!result.has_value() && m_commands.contains(output)) {
-        add_reads(output, result.error().inputs);
-        if (!result.error().inputs.empty()) {
-          update_dependents(output, result.error().inputs);
+      if (!abandoned) {
+        if (!result.has_value() && m_commands.contains(output)) {
+          add_reads(output, result.error().inputs);
+          if (!result.error().inputs.empty()) {
+            update_dependents(output, result.error().inputs);
+          }
         }
+        failure_report = record_outcome(output, ran, result);
       }
-      failure_report = record_outcome(output, ran, result);
       // Only now it is in place, and under the lock that ends its being in
       // flight, so that a look at it finds it up to date or is taken here.
       if (result.has_value()) {
@@ -2025,6 +2120,10 @@ class BuildDirectoryTree::Impl {
         if (m_conflicts.contains(output)) {
           orphaned_error = std::make_error_code(std::errc::io_error);
         }
+        // With no build to replace it, what waits on it is told as much.
+        if (abandoned) {
+          result = std::unexpected(BuildFailure(orphaned_error));
+        }
       } else {
         // Nothing but a change to its inputs or rule marks an output stale
         // while its build runs, so one stale now changed mid-build: rebuild it
@@ -2043,8 +2142,11 @@ class BuildDirectoryTree::Impl {
             !Manifest::is_report(m_commands.at(output).action)) {
           m_stale.insert(output);
         }
-        rebuild =
-            waited_on || (changed && !stopped && rebuilds_unasked(output));
+        rebuild = abandoned || waited_on ||
+                  (changed && !stopped && rebuilds_unasked(output));
+        if (!abandoned) {
+          attempts->second.abandoned_in_a_row = 0;
+        }
       }
       if (rebuild) {
         next = claim_build(output);
@@ -3246,16 +3348,60 @@ class BuildDirectoryTree::Impl {
     invalidate(std::move(affected));
   }
 
+  // Abandons the build under way of @a output, which just went stale, adding
+  // its attempt to @a stopping - unless nothing waits on it, nor on the build
+  // after it, or k_max_abandoned_in_a_row before it were, when it finishes
+  // and is rebuilt as any build gone stale is. Returns whether it is
+  // abandoned, as one already abandoned is.
+  // @pre m_mutex is held, and @a output is in flight.
+  bool abandon_locked(const std::filesystem::path& output,
+                      std::vector<BuildCoordinator::AttemptPtr>& stopping) {
+    Attempts& attempts = m_attempts[output];
+    if (attempts.abandoned) {
+      return true;
+    }
+    if (attempts.current == nullptr ||
+        Manifest::is_report(m_commands.at(output).action) ||
+        attempts.abandoned_in_a_row >= k_max_abandoned_in_a_row ||
+        attempts.waiters == 0) {
+      return false;
+    }
+    attempts.abandoned = true;
+    ++attempts.abandoned_in_a_row;
+    stopping.push_back(attempts.current);
+    return true;
+  }
+
+  // Gives each of @a outputs that is still there a new mtime, which tells
+  // subscribers it changed - and anything looking at it, by its mtime - as
+  // rewriting a file would, though its content waits for its next build.
+  // @pre No lock of the tree's is held, as subscribers are told here.
+  void touch(const std::vector<std::filesystem::path>& outputs) {
+    if (outputs.empty()) {
+      return;
+    }
+    const auto now = std::chrono::file_clock::now();
+    const LayoutLock layout(m_layout_mutex, this);
+    for (const std::filesystem::path& output : outputs) {
+      if (m_structure.status_sync(output).has_value()) {
+        m_structure.set_mtime(output, now);
+      }
+    }
+  }
+
   // Marks @a outputs stale along with everything that read them, transitively,
   // then starts the rebuilds made unasked - only once all are marked, so
-  // nothing downstream is served old content meanwhile. An output opened
-  // before that is not rebuilt unasked has its subscribers told instead, as no
-  // rebuild will tell them: whatever reads it again then builds it.
+  // nothing downstream is served old content meanwhile. A build under way
+  // that something waits for is abandoned, as abandon_locked() says. An
+  // output opened before is touched, as touch() says, if no build will
+  // publish what it is now unasked - whatever reads it again then builds it -
+  // or its build was abandoned, so whatever waited goes on to the next.
   // @pre No lock of the tree's is held, as subscribers are told here.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   void invalidate(std::vector<std::filesystem::path> outputs) {
     std::vector<std::filesystem::path> unasked;
-    std::vector<std::filesystem::path> untold;
+    std::vector<std::filesystem::path> touched;
+    std::vector<BuildCoordinator::AttemptPtr> abandoned;
     // Outputs that read each other must not loop.
     std::set<std::filesystem::path> seen;
     {
@@ -3270,10 +3416,12 @@ class BuildDirectoryTree::Impl {
         }
         m_stale.insert(output);
         ++m_invalidations[output];
-        if (!rebuilds_unasked(output)) {
-          // Even one building: its build may fail, and so publish nothing.
+        const bool abandons =
+            m_in_flight.contains(output) && abandon_locked(output, abandoned);
+        if (abandons || !rebuilds_unasked(output)) {
+          // Even one whose build goes on: it may fail, and publish nothing.
           if (m_materialized.contains(output)) {
-            untold.push_back(output);
+            touched.push_back(output);
           }
         } else if (!m_in_flight.contains(output)) {
           // One in flight re-runs as it finishes, as it is stale.
@@ -3286,7 +3434,11 @@ class BuildDirectoryTree::Impl {
     // stale content never outlives it.
     forget_in_cache({seen.begin(), seen.end()});
 
-    tell_of(std::move(untold));
+    // Unlocked, as stopping a build answers its own requests.
+    for (const BuildCoordinator::AttemptPtr& attempt : abandoned) {
+      m_coordinator->stop(attempt);
+    }
+    touch(touched);
 
     // Called only from within on_source_change, whose span is what the
     // rebuilds' arrows leave.
