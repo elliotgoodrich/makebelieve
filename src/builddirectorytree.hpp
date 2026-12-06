@@ -66,7 +66,7 @@ enum class BuildMode : std::uint8_t {
 ///
 /// It then observes @a source for the rest of its life, recording the inputs
 /// each build reads, so a change to one of those inputs rebuilds the outputs
-/// that depend on it: at once or on the next open, as keep_built() sets. An
+/// that depend on it: at once or on the next open, as its BuildMode sets. An
 /// output opened before whose build is abandoned is given a new mtime at
 /// once, telling subscribers it changed, as is one whose rebuild waits for its
 /// next open; one rebuilt at once tells them as its new content is in place.
@@ -161,13 +161,29 @@ class BuildDirectoryTree : public DirectoryTree {
   /// given, except that a manifest removed later leaves an empty tree until it
   /// is written back. Builds are kept in @a cache, if given, and restored from
   /// it. Each build that fails is told to @a on_build_failure, if given.
+  /// Builds unasked the outputs @a mode names:
+  ///
+  /// - `BuildMode::requested`: an output whose input changes is marked out of
+  ///   date, and if it was opened before, given a new mtime, which tells its
+  ///   subscribers it changed - but it is built only when opened. Nor is a
+  ///   failure retried until then. The exception is a generated manifest,
+  ///   which is always kept up to date, as what it declares depends on it.
+  /// - `BuildMode::predicted`: an output opened at least once is rebuilt -
+  ///   or its failed build retried - whenever its inputs change.
+  /// - `BuildMode::all`: as `BuildMode::predicted` until start() is called,
+  ///   then every declared output is treated as already opened, as start()
+  ///   describes.
+  ///
+  /// Builds started unasked are nobody's request, so builds that someone does
+  /// open overtake them in the coordinator's line for a permit.
   /// @pre @a source outlives this tree; it is observed for its whole life.
   /// @pre @a cache, if given, outlives this tree.
   BuildDirectoryTree(const DirectoryTree& source,
                      CommandRunner runner,
                      ManifestErrorHandler on_manifest_error = {},
                      BuildCache* cache = nullptr,
-                     BuildFailureHandler on_build_failure = {});
+                     BuildFailureHandler on_build_failure = {},
+                     BuildMode mode = BuildMode::predicted);
 
   /// As above, but running and waiting on builds through @a coordinator
   /// rather than one of its own, which places no limit on how many run at
@@ -178,7 +194,8 @@ class BuildDirectoryTree : public DirectoryTree {
                      BuildCoordinator& coordinator,
                      ManifestErrorHandler on_manifest_error = {},
                      BuildCache* cache = nullptr,
-                     BuildFailureHandler on_build_failure = {});
+                     BuildFailureHandler on_build_failure = {},
+                     BuildMode mode = BuildMode::predicted);
 
   /// Cancels every build still under way and waits for each to complete, so
   /// no build outlives the tree.
@@ -228,30 +245,18 @@ class BuildDirectoryTree : public DirectoryTree {
   /// @a context says it cannot let wait.
   [[nodiscard]] OpenSender open(const std::filesystem::path& path,
                                 const OpenContext& context = {}) const override;
-  /// From now on builds unasked the outputs @a mode names; a new tree acts as
-  /// for `BuildMode::predicted`. Call it at most once.
+  /// With `BuildMode::all`, treats every declared output as already opened:
+  /// starts building each that is not up to date, so it is in place before
+  /// anyone opens it, and does the same for every output declared later - by
+  /// a changed manifest, or a file a pattern comes to match - and rebuilds any
+  /// whose inputs change, as it would an output that had been opened. A
+  /// `tracing` or `status` output is left alone, as opening one is what brings
+  /// it up to date. Returns once the builds are started, without waiting for
+  /// them. Does nothing in another mode, or when called again.
   ///
-  /// - `BuildMode::requested`: an output whose input changes is marked out of
-  ///   date, and if it was opened before, given a new mtime, which tells its
-  ///   subscribers it changed - but it is built only when opened. Nor is a
-  ///   failure retried until then. The exception is a generated manifest,
-  ///   which is always kept up to date, as what it declares depends on it.
-  /// - `BuildMode::predicted`: an output opened at least once is rebuilt -
-  ///   or its failed build retried - whenever its inputs change.
-  /// - `BuildMode::all`: every declared output is treated as already opened:
-  ///   starts building each that is not up to date, so it is in place before
-  ///   anyone opens it, and does the same for every output declared later -
-  ///   by a changed manifest, or a file a pattern comes to match - and
-  ///   rebuilds any whose inputs change, as it would an output that had been
-  ///   opened. A `tracing` or `status` output is left alone, as opening one
-  ///   is what brings it up to date. Returns once the builds are started,
-  ///   without waiting for them.
-  ///
-  /// Builds started unasked are nobody's request, so builds that someone does
-  /// open overtake them in the coordinator's line for a permit. Call this only
-  /// once whatever serves the outputs to the commands that read them - the
-  /// mount - is up, as their builds may open those outputs at once.
-  void keep_built(BuildMode mode) const;
+  /// Call this once whatever serves the outputs to the commands that read
+  /// them - the mount - is up, as their builds may open those outputs at once.
+  void start() const;
 
   /// What makebelieve is doing and what went wrong, as a `status` output
   /// holds it:
