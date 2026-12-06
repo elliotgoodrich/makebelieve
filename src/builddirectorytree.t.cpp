@@ -916,15 +916,18 @@ TEST_F(BuildDirectoryTreeTest, RequestedTellsNothingOfAnUnopenedOutput) {
   EXPECT_TRUE(changed.empty());
 }
 
-// Building only what is opened, a change landing while an open's build is in
-// flight is not built once it finishes, unless an open waits for that.
-TEST_F(BuildDirectoryTreeTest, RequestedDoesNotRerunABuildThatWentStale) {
+// A change landing while an open waits on its output's build abandons that
+// build, telling subscribers at once and giving the output a new mtime, and
+// the open gets the build that replaced it - not content already out of date.
+TEST_F(BuildDirectoryTreeTest, AChangeWhileAnOpenWaitsAbandonsItsBuild) {
   source.write_file("input.txt", "v1");
   write_manifest("@/output.txt = run build %out\n");
 
+  exec::static_thread_pool pool(2);
+  BuildCoordinator coordinator(unlimited_permits(), BuildProcessTracker::none(),
+                               pool.get_scheduler());
   const DeferredRunner builds;
-  const BuildDirectoryTree tree(source, builds.runner());
-  tree.keep_built(BuildMode::requested);
+  const BuildDirectoryTree tree(source, builds.runner(), coordinator);
   const auto result = [](std::string bytes) {
     return BuildOutput{.content = std::move(bytes), .inputs = {"input.txt"}};
   };
@@ -934,23 +937,82 @@ TEST_F(BuildDirectoryTreeTest, RequestedDoesNotRerunABuildThatWentStale) {
   builds.complete(result("v1"));
   first.join();
 
-  // Opened again while stale, its build held in flight.
+  // A rebuild nobody waits on yet, which an open then joins.
   source.write_file("input.txt", "v2");
-  std::thread second([&] { EXPECT_EQ(read_output(tree, "output.txt"), "v2"); });
   ASSERT_TRUE(builds.wait_for_runs(2));
+  std::atomic<bool> returned = false;
+  std::thread second([&] {
+    EXPECT_EQ(read_output(tree, "output.txt"), "v3");
+    returned = true;
+  });
+  // Joined, so waited on.
+  using namespace std::chrono_literals;
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (coordinator.stats().waits != 1 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_EQ(coordinator.stats().waits, 1U);
 
-  // Stale again mid-build; the open still gets the build it waited on.
+  std::vector<std::filesystem::path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+  const auto before = std::get<FileInfo>(*tree.status_sync("output.txt")).mtime;
+
   source.write_file("input.txt", "v3");
-  builds.complete(result("v2"));
-  second.join();
-  EXPECT_EQ(builds.runs(), 2);
-
-  // The next open builds it.
-  std::thread third([&] { EXPECT_EQ(read_output(tree, "output.txt"), "v3"); });
+  EXPECT_EQ(changed, (std::vector<std::filesystem::path>{"output.txt"}));
+  EXPECT_NE(std::get<FileInfo>(*tree.status_sync("output.txt")).mtime, before);
   ASSERT_TRUE(builds.wait_for_runs(3));
+  EXPECT_EQ(builds.stopped(), 1);
+  EXPECT_FALSE(returned);
+
   builds.complete(result("v3"));
-  third.join();
+  second.join();
   EXPECT_EQ(builds.runs(), 3);
+}
+
+// An output changing faster than it builds still gets built: after a few
+// builds in a row are abandoned, the next is let finish, and an open waiting
+// on it gets what it built, though it is already out of date.
+TEST_F(BuildDirectoryTreeTest, OnlyAFewBuildsInARowAreAbandoned) {
+  source.write_file("input.txt", "0");
+  write_manifest("@/output.txt = run build %out\n");
+
+  const DeferredRunner builds;
+  const BuildDirectoryTree tree(source, builds.runner());
+  tree.keep_built(BuildMode::requested);
+  const auto result = [](std::string bytes) {
+    return BuildOutput{.content = std::move(bytes), .inputs = {"input.txt"}};
+  };
+
+  std::thread first([&] { EXPECT_EQ(read_output(tree, "output.txt"), "0"); });
+  ASSERT_TRUE(builds.wait_for_runs(1));
+  builds.complete(result("0"));
+  first.join();
+
+  source.write_file("input.txt", "1");
+  std::thread second([&] { EXPECT_EQ(read_output(tree, "output.txt"), "4"); });
+  ASSERT_TRUE(builds.wait_for_runs(2));
+  for (int i = 2; i <= 4; ++i) {
+    source.write_file("input.txt", std::to_string(i));
+    ASSERT_TRUE(builds.wait_for_runs(i + 1));
+  }
+  EXPECT_EQ(builds.stopped(), 3);
+
+  // One too many: this build goes on.
+  source.write_file("input.txt", "5");
+  builds.complete(result("4"));
+  second.join();
+  EXPECT_EQ(builds.runs(), 5);
+  EXPECT_EQ(builds.stopped(), 3);
+
+  // Its output is out of date, so the next open builds it.
+  std::thread third([&] { EXPECT_EQ(read_output(tree, "output.txt"), "5"); });
+  ASSERT_TRUE(builds.wait_for_runs(6));
+  builds.complete(result("5"));
+  third.join();
 }
 
 // A rebuild replaces the tracked dependency set: an input the command stops
@@ -2012,10 +2074,12 @@ TEST_F(BuildDirectoryTreeTest, AnInputThatBuildsTakesNoMoreBlame) {
             "@/copy.txt failed (exit 3): copy @/original.txt\n");
 }
 
-// A build of a command that was changed while it ran says nothing of the
-// command now: its failure is not kept, and the output - watched, as it was
-// opened - builds with its new command, which has never failed.
+// A build of a command that was changed while it ran - a rebuild nobody
+// waited on, so not abandoned - says nothing of the command now: its failure
+// is not kept, and the output - watched, as it was opened - builds with its new
+// command, which has never failed.
 TEST_F(BuildDirectoryTreeTest, AFailureOfACommandSinceChangedIsNotKept) {
+  source.write_file("input.txt", "v1");
   write_manifest("@/out.txt = run old %out\n");
 
   const DeferredRunner builds;
@@ -2024,15 +2088,20 @@ TEST_F(BuildDirectoryTreeTest, AFailureOfACommandSinceChangedIsNotKept) {
       source, builds.runner(), {}, nullptr,
       [&failures](const std::string& failure) { failures.push_back(failure); });
   std::thread reader([&tree] {
-    EXPECT_FALSE(DirectoryTreeUtil::open(tree, "out.txt").has_value());
+    EXPECT_TRUE(DirectoryTreeUtil::open(tree, "out.txt").has_value());
   });
   ASSERT_TRUE(builds.wait_for_runs(1));
-  write_manifest("@/out.txt = run new %out\n");
-  builds.complete(std::unexpected(
-      BuildFailure(exit_status_error(1), {}, "the old one broke\n")));
+  builds.complete(
+      BuildOutput{.content = std::string("old"), .inputs = {"input.txt"}});
   reader.join();
 
+  source.write_file("input.txt", "v2");
   ASSERT_TRUE(builds.wait_for_runs(2));
+  write_manifest("@/out.txt = run new %out\n");
+  builds.complete(std::unexpected(BuildFailure(
+      exit_status_error(1), {"input.txt"}, "the old one broke\n")));
+
+  ASSERT_TRUE(builds.wait_for_runs(3));
   EXPECT_EQ(tree.status_report(), "@/out.txt building: run new %out\n");
   // What happened is still told, as it happened.
   EXPECT_EQ(failures,
@@ -2383,22 +2452,31 @@ TEST_F(BuildDirectoryTreeTest, AFailureThatReadAFailedOutputKeepsItsOwnError) {
 }
 
 // A build under way is reported with the command it runs, not one its rule
-// was changed to meanwhile - until that one starts.
+// was changed to meanwhile - until that one starts. Nothing waits on this
+// rebuild, so it is not abandoned.
 TEST_F(BuildDirectoryTreeTest, AStatusOutputShowsTheCommandThatIsRunning) {
+  source.write_file("input.txt", "v1");
   write_manifest("@/out.txt = run old %out\n");
 
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner());
+  const auto result = [](std::string bytes) {
+    return BuildOutput{.content = std::move(bytes), .inputs = {"input.txt"}};
+  };
   std::thread reader([&tree] {
     EXPECT_TRUE(DirectoryTreeUtil::open(tree, "out.txt").has_value());
   });
   ASSERT_TRUE(builds.wait_for_runs(1));
+  builds.complete(result("old"));
+  reader.join();
+
+  source.write_file("input.txt", "v2");
+  ASSERT_TRUE(builds.wait_for_runs(2));
   write_manifest("@/out.txt = run new %out\n");
   EXPECT_EQ(tree.status_report(), "@/out.txt building: run old %out\n");
 
-  builds.complete(built("old"));
-  reader.join();
-  ASSERT_TRUE(builds.wait_for_runs(2));
+  builds.complete(result("old"));
+  ASSERT_TRUE(builds.wait_for_runs(3));
   EXPECT_EQ(tree.status_report(), "@/out.txt building: run new %out\n");
   builds.complete(built("new"));
   EXPECT_EQ(tree.status_report(), "");

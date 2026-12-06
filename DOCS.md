@@ -588,9 +588,9 @@ Opening an output always builds it if it is not up to date, and waits.
 
 - `requested`: none. An output is built only when it is opened and out of
   date. When one of its inputs changes, an output that has been opened is
-  marked out of date and whatever watches it is told it changed, but
-  nothing is built until something opens it again. A failed build is
-  likewise retried only when next opened.
+  marked out of date - its modification time changes, and whatever watches
+  it is told it changed - but nothing is built until something opens it
+  again. A failed build is likewise retried only when next opened.
 - `predicted`, the default: those that have been opened. Nothing is built
   until it is first opened; after that it is rebuilt - or its failed build
   retried - whenever one of its inputs changes, so the new content is
@@ -611,6 +611,19 @@ are built as they appear, and an output is rebuilt whenever its inputs
 change, whether or not anything has read it. `tracing` and `status`
 outputs are the exception, as nobody builds one. Giving `--build`
 more than once is an error, even with the same mode.
+
+An output that goes out of date while something is waiting for its build
+has that build abandoned: it is stopped, its result thrown away, and a new
+one started at once, which everything waiting then waits for. So, unless
+the output keeps changing (see below), opening an output never gives you
+what was already out of date before the open returned, and you get the
+up-to-date content as soon as one build after the change can make it. When it is abandoned the output's modification
+time changes, and whatever watches it is told it changed, as it would be
+if the file had been rewritten. If the output keeps changing, after three
+builds in a row are abandoned the next is let finish, and whatever waits
+gets what it built, so an output that changes faster than it builds is
+still served. A build nothing is waiting for - one started only because an
+input changed - finishes, and is followed by another.
 
 Builds that something is waiting for go first. Opening an output whose build
 has yet to start moves it ahead of every build nobody is waiting for - those

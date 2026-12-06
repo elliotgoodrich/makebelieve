@@ -49,10 +49,15 @@ enum class BuildMode : std::uint8_t {
 /// Each build is one generation of its output, run through a
 /// @link BuildCoordinator, which is what an `open` waits through. An open
 /// waits for the build under way if the output has not changed since that
-/// build started, and gets that build's result even if the output changes
-/// before it finishes; if it has changed, the open waits for the build after
-/// it instead. (This is deliberate, and new: an open used to wait on through
-/// build after build for as long as the output kept changing.) The returned
+/// build started; if it has changed, the open waits for the build after it
+/// instead. An output that changes while something waits on its build -
+/// whether for that build or the next - has that build abandoned: stopped,
+/// its result thrown away, and the next started at once, which everything
+/// that waited on either waits for. So nobody is handed what was already out
+/// of date before they got it - unless the output keeps changing, when after
+/// a few builds abandoned in a row the next is let finish, and those waiting
+/// on it get its result. A build nothing waits on - one started only because
+/// an input changed - finishes, and is followed by the next. The returned
 /// handle pins the bytes and metadata obtained after that wait, even if a later
 /// build replaces the output. Opens made by a build's own command (as the
 /// coordinator tells them apart) give its permit back while they wait, and one
@@ -61,7 +66,10 @@ enum class BuildMode : std::uint8_t {
 ///
 /// It then observes @a source for the rest of its life, recording the inputs
 /// each build reads, so a change to one of those inputs rebuilds the outputs
-/// that depend on it: at once or on the next open, as keep_built() sets.
+/// that depend on it: at once or on the next open, as keep_built() sets. An
+/// output opened before whose build is abandoned is given a new mtime at
+/// once, telling subscribers it changed, as is one whose rebuild waits for its
+/// next open; one rebuilt at once tells them as its new content is in place.
 /// @a source must outlive this tree. The outputs a build's commands open
 /// through this tree are its inputs too, as `@/<path>`: when one goes out of
 /// date, so does everything that read it, transitively.
@@ -224,11 +232,10 @@ class BuildDirectoryTree : public DirectoryTree {
   /// for `BuildMode::predicted`. Call it at most once.
   ///
   /// - `BuildMode::requested`: an output whose input changes is marked out of
-  ///   date and its subscribers told, but it is built only when opened. A
-  ///   build that finishes after its output went out of date is not run again
-  ///   unless an open waits on the next one, nor is a failure retried. The
-  ///   exception is a generated manifest, which is always kept up to date, as
-  ///   what it declares depends on it.
+  ///   date, and if it was opened before, given a new mtime, which tells its
+  ///   subscribers it changed - but it is built only when opened. Nor is a
+  ///   failure retried until then. The exception is a generated manifest,
+  ///   which is always kept up to date, as what it declares depends on it.
   /// - `BuildMode::predicted`: an output opened at least once is rebuilt -
   ///   or its failed build retried - whenever its inputs change.
   /// - `BuildMode::all`: every declared output is treated as already opened:
