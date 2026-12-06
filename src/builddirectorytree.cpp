@@ -834,8 +834,12 @@ class BuildDirectoryTree::Impl {
   // unless m_mode is BuildMode::requested; see rebuilds_unasked().
   std::set<std::filesystem::path> m_materialized;
 
-  // Which outputs are built unasked: set by keep_built().
-  BuildMode m_mode = BuildMode::predicted;
+  // Which outputs are built unasked, though BuildMode::all acts as
+  // BuildMode::predicted until m_started; see builds_everything().
+  const BuildMode m_mode;
+
+  // Whether start() has been called.
+  bool m_started = false;
 
   // The id of the last build started, which ties the arrow drawn from the open
   // that asked for it to the build itself.
@@ -1000,8 +1004,10 @@ class BuildDirectoryTree::Impl {
        BuildCoordinator* coordinator,
        ManifestErrorHandler on_manifest_error,
        BuildCache* cache,
-       BuildFailureHandler on_build_failure)
+       BuildFailureHandler on_build_failure,
+       BuildMode mode)
       : m_source(source),
+        m_mode(mode),
         m_cache(cache),
         m_runner(std::move(runner)),
         m_coordinator(coordinator),
@@ -1369,12 +1375,11 @@ class BuildDirectoryTree::Impl {
     co_return co_await m_structure.open(path);
   }
 
-  void keep_built(BuildMode mode) {
+  void start() {
     std::vector<std::filesystem::path> outputs;
     {
       const std::lock_guard lock(m_mutex);
-      m_mode = mode;
-      if (mode != BuildMode::all) {
+      if (std::exchange(m_started, true) || m_mode != BuildMode::all) {
         return;
       }
       for (const auto& [output, command] : m_commands) {
@@ -1755,6 +1760,13 @@ class BuildDirectoryTree::Impl {
   // what is opened is built, when only a generated manifest is, as the rules
   // it declares are needed to look anything up beneath it.
   // @pre m_mutex is held.
+  // Whether every declared output but a report is treated as opened: with
+  // BuildMode::all, once started.
+  // @pre m_mutex is held.
+  [[nodiscard]] bool builds_everything() const {
+    return m_mode == BuildMode::all && m_started;
+  }
+
   [[nodiscard]] bool rebuilds_unasked(
       const std::filesystem::path& output) const {
     return m_mode == BuildMode::requested ? m_generated_outputs.contains(output)
@@ -3154,8 +3166,7 @@ class BuildDirectoryTree::Impl {
             } else {
               m_stale.insert(output);
             }
-            if (m_mode == BuildMode::all &&
-                !Manifest::is_report(command.action)) {
+            if (builds_everything() && !Manifest::is_report(command.action)) {
               m_materialized.insert(output);
               // Invalidated below, which builds it as it is now materialized.
               changed.push_back(output);
@@ -3171,8 +3182,7 @@ class BuildDirectoryTree::Impl {
               now_status.push_back(output);
             } else {
               // A report's output was never treated as opened.
-              if (m_mode == BuildMode::all &&
-                  !Manifest::is_report(command.action)) {
+              if (builds_everything() && !Manifest::is_report(command.action)) {
                 m_materialized.insert(output);
               }
               changed.push_back(output);
@@ -3454,26 +3464,30 @@ BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                        CommandRunner runner,
                                        ManifestErrorHandler on_manifest_error,
                                        BuildCache* cache,
-                                       BuildFailureHandler on_build_failure)
+                                       BuildFailureHandler on_build_failure,
+                                       BuildMode mode)
     : m_impl(std::make_unique<Impl>(source,
                                     std::move(runner),
                                     nullptr,
                                     std::move(on_manifest_error),
                                     cache,
-                                    std::move(on_build_failure))) {}
+                                    std::move(on_build_failure),
+                                    mode)) {}
 
 BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                        CommandRunner runner,
                                        BuildCoordinator& coordinator,
                                        ManifestErrorHandler on_manifest_error,
                                        BuildCache* cache,
-                                       BuildFailureHandler on_build_failure)
+                                       BuildFailureHandler on_build_failure,
+                                       BuildMode mode)
     : m_impl(std::make_unique<Impl>(source,
                                     std::move(runner),
                                     &coordinator,
                                     std::move(on_manifest_error),
                                     cache,
-                                    std::move(on_build_failure))) {}
+                                    std::move(on_build_failure),
+                                    mode)) {}
 
 BuildDirectoryTree::~BuildDirectoryTree() = default;
 
@@ -3518,8 +3532,8 @@ Subscription BuildDirectoryTreeTestUtil::hold_lookups(
   return tree.m_impl->hold_lookups(directory, output);
 }
 
-void BuildDirectoryTree::keep_built(BuildMode mode) const {
-  m_impl->keep_built(mode);
+void BuildDirectoryTree::start() const {
+  m_impl->start();
 }
 
 std::string BuildDirectoryTree::status_report() const {

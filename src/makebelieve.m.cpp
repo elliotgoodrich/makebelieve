@@ -271,7 +271,8 @@ int mount(const MountOptions& options) {
           std::print(stderr, "makebelieve: {}", report);
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
-      });
+      },
+      options.build.value_or(BuildMode::predicted));
 
   const VirtualFileSystem vfs(build_tree, mountpoint, workers.get_scheduler());
 
@@ -280,7 +281,7 @@ int mount(const MountOptions& options) {
 
   // Only once the mount is up, as a command may read another output through
   // it the moment its build starts.
-  build_tree.keep_built(options.build.value_or(BuildMode::predicted));
+  build_tree.start();
 
   std::println(stderr,
                "makebelieve serving [{}], press Ctrl+C or run "

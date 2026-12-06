@@ -839,8 +839,8 @@ TEST_F(BuildDirectoryTreeTest, RequestedLeavesAStaleOutputUntilRead) {
 
   int runs = 0;
   const BuildDirectoryTree tree(source,
-                                counting_with_inputs(runs, {"input.txt"}));
-  tree.keep_built(BuildMode::requested);
+                                counting_with_inputs(runs, {"input.txt"}), {},
+                                nullptr, {}, BuildMode::requested);
   EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
 
   std::vector<std::filesystem::path> changed;
@@ -873,8 +873,8 @@ TEST_F(BuildDirectoryTreeTest, RequestedLeavesWhatReadAStaleOutputUntilRead) {
 
   int runs = 0;
   const BuildDirectoryTree tree(source,
-                                counting_with_inputs(runs, {"input.txt"}));
-  tree.keep_built(BuildMode::requested);
+                                counting_with_inputs(runs, {"input.txt"}), {},
+                                nullptr, {}, BuildMode::requested);
   EXPECT_EQ(read_output(tree, "b.txt"), "build 1");
 
   std::vector<std::filesystem::path> changed;
@@ -902,8 +902,8 @@ TEST_F(BuildDirectoryTreeTest, RequestedTellsNothingOfAnUnopenedOutput) {
 
   int runs = 0;
   const BuildDirectoryTree tree(source,
-                                counting_with_inputs(runs, {"input.txt"}));
-  tree.keep_built(BuildMode::requested);
+                                counting_with_inputs(runs, {"input.txt"}), {},
+                                nullptr, {}, BuildMode::requested);
 
   std::vector<std::filesystem::path> changed;
   const Subscription subscription =
@@ -981,8 +981,8 @@ TEST_F(BuildDirectoryTreeTest, OnlyAFewBuildsInARowAreAbandoned) {
   write_manifest("@/output.txt = run build %out\n");
 
   const DeferredRunner builds;
-  const BuildDirectoryTree tree(source, builds.runner());
-  tree.keep_built(BuildMode::requested);
+  const BuildDirectoryTree tree(source, builds.runner(), {}, nullptr, {},
+                                BuildMode::requested);
   const auto result = [](std::string bytes) {
     return BuildOutput{.content = std::move(bytes), .inputs = {"input.txt"}};
   };
@@ -1251,10 +1251,11 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllBuildsEveryOutputButATrace) {
       "@/a.txt = run a %out\n@/dir/b.txt = run b %out\n"
       "@/trace.json = tracing\n");
   std::vector<std::string> commands;
-  const BuildDirectoryTree tree(source, echoing(commands));
+  const BuildDirectoryTree tree(source, echoing(commands), {}, nullptr, {},
+                                BuildMode::all);
   EXPECT_TRUE(commands.empty());
 
-  tree.keep_built(BuildMode::all);
+  tree.start();
 
   std::ranges::sort(commands);
   EXPECT_EQ(commands, (std::vector<std::string>{"a %out", "b %out"}));
@@ -1270,8 +1271,9 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllCoversLaterOutputsAndChanges) {
   write_manifest("@/output.txt = run build input.txt %out\n");
   int runs = 0;
   const BuildDirectoryTree tree(source,
-                                counting_with_inputs(runs, {"input.txt"}));
-  tree.keep_built(BuildMode::all);
+                                counting_with_inputs(runs, {"input.txt"}), {},
+                                nullptr, {}, BuildMode::all);
+  tree.start();
   EXPECT_EQ(runs, 1);
 
   source.write_file("input.txt", "v2");
@@ -1558,20 +1560,23 @@ TEST_F(BuildDirectoryTreeTest, ChangingAnInputOfAFailedBuildRetriesIt) {
 
   bool broken = true;
   std::map<std::string, int> runs;
-  const BuildDirectoryTree tree(source, [&](const Command& command) {
-    ++runs[command.text];
-    const bool compiles = command.text.starts_with("compile");
-    std::vector<Input> inputs = {compiles ? std::filesystem::path("source.txt")
-                                          : std::filesystem::path("@") /
-                                                "compiled.txt"};
-    return TestSupportUtil::finished(
-        broken ? BuildResult(std::unexpected(
-                     BuildFailure(exit_status_error(1), std::move(inputs))))
-               : BuildResult(BuildOutput{
-                     .content = std::string(compiles ? "compiled" : "read"),
-                     .inputs = std::move(inputs)}));
-  });
-  tree.keep_built(BuildMode::all);
+  const BuildDirectoryTree tree(
+      source,
+      [&](const Command& command) {
+        ++runs[command.text];
+        const bool compiles = command.text.starts_with("compile");
+        std::vector<Input> inputs = {
+            compiles ? std::filesystem::path("source.txt")
+                     : std::filesystem::path("@") / "compiled.txt"};
+        return TestSupportUtil::finished(
+            broken ? BuildResult(std::unexpected(
+                         BuildFailure(exit_status_error(1), std::move(inputs))))
+                   : BuildResult(BuildOutput{
+                         .content = std::string(compiles ? "compiled" : "read"),
+                         .inputs = std::move(inputs)}));
+      },
+      {}, nullptr, {}, BuildMode::all);
+  tree.start();
   // Each is still the placeholder of an unbuilt output.
   EXPECT_EQ(output_size(tree, "compiled.txt"), 1U);
   EXPECT_EQ(output_size(tree, "copied.txt"), 1U);
@@ -1623,14 +1628,16 @@ TEST_F(BuildDirectoryTreeTest, RequestedRetriesAFailureOnlyWhenOpened) {
 
   int runs = 0;
   bool broken = true;
-  const BuildDirectoryTree tree(source, [&](const Command& /*command*/) {
-    ++runs;
-    return TestSupportUtil::finished(
-        broken ? BuildResult(std::unexpected(
-                     BuildFailure(exit_status_error(1), {"input.txt"})))
-               : built("built"));
-  });
-  tree.keep_built(BuildMode::requested);
+  const BuildDirectoryTree tree(
+      source,
+      [&](const Command& /*command*/) {
+        ++runs;
+        return TestSupportUtil::finished(
+            broken ? BuildResult(std::unexpected(
+                         BuildFailure(exit_status_error(1), {"input.txt"})))
+                   : built("built"));
+      },
+      {}, nullptr, {}, BuildMode::requested);
   EXPECT_FALSE(DirectoryTreeUtil::open(tree, "output.txt").has_value());
   EXPECT_EQ(runs, 1);
 
@@ -1915,8 +1922,9 @@ TEST_F(BuildDirectoryTreeTest, AStatusOutputShowsABuildWaitingItsTurn) {
   BuildCoordinator coordinator(permits_from(queue), BuildProcessTracker::none(),
                                pool.get_scheduler());
   const DeferredRunner builds;
-  const BuildDirectoryTree tree(source, builds.runner(), coordinator);
-  tree.keep_built(BuildMode::all);
+  const BuildDirectoryTree tree(source, builds.runner(), coordinator, {},
+                                nullptr, {}, BuildMode::all);
+  tree.start();
   ASSERT_TRUE(builds.wait_for_runs(1));
   EXPECT_EQ(tree.status_report(),
             "@/a.txt building: run build a %out\n"
@@ -2117,8 +2125,9 @@ TEST_F(BuildDirectoryTreeTest, ARuleChangedFromStatusIsBuiltWhenAllAre) {
   write_manifest("@/out.txt = status\n");
 
   int runs = 0;
-  const BuildDirectoryTree tree(source, counting_with_inputs(runs, {}));
-  tree.keep_built(BuildMode::all);
+  const BuildDirectoryTree tree(source, counting_with_inputs(runs, {}), {},
+                                nullptr, {}, BuildMode::all);
+  tree.start();
   EXPECT_EQ(runs, 0);
 
   write_manifest("@/out.txt = run build %out\n");
@@ -2164,8 +2173,9 @@ TEST_F(BuildDirectoryTreeTest, AStatusOutputForgetsAWaitingBuildWhoseRuleWent) {
   BuildCoordinator coordinator(permits_from(queue), BuildProcessTracker::none(),
                                pool.get_scheduler());
   const DeferredRunner builds;
-  const BuildDirectoryTree tree(source, builds.runner(), coordinator);
-  tree.keep_built(BuildMode::all);
+  const BuildDirectoryTree tree(source, builds.runner(), coordinator, {},
+                                nullptr, {}, BuildMode::all);
+  tree.start();
   ASSERT_TRUE(builds.wait_for_runs(1));
   EXPECT_EQ(tree.status_report(),
             "@/a.txt building: run build a %out\n"
@@ -2506,8 +2516,9 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllLeavesAStatusOutputAlone) {
   write_manifest("@/status.txt = status\n");
 
   int runs = 0;
-  const BuildDirectoryTree tree(source, counting_with_inputs(runs, {}));
-  tree.keep_built(BuildMode::all);
+  const BuildDirectoryTree tree(source, counting_with_inputs(runs, {}), {},
+                                nullptr, {}, BuildMode::all);
+  tree.start();
   EXPECT_EQ(output_size(tree, "status.txt"), 0U);
   EXPECT_EQ(runs, 0);
 }
@@ -3052,8 +3063,9 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllLeavesAConflictUnbuilt) {
       "@/other.txt = run other\n");
 
   std::vector<std::string> commands;
-  const BuildDirectoryTree tree(source, echoing(commands));
-  tree.keep_built(BuildMode::all);
+  const BuildDirectoryTree tree(source, echoing(commands), {}, nullptr, {},
+                                BuildMode::all);
+  tree.start();
   EXPECT_EQ(commands, (std::vector<std::string>{"other"}));
 
   source.remove("src/index.md");
@@ -4305,8 +4317,8 @@ TEST_F(BuildDirectoryTreeTest, RequestedStillRebuildsAGeneratedManifest) {
   write_manifest(k_generating);
   Generator generator;
   generator.set("@/a.txt = run a %out\n");
-  const BuildDirectoryTree tree(source, generator.runner());
-  tree.keep_built(BuildMode::requested);
+  const BuildDirectoryTree tree(source, generator.runner(), {}, nullptr, {},
+                                BuildMode::requested);
   EXPECT_TRUE(found(tree, "blog/a.txt"));
   EXPECT_EQ(generator.runs(), 1);
 
