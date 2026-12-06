@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
@@ -67,7 +68,7 @@ int usage(const char* program) {
   std::println(
       stderr,
       "usage: {0} mount [-j <builds>] [--build=requested|predicted|all]\n"
-      "                <directory>\n"
+      "                [--unread-timeout=<seconds>] <directory>\n"
       "       {0} unmount <directory>\n"
       "       {0} deps [-i|--invert] [--depth <n>] "
       "[--prefix <indent|depth|none>]\n"
@@ -122,6 +123,9 @@ struct MountOptions {
   unsigned jobs = 0;
   // Which outputs to keep built; `predicted` if not given.
   std::optional<BuildMode> build;
+  // With `predicted`, how long a build nobody waited on may go unread before
+  // its output stops being rebuilt unasked; the tree's default if not given.
+  std::optional<std::chrono::milliseconds> unread_timeout;
 };
 
 // The mode @a name names, as `--build=` spells it, if any.
@@ -139,9 +143,11 @@ std::optional<BuildMode> parse_build_mode(std::string_view name) {
 }
 
 // Reads `mount`'s arguments - @a args, those after the command - or nothing if
-// they are not one directory and options, each given at most once.
+// they are not one directory and options, each given at most once, with
+// `--unread-timeout` only for `predicted`.
 std::optional<MountOptions> parse_mount(std::span<char* const> args) {
   constexpr std::string_view k_build_option = "--build=";
+  constexpr std::string_view k_unread_timeout_option = "--unread-timeout=";
   MountOptions options;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view arg = args[i];
@@ -163,13 +169,25 @@ std::optional<MountOptions> parse_mount(std::span<char* const> args) {
         return std::nullopt;
       }
       options.build = mode;
+    } else if (arg.starts_with(k_unread_timeout_option)) {
+      const std::string_view text = arg.substr(k_unread_timeout_option.size());
+      unsigned seconds = 0;
+      const auto [end, error] =
+          std::from_chars(text.data(), text.data() + text.size(), seconds);
+      if (error != std::errc() || end != text.data() + text.size() ||
+          options.unread_timeout.has_value()) {
+        return std::nullopt;
+      }
+      options.unread_timeout = std::chrono::seconds(seconds);
     } else if (arg.starts_with('-') || options.directory != nullptr) {
       return std::nullopt;
     } else {
       options.directory = args[i];
     }
   }
-  if (options.directory == nullptr) {
+  if (options.directory == nullptr ||
+      (options.unread_timeout.has_value() &&
+       options.build.value_or(BuildMode::predicted) != BuildMode::predicted)) {
     return std::nullopt;
   }
   return options;
@@ -272,7 +290,9 @@ int mount(const MountOptions& options) {
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
       },
-      options.build.value_or(BuildMode::predicted));
+      options.build.value_or(BuildMode::predicted),
+      options.unread_timeout.value_or(
+          BuildDirectoryTree::k_default_unread_timeout));
 
   const VirtualFileSystem vfs(build_tree, mountpoint, workers.get_scheduler());
 

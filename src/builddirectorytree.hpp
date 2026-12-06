@@ -5,6 +5,7 @@
 #include "directorytree.hpp"
 #include "manifest.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -69,7 +70,8 @@ enum class BuildMode : std::uint8_t {
 /// that depend on it: at once or on the next open, as its BuildMode sets. An
 /// output opened before whose build is abandoned is given a new mtime at
 /// once, telling subscribers it changed, as is one whose rebuild waits for its
-/// next open; one rebuilt at once tells them as its new content is in place.
+/// next open - unless left unread too long, as the constructor describes; one
+/// rebuilt at once tells them as its new content is in place.
 /// @a source must outlive this tree. The outputs a build's commands open
 /// through this tree are its inputs too, as `@/<path>`: when one goes out of
 /// date, so does everything that read it, transitively.
@@ -153,6 +155,11 @@ class BuildDirectoryTree : public DirectoryTree {
   /// there are from the start.
   using BuildFailureHandler = std::function<void(const std::string& report)>;
 
+  /// How long, with `BuildMode::predicted`, a build nobody waited on may go
+  /// unread before its output stops being rebuilt unasked, unless told.
+  static constexpr std::chrono::milliseconds k_default_unread_timeout =
+      std::chrono::minutes(1);
+
   /// Builds the outputs declared in the `build.makebelieve` file of @a source,
   /// delegating each command to @a runner - any callable convertible to a
   /// @link CommandRunner. Throws `std::runtime_error` describing the problems
@@ -169,7 +176,13 @@ class BuildDirectoryTree : public DirectoryTree {
   ///   failure retried until then. The exception is a generated manifest,
   ///   which is always kept up to date, as what it declares depends on it.
   /// - `BuildMode::predicted`: an output opened at least once is rebuilt -
-  ///   or its failed build retried - whenever its inputs change.
+  ///   or its failed build retried - whenever its inputs change, until a
+  ///   build of it that nobody waited on goes unread for @a unread_timeout.
+  ///   From then on it is only marked out of date, until it is next opened,
+  ///   with no new mtime: its subscribers were told it changed when the
+  ///   build they left unread was published. Any open counts as a read, a
+  ///   build's included, so what a rebuilt output reads is kept up to date
+  ///   with it.
   /// - `BuildMode::all`: as `BuildMode::predicted` until start() is called,
   ///   then every declared output is treated as already opened, as start()
   ///   describes.
@@ -178,24 +191,28 @@ class BuildDirectoryTree : public DirectoryTree {
   /// open overtake them in the coordinator's line for a permit.
   /// @pre @a source outlives this tree; it is observed for its whole life.
   /// @pre @a cache, if given, outlives this tree.
-  BuildDirectoryTree(const DirectoryTree& source,
-                     CommandRunner runner,
-                     ManifestErrorHandler on_manifest_error = {},
-                     BuildCache* cache = nullptr,
-                     BuildFailureHandler on_build_failure = {},
-                     BuildMode mode = BuildMode::predicted);
+  BuildDirectoryTree(
+      const DirectoryTree& source,
+      CommandRunner runner,
+      ManifestErrorHandler on_manifest_error = {},
+      BuildCache* cache = nullptr,
+      BuildFailureHandler on_build_failure = {},
+      BuildMode mode = BuildMode::predicted,
+      std::chrono::milliseconds unread_timeout = k_default_unread_timeout);
 
   /// As above, but running and waiting on builds through @a coordinator
   /// rather than one of its own, which places no limit on how many run at
   /// once and attributes no request to any build.
   /// @pre @a coordinator outlives this tree.
-  BuildDirectoryTree(const DirectoryTree& source,
-                     CommandRunner runner,
-                     BuildCoordinator& coordinator,
-                     ManifestErrorHandler on_manifest_error = {},
-                     BuildCache* cache = nullptr,
-                     BuildFailureHandler on_build_failure = {},
-                     BuildMode mode = BuildMode::predicted);
+  BuildDirectoryTree(
+      const DirectoryTree& source,
+      CommandRunner runner,
+      BuildCoordinator& coordinator,
+      ManifestErrorHandler on_manifest_error = {},
+      BuildCache* cache = nullptr,
+      BuildFailureHandler on_build_failure = {},
+      BuildMode mode = BuildMode::predicted,
+      std::chrono::milliseconds unread_timeout = k_default_unread_timeout);
 
   /// Cancels every build still under way and waits for each to complete, so
   /// no build outlives the tree.
