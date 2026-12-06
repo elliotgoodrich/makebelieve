@@ -841,6 +841,16 @@ class BuildDirectoryTree::Impl {
   // Whether start() has been called.
   bool m_started = false;
 
+  // With BuildMode::predicted, how long a build nobody waited on may go
+  // unread before its output stops being rebuilt unasked.
+  const std::chrono::steady_clock::duration m_unread_timeout;
+
+  // When each output was first built, since it was last opened, by a build
+  // nobody waited on - with BuildMode::predicted, the start of the time it
+  // has to be read in to go on being rebuilt unasked. Opening it erases it.
+  std::map<std::filesystem::path, std::chrono::steady_clock::time_point>
+      m_unread_since;
+
   // The id of the last build started, which ties the arrow drawn from the open
   // that asked for it to the build itself.
   std::uint64_t m_last_build_id = 0;
@@ -1005,9 +1015,11 @@ class BuildDirectoryTree::Impl {
        ManifestErrorHandler on_manifest_error,
        BuildCache* cache,
        BuildFailureHandler on_build_failure,
-       BuildMode mode)
+       BuildMode mode,
+       std::chrono::steady_clock::duration unread_timeout)
       : m_source(source),
         m_mode(mode),
+        m_unread_timeout(unread_timeout),
         m_cache(cache),
         m_runner(std::move(runner)),
         m_coordinator(coordinator),
@@ -1588,6 +1600,7 @@ class BuildDirectoryTree::Impl {
         return nullptr;
       }
       m_materialized.insert(output);
+      m_unread_since.erase(output);
 
       // A trace is out of date the moment anything else happens, so each open
       // takes a fresh one.
@@ -1755,11 +1768,6 @@ class BuildDirectoryTree::Impl {
            m_failures.contains(output) && !m_in_flight.contains(output);
   }
 
-  // Whether a change to @a output's inputs - or a failure of its build -
-  // builds it again without anyone opening it: one materialized, unless only
-  // what is opened is built, when only a generated manifest is, as the rules
-  // it declares are needed to look anything up beneath it.
-  // @pre m_mutex is held.
   // Whether every declared output but a report is treated as opened: with
   // BuildMode::all, once started.
   // @pre m_mutex is held.
@@ -1767,10 +1775,34 @@ class BuildDirectoryTree::Impl {
     return m_mode == BuildMode::all && m_started;
   }
 
+  // Whether a change to @a output's inputs - or a failure of its build -
+  // builds it again without anyone opening it. A generated manifest always
+  // is, as the rules it declares are needed to look anything up beneath it.
+  // Otherwise one materialized is, unless only what is opened is built - or,
+  // with BuildMode::predicted, a build of it nobody waited on has gone unread
+  // for m_unread_timeout.
+  // @pre m_mutex is held.
   [[nodiscard]] bool rebuilds_unasked(
       const std::filesystem::path& output) const {
-    return m_mode == BuildMode::requested ? m_generated_outputs.contains(output)
-                                          : m_materialized.contains(output);
+    if (m_generated_outputs.contains(output)) {
+      return true;
+    }
+    return m_mode != BuildMode::requested && !unread_too_long(output) &&
+           m_materialized.contains(output);
+  }
+
+  // Whether, with BuildMode::predicted, a build of @a output nobody waited on
+  // has gone unread for m_unread_timeout - so whoever watches it was told it
+  // changed when that build was published, and has not read it since.
+  // @pre m_mutex is held.
+  [[nodiscard]] bool unread_too_long(
+      const std::filesystem::path& output) const {
+    if (m_mode != BuildMode::predicted) {
+      return false;
+    }
+    const auto since = m_unread_since.find(output);
+    return since != m_unread_since.end() &&
+           std::chrono::steady_clock::now() - since->second >= m_unread_timeout;
   }
 
   // As passed_over_locked(), taking m_mutex.
@@ -2021,6 +2053,14 @@ class BuildDirectoryTree::Impl {
       const std::lock_guard lock(m_mutex);
       const auto attempts = m_attempts.find(output);
       abandoned = attempts != m_attempts.end() && attempts->second.abandoned;
+      // Built for nobody, so it is up to its readers - told as it is
+      // published - to show they still want it. Before it is published, so a
+      // read of what it built counts.
+      if (m_mode == BuildMode::predicted && !abandoned &&
+          m_commands.contains(output) &&
+          (attempts == m_attempts.end() || attempts->second.waiters == 0)) {
+        m_unread_since.try_emplace(output, std::chrono::steady_clock::now());
+      }
     }
     if (abandoned) {
       // Built from what the output no longer is, so nothing of it is kept:
@@ -3179,6 +3219,7 @@ class BuildDirectoryTree::Impl {
               // Built by nobody: it holds the report from now on.
               m_stale.erase(output);
               m_materialized.erase(output);
+              m_unread_since.erase(output);
               now_status.push_back(output);
             } else {
               // A report's output was never treated as opened.
@@ -3192,6 +3233,7 @@ class BuildDirectoryTree::Impl {
         for (const std::filesystem::path& output : removed) {
           m_stale.erase(output);
           m_materialized.erase(output);
+          m_unread_since.erase(output);
           m_hashes.erase(output);
           m_failures.erase(output);
           ++m_invalidations[output];
@@ -3429,8 +3471,10 @@ class BuildDirectoryTree::Impl {
         const bool abandons =
             m_in_flight.contains(output) && abandon_locked(output, abandoned);
         if (abandons || !rebuilds_unasked(output)) {
-          // Even one whose build goes on: it may fail, and publish nothing.
-          if (m_materialized.contains(output)) {
+          // Even one whose build goes on: it may fail, and publish nothing. Not
+          // one left unread too long, as its readers were told it changed
+          // when the build they left unread was published.
+          if (m_materialized.contains(output) && !unread_too_long(output)) {
             touched.push_back(output);
           }
         } else if (!m_in_flight.contains(output)) {
@@ -3465,14 +3509,16 @@ BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                        ManifestErrorHandler on_manifest_error,
                                        BuildCache* cache,
                                        BuildFailureHandler on_build_failure,
-                                       BuildMode mode)
+                                       BuildMode mode,
+                                       std::chrono::milliseconds unread_timeout)
     : m_impl(std::make_unique<Impl>(source,
                                     std::move(runner),
                                     nullptr,
                                     std::move(on_manifest_error),
                                     cache,
                                     std::move(on_build_failure),
-                                    mode)) {}
+                                    mode,
+                                    unread_timeout)) {}
 
 BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                        CommandRunner runner,
@@ -3480,14 +3526,16 @@ BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                        ManifestErrorHandler on_manifest_error,
                                        BuildCache* cache,
                                        BuildFailureHandler on_build_failure,
-                                       BuildMode mode)
+                                       BuildMode mode,
+                                       std::chrono::milliseconds unread_timeout)
     : m_impl(std::make_unique<Impl>(source,
                                     std::move(runner),
                                     &coordinator,
                                     std::move(on_manifest_error),
                                     cache,
                                     std::move(on_build_failure),
-                                    mode)) {}
+                                    mode,
+                                    unread_timeout)) {}
 
 BuildDirectoryTree::~BuildDirectoryTree() = default;
 

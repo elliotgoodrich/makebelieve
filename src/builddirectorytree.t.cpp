@@ -831,6 +831,77 @@ TEST_F(BuildDirectoryTreeTest, DoesNotEagerlyBuildAnUnreadOutput) {
   EXPECT_EQ(runs, 1);
 }
 
+// Predicting, an output whose rebuild nobody read in time is left stale -
+// telling nobody, as its subscribers were told of that rebuild - until it is
+// opened, after which it is rebuilt again.
+TEST_F(BuildDirectoryTreeTest, PredictedStopsRebuildingAnOutputLeftUnread) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build input.txt %out\n");
+
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, counting_with_inputs(runs, {"input.txt"}), {}, nullptr, {},
+      BuildMode::predicted, std::chrono::milliseconds(0));
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 2);  // rebuilt unasked, which nobody reads
+
+  std::vector<std::filesystem::path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+  source.write_file("input.txt", "v3");
+  EXPECT_EQ(runs, 2);
+  EXPECT_TRUE(changed.empty());
+
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 3");
+  source.write_file("input.txt", "v4");
+  EXPECT_EQ(runs, 4);  // read again, so rebuilt unasked again
+}
+
+// Predicting, an output whose rebuilds are read goes on being rebuilt.
+TEST_F(BuildDirectoryTreeTest, PredictedKeepsRebuildingAnOutputThatIsRead) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build input.txt %out\n");
+
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, counting_with_inputs(runs, {"input.txt"}), {}, nullptr, {},
+      BuildMode::predicted, std::chrono::milliseconds(0));
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+  for (int i = 2; i <= 4; ++i) {
+    source.write_file("input.txt", std::format("v{}", i));
+    EXPECT_EQ(runs, i);
+    EXPECT_EQ(read_output(tree, "output.txt"), std::format("build {}", i));
+  }
+}
+
+// Predicting, the time a rebuild has to be read in starts at the first nobody
+// read, and later ones do not restart it, so an output that changes faster
+// than that, unread, still stops.
+TEST_F(BuildDirectoryTreeTest, PredictedStopsAnOutputChangingUnread) {
+  using namespace std::chrono_literals;
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build input.txt %out\n");
+
+  int runs = 0;
+  const BuildDirectoryTree tree(source,
+                                counting_with_inputs(runs, {"input.txt"}), {},
+                                nullptr, {}, BuildMode::predicted, 1s);
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 2);
+  std::this_thread::sleep_for(500ms);
+  source.write_file("input.txt", "v3");
+  EXPECT_EQ(runs, 3);  // still within the second
+  std::this_thread::sleep_for(700ms);
+  source.write_file("input.txt", "v4");
+  EXPECT_EQ(runs, 3);  // a second since v2's build, though not since v3's
+}
+
 // Building only what is opened, a change to a read output's input marks it
 // stale and tells its subscribers, but builds nothing until it is read again.
 TEST_F(BuildDirectoryTreeTest, RequestedLeavesAStaleOutputUntilRead) {
@@ -980,9 +1051,12 @@ TEST_F(BuildDirectoryTreeTest, OnlyAFewBuildsInARowAreAbandoned) {
   source.write_file("input.txt", "0");
   write_manifest("@/output.txt = run build %out\n");
 
+  exec::static_thread_pool pool(2);
+  BuildCoordinator coordinator(unlimited_permits(), BuildProcessTracker::none(),
+                               pool.get_scheduler());
   const DeferredRunner builds;
-  const BuildDirectoryTree tree(source, builds.runner(), {}, nullptr, {},
-                                BuildMode::requested);
+  const BuildDirectoryTree tree(source, builds.runner(), coordinator, {},
+                                nullptr, {}, BuildMode::requested);
   const auto result = [](std::string bytes) {
     return BuildOutput{.content = std::move(bytes), .inputs = {"input.txt"}};
   };
@@ -1001,7 +1075,16 @@ TEST_F(BuildDirectoryTreeTest, OnlyAFewBuildsInARowAreAbandoned) {
   }
   EXPECT_EQ(builds.stopped(), 3);
 
-  // One too many: this build goes on.
+  // One too many: this build goes on. Completed only once the open waits on
+  // it: one still to come back from the build abandoned before would find it
+  // finished, the output out of date, and start another.
+  using namespace std::chrono_literals;
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  while (coordinator.stats().waits != 1 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(1ms);
+  }
+  ASSERT_EQ(coordinator.stats().waits, 1U);
   source.write_file("input.txt", "5");
   builds.complete(result("4"));
   second.join();
