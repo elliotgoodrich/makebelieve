@@ -138,8 +138,9 @@ class BuildDirectoryTreeTest : public ::testing::Test {
 
   // Runs real commands in `work`, as if the outputs were mounted beside it.
   [[nodiscard]] auto shell() {
-    return ShellRunner(work, work.string() + "-mnt", scratch, io,
-                       BuildProcessTracker::none(), pool.get_scheduler());
+    return ShellRunner(work, work.string() + "-mnt", scratch,
+                       scratch / "directories", io, BuildProcessTracker::none(),
+                       pool.get_scheduler());
   }
 
   void SetUp() override {
@@ -4481,3 +4482,386 @@ TEST_F(BuildDirectoryTreeCacheTest, AGeneratedManifestComesBackWithItsOutputs) {
 }
 
 }  // namespace
+
+// A runner for a directory output: each run calls @a write with how many runs
+// there have been and the directory it builds in - the same each time, in
+// @a root, as a real runner keeps it - and reports @a inputs.
+CommandRunner writing_directory(
+    int& runs,
+    std::filesystem::path root,
+    std::function<void(int, const std::filesystem::path&)> write,
+    std::vector<Input> inputs = {}) {
+  return [&runs, root = std::move(root), write = std::move(write),
+          inputs = std::move(inputs)](const Command& command) {
+    ++runs;
+    const std::filesystem::path out = root / command.output.filename();
+    std::filesystem::create_directories(out);
+    write(runs, out);
+    return TestSupportUtil::finished(BuildOutput{
+        .content = DirectoryContent{.path = out}, .inputs = inputs});
+  };
+}
+
+// Writes @a content to the file @a path, making its directories.
+void write_file(const std::filesystem::path& path, std::string_view content) {
+  std::filesystem::create_directories(path.parent_path());
+  std::ofstream(path, std::ios::binary) << content;
+}
+
+// The names in the directory @a path of @a tree, sorted.
+std::vector<std::string> names_in(const BuildDirectoryTree& tree,
+                                  const std::filesystem::path& path) {
+  std::vector<std::string> names;
+  const auto entries = tree.ls_sync(path);
+  EXPECT_TRUE(entries.has_value());
+  for (const TreeEntry& entry : entries.value_or(std::vector<TreeEntry>{})) {
+    names.push_back(entry.name.generic_string());
+  }
+  std::ranges::sort(names);
+  return names;
+}
+
+// A directory output serves whatever its command left in its directory, files
+// and directories alike - nothing before its first build.
+TEST_F(BuildDirectoryTreeTest, ADirectoryOutputServesWhatItsCommandWrote) {
+  write_manifest("@/out/** = run tsc --outDir %out\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, writing_directory(
+                  runs, scratch, [](int, const std::filesystem::path& out) {
+                    write_file(out / "a.js", "a");
+                    write_file(out / "lib" / "b.js", "b");
+                    std::filesystem::create_directories(out / "empty");
+                  }));
+  EXPECT_EQ(runs, 0);
+  EXPECT_TRUE(std::holds_alternative<DirectoryInfo>(*tree.status_sync("out")));
+  EXPECT_TRUE(names_in(tree, "out").empty());
+
+  EXPECT_EQ(read_output(tree, "out/lib/b.js"), "b");
+  EXPECT_EQ(runs, 1);
+  EXPECT_EQ(read_output(tree, "out/a.js"), "a");
+  EXPECT_EQ(names_in(tree, "out"),
+            (std::vector<std::string>{"a.js", "empty", "lib"}));
+  EXPECT_TRUE(names_in(tree, "out/empty").empty());
+  EXPECT_EQ(runs, 1);
+  EXPECT_FALSE(DirectoryTreeUtil::open(tree, "out/missing.js").has_value());
+}
+
+// A rebuild hands the command what it left last time, serves what it leaves
+// now - its own copy, so the next build can rewrite it - and tells
+// subscribers of only what changed: a file it left alone is not rewritten.
+TEST_F(BuildDirectoryTreeTest, ADirectoryOutputRebuildChangesOnlyWhatChanged) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/out/** = run build %out\n");
+  int runs = 0;
+  bool saw_last_build = false;
+  const BuildDirectoryTree tree(
+      source, writing_directory(
+                  runs, scratch,
+                  [&saw_last_build](int run, const std::filesystem::path& out) {
+                    if (run == 1) {
+                      write_file(out / "kept.txt", "kept");
+                      write_file(out / "changed.txt", "old");
+                      write_file(out / "gone" / "x.txt", "x");
+                      return;
+                    }
+                    saw_last_build = std::filesystem::exists(out / "kept.txt");
+                    write_file(out / "changed.txt", "new");
+                    std::filesystem::remove_all(out / "gone");
+                    write_file(out / "added.txt", "added");
+                  },
+                  {"input.txt"}));
+  EXPECT_EQ(read_output(tree, "out/changed.txt"), "old");
+  const std::expected<std::shared_ptr<const OpenedFile>, std::error_code>
+      before = DirectoryTreeUtil::open(tree, "out/changed.txt");
+  ASSERT_TRUE(before.has_value());
+  const auto kept_mtime =
+      std::get<FileInfo>(*tree.status_sync("out/kept.txt")).mtime;
+
+  std::vector<std::filesystem::path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 2);
+  EXPECT_TRUE(saw_last_build);
+
+  EXPECT_EQ(names_in(tree, "out"),
+            (std::vector<std::string>{"added.txt", "changed.txt", "kept.txt"}));
+  EXPECT_EQ(read_output(tree, "out/changed.txt"), "new");
+  EXPECT_EQ(read_output(tree, "out/added.txt"), "added");
+  EXPECT_EQ(std::get<FileInfo>(*tree.status_sync("out/kept.txt")).mtime,
+            kept_mtime);
+  // What was opened before reads as it was.
+  EXPECT_EQ(DirectoryTreeUtil::wait_read((*before)->read(0, 16)), "old");
+  EXPECT_FALSE(std::ranges::contains(changed, "out/kept.txt"));
+  EXPECT_TRUE(std::ranges::contains(changed, "out/changed.txt"));
+  EXPECT_TRUE(std::ranges::contains(changed, "out/added.txt"));
+}
+
+// A file the command writes again with the bytes it held is unchanged, keeping
+// the mtime it is served with, while one written with other bytes of the same
+// size has changed.
+TEST_F(BuildDirectoryTreeTest,
+       ADirectoryOutputFileRewrittenAsItWasIsUnchanged) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/out/** = run build %out\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, writing_directory(
+                  runs, scratch,
+                  [](int run, const std::filesystem::path& out) {
+                    write_file(out / "same.txt", "same");
+                    write_file(out / "other.txt", run == 1 ? "abc" : "xyz");
+                    if (run == 1) {
+                      // Long enough ago that the stamps are trusted, so only
+                      // the rewrite makes them differ.
+                      const auto old =
+                          std::filesystem::file_time_type::clock::now() -
+                          std::chrono::hours(1);
+                      std::filesystem::last_write_time(out / "same.txt", old);
+                      std::filesystem::last_write_time(out / "other.txt", old);
+                    }
+                  },
+                  {"input.txt"}));
+  EXPECT_EQ(read_output(tree, "out/same.txt"), "same");
+  const auto same_mtime =
+      std::get<FileInfo>(*tree.status_sync("out/same.txt")).mtime;
+
+  std::vector<std::filesystem::path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 2);
+  EXPECT_EQ(read_output(tree, "out/other.txt"), "xyz");
+  EXPECT_EQ(read_output(tree, "out/same.txt"), "same");
+  EXPECT_EQ(std::get<FileInfo>(*tree.status_sync("out/same.txt")).mtime,
+            same_mtime);
+  EXPECT_FALSE(std::ranges::contains(changed, "out/same.txt"));
+  EXPECT_TRUE(std::ranges::contains(changed, "out/other.txt"));
+}
+
+// Whatever read a file inside a directory output is out of date once the
+// directory output is, and is rebuilt once it is.
+TEST_F(BuildDirectoryTreeTest, AReaderOfADirectoryOutputIsRebuiltWithIt) {
+  source.write_file("input.txt", "v1");
+  write_manifest(
+      "@/out/** = run build %out\n@/bundle.txt = run bundle @/out/a.js\n");
+  int out_runs = 0;
+  int bundle_runs = 0;
+  const CommandRunner directory =
+      writing_directory(out_runs, scratch,
+                        [](int run, const std::filesystem::path& out) {
+                          write_file(out / "a.js", "a" + std::to_string(run));
+                        },
+                        {"input.txt"});
+  const BuildDirectoryTree tree(
+      source, [&](const Command& command) -> BuildSender {
+        if (command.output == "out") {
+          return directory(command);
+        }
+        ++bundle_runs;
+        return TestSupportUtil::finished(
+            BuildOutput{.content = "bundle " + std::to_string(bundle_runs),
+                        .inputs = {"@/out/a.js"}});
+      });
+  EXPECT_EQ(read_output(tree, "out/a.js"), "a1");
+  EXPECT_EQ(read_output(tree, "bundle.txt"), "bundle 1");
+
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(out_runs, 2);
+  EXPECT_EQ(read_output(tree, "bundle.txt"), "bundle 2");
+}
+
+// A rule that is a directory output in one manifest and a file in the next,
+// or the other way about, is served as what it is now.
+TEST_F(BuildDirectoryTreeTest, AnOutputCanBecomeADirectoryOutputAndBack) {
+  write_manifest("@/out = run build %out\n");
+  int runs = 0;
+  const CommandRunner directory = writing_directory(
+      runs, scratch, [](int, const std::filesystem::path& out) {
+        write_file(out / "a.txt", "a");
+      });
+  const BuildDirectoryTree tree(
+      source, [&](const Command& command) -> BuildSender {
+        if (command.directory_output) {
+          return directory(command);
+        }
+        return TestSupportUtil::finished(built("file"));
+      });
+  EXPECT_EQ(read_output(tree, "out"), "file");
+
+  write_manifest("@/out/** = run build %out\n");
+  EXPECT_EQ(read_output(tree, "out/a.txt"), "a");
+
+  write_manifest("@/out = run build %out\n");
+  EXPECT_EQ(read_output(tree, "out"), "file");
+}
+
+// A failed build fails every look inside, as an open of a failed output does.
+TEST_F(BuildDirectoryTreeTest, AFailedDirectoryOutputFailsLooksInside) {
+  write_manifest("@/out/** = run build %out\n");
+  const BuildDirectoryTree tree(source, [](const Command&) {
+    return TestSupportUtil::finished(BuildResult(std::unexpected(
+        BuildFailure(std::make_error_code(std::errc::io_error)))));
+  });
+  EXPECT_EQ(DirectoryTreeUtil::open(tree, "out/a.js").error(),
+            std::errc::io_error);
+  EXPECT_NE(tree.status_report().find("@/out failed"), std::string::npos);
+}
+
+// A restart serves a directory output as its last build left it - each file
+// with the mtime it had - without building it.
+TEST_F(BuildDirectoryTreeCacheTest, ARestartServesADirectoryOutput) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/out/** = run build %out\n");
+  int runs = 0;
+  const auto write = [](int, const std::filesystem::path& out) {
+    write_file(out / "a.js", "a");
+    write_file(out / "lib" / "b.js", "b");
+    std::filesystem::create_directories(out / "empty");
+  };
+  std::chrono::file_clock::time_point built_a;
+  {
+    const BuildDirectoryTree tree(
+        source, writing_directory(runs, scratch, write, {"input.txt"}), {},
+        &*cache);
+    EXPECT_EQ(read_output(tree, "out/a.js"), "a");
+    built_a = std::get<FileInfo>(*tree.status_sync("out/a.js")).mtime;
+  }
+  EXPECT_EQ(recorded(), std::vector<std::filesystem::path>{"out"});
+
+  const BuildDirectoryTree tree(
+      source, writing_directory(runs, scratch, write, {"input.txt"}), {},
+      &reopen());
+  EXPECT_EQ(names_in(tree, "out"),
+            (std::vector<std::string>{"a.js", "empty", "lib"}));
+  EXPECT_TRUE(names_in(tree, "out/empty").empty());
+  EXPECT_EQ(std::get<FileInfo>(*tree.status_sync("out/a.js")).mtime, built_a);
+  EXPECT_EQ(read_output(tree, "out/lib/b.js"), "b");
+  EXPECT_EQ(read_output(tree, "out/a.js"), "a");
+  EXPECT_EQ(runs, 1);
+}
+
+// A rebuild of a restored directory output gets the directory its last build
+// left, and the files the command leaves alone there keep the copy and mtime
+// they were restored with.
+TEST_F(BuildDirectoryTreeCacheTest, ARestoredDirectoryOutputRebuildsInPlace) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/out/** = run build %out\n");
+  int runs = 0;
+  bool saw_last_build = false;
+  const auto write = [&saw_last_build](int run,
+                                       const std::filesystem::path& out) {
+    if (run == 1) {
+      write_file(out / "kept.txt", "kept");
+    } else {
+      saw_last_build = std::filesystem::exists(out / "kept.txt");
+    }
+    write_file(out / "changed.txt", "run " + std::to_string(run));
+  };
+  EXPECT_EQ(first_run(writing_directory(runs, scratch, write, {"input.txt"}),
+                      {"out/changed.txt"}),
+            std::vector<std::string>{"run 1"});
+
+  const BuildDirectoryTree tree(
+      source, writing_directory(runs, scratch, write, {"input.txt"}), {},
+      &reopen());
+  const auto kept = std::get<FileInfo>(*tree.status_sync("out/kept.txt")).mtime;
+  std::vector<std::filesystem::path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(read_output(tree, "out/changed.txt"), "run 2");
+  EXPECT_EQ(runs, 2);
+  EXPECT_TRUE(saw_last_build);
+  EXPECT_EQ(std::get<FileInfo>(*tree.status_sync("out/kept.txt")).mtime, kept);
+  EXPECT_FALSE(std::ranges::contains(changed, "out/kept.txt"));
+}
+
+// A directory output whose input changed while nothing served it is built
+// again on a restart - and the files its command leaves as they were keep the
+// copy and mtime its last build gave them, as if it had never stopped.
+TEST_F(BuildDirectoryTreeCacheTest,
+       ADirectoryOutputChangedMeanwhileKeepsWhatItLeft) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/out/** = run build %out\n");
+  int runs = 0;
+  const auto write = [](int run, const std::filesystem::path& out) {
+    if (run == 1) {
+      write_file(out / "kept.txt", "kept");
+    }
+    write_file(out / "changed.txt", "run " + std::to_string(run));
+  };
+  std::chrono::file_clock::time_point kept;
+  {
+    const BuildDirectoryTree tree(
+        source, writing_directory(runs, scratch, write, {"input.txt"}), {},
+        &*cache);
+    EXPECT_EQ(read_output(tree, "out/changed.txt"), "run 1");
+    kept = std::get<FileInfo>(*tree.status_sync("out/kept.txt")).mtime;
+  }
+
+  source.write_file("input.txt", "v2");
+  const BuildDirectoryTree tree(
+      source, writing_directory(runs, scratch, write, {"input.txt"}), {},
+      &reopen());
+  EXPECT_EQ(read_output(tree, "out/changed.txt"), "run 2");
+  EXPECT_EQ(runs, 2);
+  EXPECT_EQ(read_output(tree, "out/kept.txt"), "kept");
+  EXPECT_EQ(std::get<FileInfo>(*tree.status_sync("out/kept.txt")).mtime, kept);
+}
+
+// What read a file in a directory output, listed it, or found nothing there,
+// is restored with it - and built again once it is.
+TEST_F(BuildDirectoryTreeCacheTest, AReaderOfADirectoryOutputIsRestoredWithIt) {
+  source.write_file("input.txt", "v1");
+  write_manifest(
+      "@/out/** = run build %out\n@/bundle.txt = run bundle @/out/a.js\n");
+  int out_runs = 0;
+  int bundle_runs = 0;
+  const auto runner = [&]() -> CommandRunner {
+    CommandRunner directory =
+        writing_directory(out_runs, scratch,
+                          [](int run, const std::filesystem::path& out) {
+                            write_file(out / "a.js", "a" + std::to_string(run));
+                            std::filesystem::create_directories(out / "lib");
+                          },
+                          {"input.txt"});
+    return [&, directory = std::move(directory)](
+               const Command& command) -> BuildSender {
+      if (command.output == "out") {
+        return directory(command);
+      }
+      ++bundle_runs;
+      return TestSupportUtil::finished(
+          BuildOutput{.content = "bundle " + std::to_string(bundle_runs),
+                      .inputs = {"@/out/a.js", Input("@/out", true),
+                                 "@/out/lib", "@/out/missing.js"}});
+    };
+  };
+  {
+    const BuildDirectoryTree tree(source, runner(), {}, &*cache);
+    EXPECT_EQ(read_output(tree, "out/a.js"), "a1");
+    EXPECT_EQ(read_output(tree, "bundle.txt"), "bundle 1");
+  }
+  EXPECT_EQ(recorded(),
+            (std::vector<std::filesystem::path>{"bundle.txt", "out"}));
+  {
+    const BuildDirectoryTree tree(source, runner(), {}, &reopen());
+    EXPECT_EQ(read_output(tree, "bundle.txt"), "bundle 1");
+    EXPECT_EQ(out_runs, 1);
+    EXPECT_EQ(bundle_runs, 1);
+  }
+
+  source.write_file("input.txt", "v2");
+  const BuildDirectoryTree tree(source, runner(), {}, &reopen());
+  EXPECT_EQ(read_output(tree, "out/a.js"), "a2");
+  EXPECT_EQ(read_output(tree, "bundle.txt"), "bundle 2");
+  EXPECT_EQ(out_runs, 2);
+}

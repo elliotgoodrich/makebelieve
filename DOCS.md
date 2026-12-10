@@ -163,6 +163,52 @@ size it reports before being opened may be out of date. A command that
 reads a `status` output gets what it showed then, and its output is not
 rebuilt as the report changes.
 
+### Directory outputs
+
+Some tools write a whole directory, and which files go in it is not known
+until they run: `tsc --outDir`, a static site generator, a code generator
+writing a file per type. An output ending in `/**` is a directory whose
+command writes it, and what the command leaves there is the output:
+
+```mb
+@/lib/** = run tsc -p tsconfig.json --outDir %out
+```
+
+`%out` is a directory named after the output (`lib`), and the same one
+every time: each build finds what the last build left in it. A tool that
+works out what to redo from what it wrote last time - `tsc` with
+`--incremental`, `sass --update`, `sphinx-build` - does only what changed.
+It lives in the build directory's `.makebelieve`, so nothing the command
+reads or writes there becomes one of its inputs, and it is kept from one
+mount to the next. The command may empty the directory, or delete it and
+make it again, but must leave a directory there, or the build fails as a
+`run` command that writes nothing to `%out` does. Whatever it leaves is
+served, so a file whose source was deleted stays until the command
+removes it - and few tools do, so a command that should drop such files
+has to clear the directory first itself.
+
+Nothing inside the directory can be seen until it is built: listing it,
+or looking up or opening anything in it, waits for its build - as
+opening an output does - and fails if that build fails. Once it is
+built, what it serves is a copy of what the command left, so a reader
+keeps reading what it opened however the next build rewrites it. A
+rebuild changes only the files whose content changed - a file the
+command left alone, or wrote again as it was, keeps its modification
+time - so a tool that reloads files as they change hears only of those. Opening a file inside
+the directory counts as opening the output, for `--build=predicted` (see
+[Serving](#serving)).
+
+Whatever reads a file inside the directory goes out of date whenever the
+directory output does, as which of its files will change is not known
+until it is rebuilt.
+
+Only a `run` rule can be a directory output, and it cannot have a
+capture (see [Directory Expansion](#directory-expansion)). Nothing else
+can be declared inside it, nor can `copy` copy it, and a pattern over
+outputs does not match it or the files in it. It is kept between runs as
+any output is, file by file (see [Resuming](#resuming)), and its next
+build still starts from the directory its command left.
+
 ## Inputs
 
 Every command runs traced, and everything it looks at in the manifest's
@@ -709,7 +755,8 @@ beside its `mount` - `makebelieve mount ../output` keeps builds in
 it and what each input looked like: a source file's modification time and
 size, a directory's entries if it was listed, or that one was there if it
 was only looked at, that nothing was there, or the content of an output
-read through the mount. The
+- or of a file in a [directory output](#directory-outputs) - read through
+the mount. The
 mount serves each output from the file kept there, rather than holding it
 in memory, so outputs larger than memory are fine; a reader that opened an
 output goes on reading the build it opened even once a rebuild replaces

@@ -1027,7 +1027,12 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
       reject(std::format("`{}` holds a control character", left));
       continue;
     }
-    if (left.contains('*')) {
+    // A trailing `/**` makes the output a directory whose contents its
+    // command writes.
+    const bool directory_output = left.ends_with("/**") && left.size() > 5;
+    if (std::string_view(left)
+            .substr(0, left.size() - (directory_output ? 3 : 0))
+            .contains('*')) {
       reject(std::format(
           "`{}` has a `*` in its path, which captures nothing: capture part "
           "of its source pattern with `*{{name}}` and use it in the path as "
@@ -1048,6 +1053,16 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
     // manifest's `@/` stands for, written with a trailing `/`.
     const bool is_import = word == "import";
     std::string_view own_path = left.substr(2);
+    if (directory_output) {
+      own_path.remove_suffix(3);
+    }
+    if (is_import && directory_output) {
+      reject(std::format(
+          "`{}` imports a manifest, so must name the directory of outputs "
+          "its `@/` stands for, ending in `/`, not `/**`",
+          left));
+      continue;
+    }
     if (is_import) {
       if (!own_path.empty() && !own_path.ends_with('/')) {
         reject(std::format(
@@ -1099,6 +1114,13 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
                       "`capture <command>`, `copy <path>`, `tracing`, "
                       "`status` or a `!<rule>`",
                       left));
+      continue;
+    }
+    if (directory_output && *action != Manifest::Action::Run) {
+      reject(std::format(
+          "`{}` is a directory output, whose command writes it, so must be "
+          "assigned `run <command>`, or a `!<rule>` that runs one",
+          left));
       continue;
     }
     std::optional<Bindings> given = bindings_of(is_import);
@@ -1161,6 +1183,13 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
       continue;
     }
     const std::vector<Capture>& captures = *found;
+    if (directory_output && !captures.empty()) {
+      reject(std::format(
+          "`{}` is a directory output with a capture in its command, which "
+          "is not supported yet",
+          left));
+      continue;
+    }
     bool uses_passed = false;
     for (const std::string& name : named) {
       if (passed.contains(name)) {
@@ -1640,7 +1669,8 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
          .pattern = std::move(pattern),
          .line = number,
          .directory = runs ? context.directory : std::filesystem::path(),
-         .file = {}});
+         .file = {},
+         .directory_output = directory_output});
   }
 
   std::ranges::stable_sort(manifest.m_errors, {}, &Manifest::Error::line);
@@ -1656,9 +1686,14 @@ std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
 
   // Every output declared outright, which a copy of an output must name.
   std::set<std::filesystem::path> files;
+  // Of those, each that is a directory, which no copy can take.
+  std::set<std::filesystem::path> directory_outputs;
   for (const Rule& rule : rules_in) {
     if (!rule.is_pattern()) {
       files.insert(rule.output);
+      if (rule.directory_output) {
+        directory_outputs.insert(rule.output);
+      }
     }
   }
 
@@ -1677,6 +1712,11 @@ std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
       reject(rule, std::format("`@/{}` copies `@/{}`, which is not declared",
                                rule.output.generic_string(),
                                source.generic_string()));
+      dropped.insert(index);
+    } else if (directory_outputs.contains(source)) {
+      reject(rule, std::format(
+                       "`@/{}` copies `@/{}`, which is a directory output",
+                       rule.output.generic_string(), source.generic_string()));
       dropped.insert(index);
     }
   }

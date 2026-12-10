@@ -28,6 +28,7 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
@@ -128,7 +129,9 @@ class ShellRunnerTest : public ::testing::Test {
                         Built built{.result = std::move(result),
                                     .completed_on = std::this_thread::get_id(),
                                     .bytes = {}};
-                        if (built.result.has_value()) {
+                        if (built.result.has_value() &&
+                            std::holds_alternative<std::filesystem::path>(
+                                built.result->content)) {
                           built.bytes =
                               take_file(std::get<std::filesystem::path>(
                                   built.result->content));
@@ -143,8 +146,8 @@ class ShellRunnerTest : public ::testing::Test {
       Command command,
       ex::inplace_stop_token stop = {},
       BuildProcessTracker& tracker = BuildProcessTracker::none()) {
-    const ShellRunner run(work, mountpoint, scratch, io, tracker,
-                          context.get_scheduler());
+    const ShellRunner run(work, mountpoint, scratch, scratch / "directories",
+                          io, tracker, context.get_scheduler());
     return build(run, std::move(command), stop);
   }
 };
@@ -268,8 +271,9 @@ TEST_F(ShellRunnerTest, LeavesWhatItBuiltInTheScratchDirectoryAndNothingElse) {
                    .action = Manifest::Action::Copy,
                    .text = "input.txt"},
        }) {
-    const ShellRunner run(work, mountpoint, scratch, io,
-                          BuildProcessTracker::none(), context.get_scheduler());
+    const ShellRunner run(work, mountpoint, scratch, scratch / "directories",
+                          io, BuildProcessTracker::none(),
+                          context.get_scheduler());
     BuildResult result = std::get<0>(ex::sync_wait(run(command)).value());
     ASSERT_TRUE(result.has_value()) << command.text;
     EXPECT_EQ(std::get<std::filesystem::path>(result->content).parent_path(),
@@ -309,6 +313,57 @@ TEST_F(ShellRunnerTest, FailsARunCommandThatWritesNothingToOut) {
             makebelieve::make_error_code(BuildError::out_not_written));
   EXPECT_NE(built.result.error().error, std::errc::no_such_file_or_directory);
   EXPECT_EQ(built.result.error().error.message(), "command did not write %out");
+}
+
+// A directory output's command writes into a directory named after the
+// output, which is what it built.
+TEST_F(ShellRunnerTest, ProducesTheDirectoryADirectoryOutputWroteToOut) {
+  write_input("input.txt", "written");
+  const Built built = build({.output = std::filesystem::path("lib") / "dist",
+                             .action = Manifest::Action::Run,
+                             .text = "cmake -E copy input.txt %out/a.txt",
+                             .directory_output = true});
+  ASSERT_TRUE(built.result.has_value());
+  const auto* const directory =
+      std::get_if<DirectoryContent>(&built.result->content);
+  ASSERT_NE(directory, nullptr);
+  EXPECT_EQ(directory->path.filename(), "dist");
+  EXPECT_EQ(take_file(directory->path / "a.txt"), "written");
+}
+
+// Each build of a directory output gets the directory the last one left, so
+// a tool can work out what it has left to do.
+TEST_F(ShellRunnerTest, HandsADirectoryOutputWhatItsLastBuildLeft) {
+  write_input("input.txt", "written");
+  const Command first{.output = "dist",
+                      .action = Manifest::Action::Run,
+                      .text = "cmake -E copy input.txt %out/a.txt",
+                      .directory_output = true};
+  Command second = first;
+  second.text = "cmake -E copy %out/a.txt %out/b.txt";
+  const Built one = build(first);
+  const Built two = build(second);
+  ASSERT_TRUE(one.result.has_value());
+  ASSERT_TRUE(two.result.has_value());
+  const std::filesystem::path directory =
+      std::get<DirectoryContent>(two.result->content).path;
+  EXPECT_EQ(std::get<DirectoryContent>(one.result->content).path, directory);
+  EXPECT_TRUE(std::filesystem::exists(directory / "a.txt"));
+  EXPECT_EQ(take_file(directory / "b.txt"), "written");
+}
+
+// A command may empty its directory by removing it and making it again, but
+// one that leaves no directory at all has not built it.
+TEST_F(ShellRunnerTest, FailsADirectoryOutputThatLeavesNoDirectory) {
+  const Built built = build({.output = "dist",
+                             .action = Manifest::Action::Run,
+                             .text = "cmake -E rm -rf %out",
+                             .directory_output = true});
+  ASSERT_FALSE(built.result.has_value());
+  EXPECT_EQ(built.result.error().error,
+            makebelieve::make_error_code(BuildError::out_not_written));
+  EXPECT_TRUE(built.result.error().standard_error.ends_with(
+      "command exited successfully but left no directory at %out\n"));
 }
 
 // The failure explains itself, and carries what the command printed, which is
@@ -612,7 +667,7 @@ TEST_F(ShellRunnerTest, RunsAndCompletesEachBuildOnItsScheduler) {
 TEST_F(ShellRunnerTest, RunsOnAThreadPool) {
   write_input("input.txt", "pooled");
   exec::static_thread_pool pool(1);
-  const ShellRunner run(work, mountpoint, scratch, io,
+  const ShellRunner run(work, mountpoint, scratch, scratch / "directories", io,
                         BuildProcessTracker::none(), pool.get_scheduler());
   const Built built = build(run, {.output = "output.txt",
                                   .action = Manifest::Action::Capture,

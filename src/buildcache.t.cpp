@@ -11,13 +11,16 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -74,6 +77,40 @@ class BuildCacheTest : public ::testing::Test {
   }
 
   static const std::chrono::file_clock::time_point k_built;
+
+  // Stores @a files, by path and content, and @a directories in @a cache as
+  // the directory output `dist`, built by @a text.
+  static void store_dist(
+      BuildCache& cache,
+      const std::string& text,
+      const std::vector<std::pair<std::string, std::string>>& files,
+      const std::vector<std::string>& directories = {}) {
+    std::vector<BuildCache::Entry> entries;
+    std::vector<std::shared_ptr<const OpenedFile>> opened;
+    std::vector<const OpenedFile*> contents;
+    for (const std::string& path : directories) {
+      entries.push_back(BuildCache::Entry{.path = path});
+      contents.push_back(nullptr);
+    }
+    for (const auto& [path, bytes] : files) {
+      entries.push_back(BuildCache::Entry{
+          .path = path,
+          .hash = BuildCache::hash(bytes),
+          .mtime = k_built,
+          .written = k_built - std::chrono::seconds(5),
+          .written_size = static_cast<std::int64_t>(bytes.size())});
+      contents.push_back(
+          opened
+              .emplace_back(DirectoryTreeUtil::memory_file(
+                  std::make_shared<const std::string>(bytes), {}))
+              .get());
+    }
+    cache.store_directory(
+        Command{.output = "dist", .text = text, .directory_output = true},
+        entries, contents, k_built,
+        std::vector<BuildCache::Input>{
+            {.path = "src/a.ts", .mtime = 1, .size = 2}});
+  }
 };
 
 const std::chrono::file_clock::time_point BuildCacheTest::k_built =
@@ -394,6 +431,63 @@ TEST_F(BuildCacheTest, StoresWhatAnOpenedFileReads) {
   EXPECT_EQ(object_count(), 1U);
   EXPECT_EQ(read(cache, BuildCache::hash("copied")), "copied");
   EXPECT_EQ(cache.records().size(), 2U);
+}
+
+// A directory output is kept as everything in it, each file's content stored
+// as any output's is, and read back each directory before what it holds.
+TEST_F(BuildCacheTest, KeepsEverythingInADirectoryOutput) {
+  {
+    BuildCache cache(directory);
+    store_dist(cache, "tsc",
+               {{"lib/b.js", "b"}, {"a.js", "a"}, {"a-b.js", "a"}},
+               {"lib", "empty"});
+  }
+
+  const BuildCache cache(directory);
+  const std::vector<BuildCache::Record> records = cache.records();
+  ASSERT_EQ(records.size(), 1U);
+  EXPECT_TRUE(records[0].command.directory_output);
+  EXPECT_EQ(records[0].hash, "");
+  EXPECT_EQ(records[0].mtime, k_built);
+  EXPECT_EQ(records[0].inputs.size(), 1U);
+  std::vector<std::filesystem::path> paths;
+  for (const BuildCache::Entry& entry : records[0].entries) {
+    paths.push_back(entry.path);
+  }
+  EXPECT_EQ(paths, (std::vector<std::filesystem::path>{
+                       "a-b.js", "a.js", "empty", "lib", "lib/b.js"}));
+  EXPECT_EQ(records[0].entries[3], (BuildCache::Entry{.path = "lib"}));
+  EXPECT_EQ(records[0].entries[4],
+            (BuildCache::Entry{.path = "lib/b.js",
+                               .hash = BuildCache::hash("b"),
+                               .mtime = k_built,
+                               .written = k_built - std::chrono::seconds(5),
+                               .written_size = 1}));
+  EXPECT_EQ(read(cache, BuildCache::hash("a")), "a");
+  EXPECT_EQ(read(cache, BuildCache::hash("b")), "b");
+  EXPECT_EQ(object_count(), 2U);
+}
+
+// Storing a directory output again keeps the content it still holds, or
+// another output does, and drops the rest - as forgetting it does.
+TEST_F(BuildCacheTest, ADirectoryOutputDropsOnlyContentNoLongerHeld) {
+  BuildCache cache(directory);
+  cache.store(run("x", "c"), "shared", k_built, {});
+  store_dist(cache, "one",
+             {{"kept.js", "kept"}, {"gone.js", "gone"}, {"x.js", "shared"}});
+  store_dist(cache, "two", {{"kept.js", "kept"}, {"new.js", "new"}});
+
+  EXPECT_EQ(read(cache, BuildCache::hash("kept")), "kept");
+  EXPECT_EQ(read(cache, BuildCache::hash("new")), "new");
+  EXPECT_EQ(read(cache, BuildCache::hash("shared")), "shared");
+  EXPECT_FALSE(read(cache, BuildCache::hash("gone")).has_value());
+  cache.collect_garbage();
+  EXPECT_EQ(object_count(), 3U);
+
+  cache.forget(std::vector<std::filesystem::path>{"dist"});
+  EXPECT_EQ(object_count(), 1U);
+  EXPECT_EQ(read(cache, BuildCache::hash("shared")), "shared");
+  ASSERT_EQ(cache.records().size(), 1U);
 }
 
 // A directory's stamp is its entries - names, and which are directories - in

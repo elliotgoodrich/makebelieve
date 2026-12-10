@@ -38,7 +38,7 @@ namespace {
 
 // Bumped whenever the tables change shape. A cache of any other version is
 // emptied rather than migrated: it only saves rebuilding.
-constexpr int k_schema_version = 4;
+constexpr int k_schema_version = 5;
 
 constexpr std::string_view k_schema = R"sql(
 CREATE TABLE outputs(
@@ -46,10 +46,21 @@ CREATE TABLE outputs(
   action TEXT NOT NULL,
   command TEXT NOT NULL,
   directory TEXT NOT NULL,
+  directory_output INTEGER NOT NULL,
   hash TEXT NOT NULL,
   mtime INTEGER NOT NULL
 );
 CREATE INDEX outputs_by_hash ON outputs(hash);
+CREATE TABLE entries(
+  output TEXT NOT NULL,
+  path TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  mtime INTEGER NOT NULL,
+  written INTEGER NOT NULL,
+  written_size INTEGER NOT NULL,
+  PRIMARY KEY(output, path)
+);
+CREATE INDEX entries_by_hash ON entries(hash);
 CREATE TABLE inputs(
   output TEXT NOT NULL,
   path TEXT NOT NULL,
@@ -279,6 +290,12 @@ void mark_as_cache(const std::filesystem::path& directory) {
 // How long a connection waits on another's brief hold of the records.
 constexpr int k_busy_timeout_ms = 5000;
 
+// The time BuildCache::raw_mtime gave @a raw for.
+std::chrono::file_clock::time_point from_raw_mtime(std::int64_t raw) {
+  return std::chrono::file_clock::time_point(
+      std::chrono::file_clock::duration(raw));
+}
+
 // Opens the database at @a path with @a flags, or throws.
 sqlite3* open_database(const std::filesystem::path& path, int flags) {
   const std::string name = to_text(path);
@@ -299,8 +316,8 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
   std::unordered_map<std::string, std::size_t> by_output;
 
   Statement outputs(db,
-                    "SELECT path, action, command, directory, hash, mtime FROM "
-                    "outputs");
+                    "SELECT path, action, command, directory, "
+                    "directory_output, hash, mtime FROM outputs");
   while (outputs.step()) {
     const std::optional<Manifest::Action> action =
         action_from_text(outputs.text(1));
@@ -313,11 +330,33 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
         .command = Command{.output = from_text(path),
                            .action = *action,
                            .text = outputs.text(2),
-                           .directory = from_text(outputs.text(3))},
-        .hash = outputs.text(4),
-        .mtime = std::chrono::file_clock::time_point(
-            std::chrono::file_clock::duration(outputs.integer(5))),
-        .inputs = {}});
+                           .directory = from_text(outputs.text(3)),
+                           .directory_output = outputs.integer(4) != 0},
+        .hash = outputs.text(5),
+        .mtime = from_raw_mtime(outputs.integer(6)),
+        .inputs = {},
+        .entries = {}});
+  }
+
+  Statement entries(db,
+                    "SELECT output, path, hash, mtime, written, written_size "
+                    "FROM entries");
+  while (entries.step()) {
+    const auto it = by_output.find(entries.text(0));
+    if (it == by_output.end()) {
+      continue;
+    }
+    records[it->second].entries.push_back(
+        BuildCache::Entry{.path = from_text(entries.text(1)),
+                          .hash = entries.text(2),
+                          .mtime = from_raw_mtime(entries.integer(3)),
+                          .written = from_raw_mtime(entries.integer(4)),
+                          .written_size = entries.integer(5)});
+  }
+  // In the order paths compare, part by part, so each directory comes before
+  // what it holds.
+  for (BuildCache::Record& record : records) {
+    std::ranges::sort(record.entries, {}, &BuildCache::Entry::path);
   }
 
   Statement inputs(
@@ -395,6 +434,7 @@ BuildCache::BuildCache(std::filesystem::path directory)
     if (found != k_schema_version) {
       execute(m_db, "DROP TABLE IF EXISTS outputs");
       execute(m_db, "DROP TABLE IF EXISTS inputs");
+      execute(m_db, "DROP TABLE IF EXISTS entries");
       execute(m_db, std::string(k_schema).c_str());
       execute(
           m_db,
@@ -519,7 +559,40 @@ void BuildCache::store_content(const Command& command,
   record(command, std::string(hash), mtime, inputs);
 }
 
-void BuildCache::place(
+void BuildCache::store_directory(const Command& command,
+                                 std::span<const Entry> entries,
+                                 std::span<const OpenedFile* const> contents,
+                                 std::chrono::file_clock::time_point mtime,
+                                 std::span<const Input> inputs) {
+  const std::lock_guard lock(m_mutex);
+  // Content this put in place, which goes again if the record cannot be made.
+  std::vector<std::string> placed;
+  try {
+    for (std::size_t i = 0; i != entries.size(); ++i) {
+      const OpenedFile* const content = contents[i];
+      if (content == nullptr) {
+        continue;
+      }
+      if (place(entries[i].hash,
+                [content](const std::filesystem::path& scratch) {
+                  return DirectoryTreeUtil::write_file(scratch, *content);
+                })) {
+        placed.push_back(entries[i].hash);
+      }
+    }
+  } catch (...) {
+    for (const std::string& hash : placed) {
+      try {
+        drop_if_unreferenced(hash);
+      } catch (...) {  // NOLINT(bugprone-empty-catch): the first error matters
+      }
+    }
+    throw;
+  }
+  record(command, std::string(), mtime, inputs, entries);
+}
+
+bool BuildCache::place(
     const std::string& hash,
     const std::function<std::error_code(const std::filesystem::path&)>& write) {
   if (!is_hash(hash)) {
@@ -530,7 +603,7 @@ void BuildCache::place(
   const std::filesystem::path object = m_objects / hash;
   std::error_code ignored;
   if (std::filesystem::exists(object, ignored)) {
-    return;
+    return false;
   }
   const std::filesystem::path scratch =
       m_scratch / std::format("cache-{}.tmp", ++m_next_scratch);
@@ -542,27 +615,40 @@ void BuildCache::place(
     std::filesystem::remove(scratch, ignored);
     throw std::system_error(error, "build cache: storing an output");
   }
+  return true;
 }
 
 void BuildCache::record(const Command& command,
                         const std::string& hash,
                         std::chrono::file_clock::time_point mtime,
-                        std::span<const Input> inputs) {
+                        std::span<const Input> inputs,
+                        std::span<const Entry> entries) {
   const std::string output = to_text(command.output);
-  std::optional<std::string> previous;
+  std::vector<std::string> previous;
   try {
     Transaction transaction(m_db);
-    Statement find(m_db, "SELECT hash FROM outputs WHERE path = ?");
-    if (find.bind(output).step()) {
-      previous = find.text(0);
-    }
+    previous = hashes_of(output);
     Statement(m_db, "DELETE FROM inputs WHERE output = ?").bind(output).run();
+    Statement(m_db, "DELETE FROM entries WHERE output = ?").bind(output).run();
     Statement(m_db,
               "INSERT OR REPLACE INTO outputs(path, action, command, "
-              "directory, hash, mtime) VALUES (?, ?, ?, ?, ?, ?)")
+              "directory, directory_output, hash, mtime) VALUES (?, ?, ?, ?, "
+              "?, ?, ?)")
         .bind(output, to_text(command.action), command.text,
-              to_text(command.directory), hash, raw_mtime(mtime))
+              to_text(command.directory),
+              std::int64_t{command.directory_output ? 1 : 0}, hash,
+              raw_mtime(mtime))
         .run();
+    Statement insert_entry(m_db,
+                           "INSERT OR IGNORE INTO entries(output, path, hash, "
+                           "mtime, written, written_size) VALUES (?, ?, ?, ?, "
+                           "?, ?)");
+    for (const Entry& entry : entries) {
+      insert_entry
+          .bind(output, to_text(entry.path), entry.hash, raw_mtime(entry.mtime),
+                raw_mtime(entry.written), entry.written_size)
+          .run();
+    }
     Statement insert(m_db,
                      "INSERT OR IGNORE INTO inputs(output, path, kind, mtime, "
                      "size, hash) VALUES (?, ?, ?, ?, ?, ?)");
@@ -577,13 +663,34 @@ void BuildCache::record(const Command& command,
   } catch (...) {
     try {
       drop_if_unreferenced(hash);
+      for (const Entry& entry : entries) {
+        drop_if_unreferenced(entry.hash);
+      }
     } catch (...) {  // NOLINT(bugprone-empty-catch): the first error matters
     }
     throw;
   }
-  if (previous.has_value() && *previous != hash) {
-    drop_if_unreferenced(*previous);
+  std::unordered_set<std::string_view> kept{hash};
+  for (const Entry& entry : entries) {
+    kept.insert(entry.hash);
   }
+  for (const std::string& dropped : previous) {
+    if (!kept.contains(dropped)) {
+      drop_if_unreferenced(dropped);
+    }
+  }
+}
+
+std::vector<std::string> BuildCache::hashes_of(const std::string& output) {
+  std::vector<std::string> hashes;
+  Statement find(m_db,
+                 "SELECT hash FROM outputs WHERE path = ?1 UNION SELECT hash "
+                 "FROM entries WHERE output = ?1");
+  find.bind(output);
+  while (find.step()) {
+    hashes.push_back(find.text(0));
+  }
+  return hashes;
 }
 
 void BuildCache::forget(std::span<const std::filesystem::path> outputs) {
@@ -594,16 +701,16 @@ void BuildCache::forget(std::span<const std::filesystem::path> outputs) {
   std::unordered_set<std::string> dropped;
   {
     Transaction transaction(m_db);
-    Statement find(m_db, "SELECT hash FROM outputs WHERE path = ?");
     Statement remove_inputs(m_db, "DELETE FROM inputs WHERE output = ?");
+    Statement remove_entries(m_db, "DELETE FROM entries WHERE output = ?");
     Statement remove_output(m_db, "DELETE FROM outputs WHERE path = ?");
     for (const std::filesystem::path& output : outputs) {
       const std::string path = to_text(output);
-      if (!find.bind(path).step()) {
-        continue;
+      for (std::string& hash : hashes_of(path)) {
+        dropped.insert(std::move(hash));
       }
-      dropped.insert(find.text(0));
       remove_inputs.bind(path).run();
+      remove_entries.bind(path).run();
       remove_output.bind(path).run();
     }
     transaction.commit();
@@ -616,7 +723,8 @@ void BuildCache::forget(std::span<const std::filesystem::path> outputs) {
 void BuildCache::collect_garbage() {
   const std::lock_guard lock(m_mutex);
   std::unordered_set<std::string> referenced;
-  Statement hashes(m_db, "SELECT DISTINCT hash FROM outputs");
+  Statement hashes(m_db,
+                   "SELECT hash FROM outputs UNION SELECT hash FROM entries");
   while (hashes.step()) {
     referenced.insert(hashes.text(0));
   }
@@ -635,7 +743,13 @@ void BuildCache::collect_garbage() {
 }
 
 void BuildCache::drop_if_unreferenced(const std::string& hash) {
-  Statement find(m_db, "SELECT 1 FROM outputs WHERE hash = ? LIMIT 1");
+  // A directory, or a directory output, has no content.
+  if (!is_hash(hash)) {
+    return;
+  }
+  Statement find(m_db,
+                 "SELECT 1 FROM outputs WHERE hash = ?1 UNION ALL SELECT 1 "
+                 "FROM entries WHERE hash = ?1 LIMIT 1");
   if (!find.bind(hash).step()) {
     std::error_code ignored;
     std::filesystem::remove(m_objects / hash, ignored);

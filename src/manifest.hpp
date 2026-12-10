@@ -141,6 +141,12 @@ class Manifest {
     /// file to fill in.
     std::filesystem::path file;
 
+    /// Whether the output is a directory whose contents the command writes,
+    /// written `@/<output>/** = run <command>`: `%out` is a directory, and
+    /// whatever the command leaves in it is the output. Only a simple `run`
+    /// rule can be one.
+    bool directory_output = false;
+
     [[nodiscard]] bool is_pattern() const { return pattern != nullptr; }
   };
 

@@ -254,8 +254,11 @@ int mount(const MountOptions& options) {
   // root, so the inputs it traces line up with the source's own change
   // notifications. It builds into the cache's scratch directory, from where
   // what it built is moved into the cache and served.
-  const ShellRunner run(source, mountpoint, cache.scratch_directory(), io,
-                        tracker, workers.get_scheduler());
+  // A directory output is built in a directory of its own in the cache's,
+  // kept between runs, so its command can do what it needs and no more.
+  const ShellRunner run(source, mountpoint, cache.scratch_directory(),
+                        cache_directory / "directories", io, tracker,
+                        workers.get_scheduler());
 
   // How many builds hold a permit at once: -j, or one per core. A build whose
   // command waits on another output gives its permit back meanwhile, so this

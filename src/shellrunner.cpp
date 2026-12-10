@@ -15,8 +15,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <filesystem>
+#include <format>
 #include <memory>
 #include <optional>
 #include <random>
@@ -297,6 +299,20 @@ std::vector<Input> relativize(const std::vector<Input>& inputs,
   return result;
 }
 
+// The name of the directory, beneath the runner's output directories, holding
+// the directory output @a output: a hash of its path, so nested outputs and
+// any characters in their names need no care. Stable from one run to the
+// next, so each build of an output finds what the last one left.
+std::string directory_key(const std::filesystem::path& output) {
+  constexpr std::uint64_t k_offset = 0xcbf29ce484222325ULL;
+  constexpr std::uint64_t k_prime = 0x100000001b3ULL;
+  std::uint64_t hash = k_offset;
+  for (const char c : FileSystemUtil::path_key(output).generic_string()) {
+    hash = (hash ^ static_cast<unsigned char>(c)) * k_prime;
+  }
+  return std::format("{:016x}", hash);
+}
+
 // @a diagnostics - what a command wrote, if anything - followed by @a reason on
 // a line of its own: the standard error of a build that failed for a reason
 // the command itself did not give, so whoever reads the failure finds out.
@@ -327,6 +343,7 @@ exec::task<BuildResult> detail::run_shell_command(
     std::filesystem::path working_directory,
     std::filesystem::path mountpoint,
     std::filesystem::path scratch_directory,
+    std::filesystem::path output_directories,
     // NOLINTEND(bugprone-easily-swappable-parameters)
     Command command,
     BuildProcessTracker& tracker,
@@ -382,8 +399,20 @@ exec::task<BuildResult> detail::run_shell_command(
   // a `> %out` rule leaves empty. A `capture` command's standard output is
   // its output, so goes straight to the file handed over.
   const bool capture = command.action == Manifest::Action::Capture;
-  const std::filesystem::path out_path =
-      scratch.path() / command.output.filename();
+  // A directory output's %out is a directory kept from one build of it to the
+  // next, so a tool that works out what to redo from what it wrote last time
+  // does no more than it must. It keeps the output's own name, and lives at
+  // the same path every time, as some tools bake it into what they write.
+  std::filesystem::path out_path = scratch.path() / command.output.filename();
+  if (command.directory_output) {
+    out_path = output_directories / directory_key(command.output) /
+               command.output.filename();
+    std::error_code error;
+    std::filesystem::create_directories(out_path, error);
+    if (error) {
+      co_return std::unexpected(BuildFailure(error));
+    }
+  }
   std::string text = expand_generated(command.text, mountpoint);
   if (!capture) {
     text = substitute_out(text, out_path);
@@ -431,6 +460,20 @@ exec::task<BuildResult> detail::run_shell_command(
   if (result->exit_status != 0) {
     co_return fail(exit_status_error(result->exit_status),
                    std::move(diagnostics));
+  }
+  // A directory output is whatever the command left in %out, which it may
+  // have deleted and made again, but must not have left gone.
+  if (command.directory_output) {
+    std::error_code error;
+    if (!std::filesystem::is_directory(out_path, error)) {
+      co_return fail(make_error_code(BuildError::out_not_written),
+                     with_reason(std::move(diagnostics),
+                                 "command exited successfully but left no "
+                                 "directory at %out"));
+    }
+    discard_kept.dismiss();
+    co_return BuildOutput{.content = DirectoryContent{.path = out_path},
+                          .inputs = std::move(inputs)};
   }
   // A command that left nothing at %out has not built its output. Reading
   // the scratch file's own error back - that it does not exist, say - would

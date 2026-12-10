@@ -23,6 +23,17 @@
 
 namespace makebelieve {
 
+/// The directory a directory output's command wrote, which the tree reads but
+/// does not take over: the runner hands the same directory to the next build
+/// of that output, as it was left. The tree copies what it serves out of it,
+/// so the next build may change it as it likes - but not while the tree reads
+/// it, before the build that produced it has been handed over. The tree may
+/// create, and delete again, files of its own beside it - in its parent
+/// directory - so nothing else should be kept there.
+struct DirectoryContent {
+  std::filesystem::path path;
+};
+
 /// What running a command produced: the output it built, and the paths it
 /// looked at (its dependencies), relative to the source tree's root - the
 /// root itself as the empty path.
@@ -31,8 +42,8 @@ struct BuildOutput {
   /// takes over - once it has opened it, it moves it into its cache or
   /// deletes it. So nothing else may write to, move or delete that file, and
   /// it is best placed in the cache's scratch directory, from where moving it
-  /// in is a rename.
-  std::variant<std::string, std::filesystem::path> content;
+  /// in is a rename. For a directory output, the directory it wrote.
+  std::variant<std::string, std::filesystem::path, DirectoryContent> content;
 
   /// Each path it looked at, as Input describes, so a change to what it
   /// depends on of one rebuilds it.
@@ -88,6 +99,11 @@ struct Command {
   /// action - or, under `@/`, a directory of outputs. Set by the import that
   /// declared it: its `%cwd`, or the directory of the manifest it imports.
   std::filesystem::path directory;
+
+  /// Whether @link output is a directory output, as
+  /// `Manifest::Rule::directory_output` says: a `Run` command whose `%out` is
+  /// a directory, and whose build gives a @link DirectoryContent.
+  bool directory_output = false;
 
   [[nodiscard]] friend bool operator==(const Command&,
                                        const Command&) = default;
