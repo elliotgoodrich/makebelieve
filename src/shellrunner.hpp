@@ -59,6 +59,7 @@ exec::task<BuildResult> run_shell_command(
     std::filesystem::path working_directory,
     std::filesystem::path mountpoint,
     std::filesystem::path scratch_directory,
+    std::filesystem::path output_directories,
     Command command,
     BuildProcessTracker& tracker,
     stdexec::inplace_stop_token stop);
@@ -118,6 +119,7 @@ class ShellRunner {
   std::filesystem::path m_working_directory;
   std::filesystem::path m_mountpoint;
   std::filesystem::path m_scratch_directory;
+  std::filesystem::path m_output_directories;
   IoContext* m_io;
   BuildProcessTracker* m_tracker;
   Scheduler m_scheduler;
@@ -133,16 +135,19 @@ class ShellRunner {
   /// @pre @a io, @a tracker, and whatever runs @a scheduler's work, outlive
   /// every build it starts.
   /// @pre @a scratch_directory exists, outside @a working_directory, so no
-  /// command reads what is built there as an input.
+  /// command reads what is built there as an input - as is
+  /// @a output_directories, which need not exist yet.
   ShellRunner(std::filesystem::path working_directory,
               std::filesystem::path mountpoint,
               std::filesystem::path scratch_directory,
+              std::filesystem::path output_directories,
               IoContext& io,
               BuildProcessTracker& tracker,
               Scheduler scheduler)
       : m_working_directory(std::move(working_directory)),
         m_mountpoint(std::move(mountpoint)),
         m_scratch_directory(std::move(scratch_directory)),
+        m_output_directories(std::move(output_directories)),
         m_io(&io),
         m_tracker(&tracker),
         m_scheduler(std::move(scheduler)) {}
@@ -157,12 +162,14 @@ class ShellRunner {
                                working_directory = m_working_directory,
                                mountpoint = m_mountpoint,
                                scratch_directory = m_scratch_directory,
+                               output_directories = m_output_directories,
                                command = std::move(command)]() mutable {
              return stdexec::read_env(stdexec::get_stop_token) |
                     stdexec::let_value([&](stdexec::inplace_stop_token stop) {
                       return detail::run_shell_command(
                           *io, working_directory, mountpoint, scratch_directory,
-                          std::move(command), *tracker, stop);
+                          output_directories, std::move(command), *tracker,
+                          stop);
                     });
            });
   }

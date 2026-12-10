@@ -28,14 +28,15 @@ namespace makebelieve {
 ///
 /// The directory holds `cache.sqlite`, one record per output - the command
 /// that built it, its content's hash, when it was built, and a stamp of every
-/// input it read - and `objects/`, one file per distinct content, named by its
-/// hash. A content file is in place before any record names it, and a content
-/// file that does not match its name reads as missing, so a crash at any point
-/// leaves nothing that a later run would take for a good build. A content file
-/// is never rewritten once in place, so whatever has one open - a reader of
-/// the output it serves - goes on reading what it opened, even once no record
-/// names it and it is deleted. Beside them is `scratch/`, for builds to write
-/// to before what they built is stored, emptied whenever the cache opens.
+/// input it read, and for a directory output everything in it - and
+/// `objects/`, one file per distinct content, named by its hash. A content file
+/// is in place before any record names it, and a content file that does not
+/// match its name reads as missing, so a crash at any point leaves nothing that
+/// a later run would take for a good build. A content file is never rewritten
+/// once in place, so whatever has one open - a reader of the output it serves -
+/// goes on reading what it opened, even once no record names it and it is
+/// deleted. Beside them is `scratch/`, for builds to write to before what they
+/// built is stored, emptied whenever the cache opens.
 ///
 /// Holds the directory exclusively for its whole life, through a lock on
 /// `lock.sqlite`: a second `BuildCache` on the same directory, in this process
@@ -86,19 +87,45 @@ class BuildCache {
     [[nodiscard]] friend bool operator==(const Input&, const Input&) = default;
   };
 
+  /// A file or directory in a directory output, as its last build left it.
+  struct Entry {
+    /// Its path within the output.
+    std::filesystem::path path;
+
+    /// For a file: the hash of its content, which @link open opens. Empty
+    /// for a directory.
+    std::string hash;
+
+    /// For a file: the mtime it is served with.
+    std::chrono::file_clock::time_point mtime;
+
+    /// For a file: the mtime and size the command left it with, which tell
+    /// the output's next build whether the command wrote it again.
+    std::chrono::file_clock::time_point written;
+    std::int64_t written_size = 0;
+
+    [[nodiscard]] friend bool operator==(const Entry&, const Entry&) = default;
+  };
+
   /// One output as it was last built.
   struct Record {
     /// The rule that built it.
     Command command;
 
-    /// The hash of its content, which @link open opens.
+    /// The hash of its content, which @link open opens. Empty for a
+    /// directory output, whose content is its @link entries.
     std::string hash;
 
-    /// When it was built: the mtime it is served with.
+    /// When it was built: the mtime it is served with, unless it is a
+    /// directory output, whose entries each have their own.
     std::chrono::file_clock::time_point mtime;
 
     /// Every input its build read.
     std::vector<Input> inputs;
+
+    /// For a directory output, everything in it, each directory before what
+    /// it holds. Empty otherwise.
+    std::vector<Entry> entries;
 
     [[nodiscard]] friend bool operator==(const Record&,
                                          const Record&) = default;
@@ -173,6 +200,20 @@ class BuildCache {
                      std::chrono::file_clock::time_point mtime,
                      std::span<const Input> inputs);
 
+  /// Records the directory output @a command built as holding @a entries,
+  /// built at @a mtime from @a inputs, replacing any earlier record of it.
+  /// The content of the entry at each position in @a entries that is a file
+  /// is what @a contents reads at that position - read through only if that
+  /// content is not in the cache already. Throws `std::system_error` if it
+  /// cannot be stored, in which case the output is left unrecorded.
+  /// @pre `contents.size() == entries.size()`, and an entry's content is null
+  /// only if it is a directory.
+  void store_directory(const Command& command,
+                       std::span<const Entry> entries,
+                       std::span<const OpenedFile* const> contents,
+                       std::chrono::file_clock::time_point mtime,
+                       std::span<const Input> inputs);
+
   /// Drops the records of @a outputs, and the content only they held. Outputs
   /// with no record are skipped. Throws `std::system_error` if it cannot.
   void forget(std::span<const std::filesystem::path> outputs);
@@ -219,21 +260,26 @@ class BuildCache {
 
   // Puts the content @a hash in place, unless it is there already, by having
   // @a write create it at a scratch path, then renaming that into place - so
-  // the file under the hash's name never holds anything else. Throws
-  // `std::system_error` if it cannot, leaving nothing behind.
+  // the file under the hash's name never holds anything else. Returns whether
+  // it did. Throws `std::system_error` if it cannot, leaving nothing behind.
   // @pre m_mutex is held.
-  void place(const std::string& hash,
+  bool place(const std::string& hash,
              const std::function<std::error_code(const std::filesystem::path&)>&
                  write);
 
-  // Records @a command's output as the content @a hash, already in place,
-  // replacing any earlier record - or, if that fails, deletes the content if
-  // nothing else names it and throws.
+  // Records @a command's output as the content @a hash - or, for a directory
+  // output, @a entries - already in place, replacing any earlier record. If
+  // that fails, deletes the content if nothing else names it and throws.
   // @pre m_mutex is held.
   void record(const Command& command,
               const std::string& hash,
               std::chrono::file_clock::time_point mtime,
-              std::span<const Input> inputs);
+              std::span<const Input> inputs,
+              std::span<const Entry> entries = {});
+
+  // Every content hash the record of @a output names.
+  // @pre m_mutex is held.
+  [[nodiscard]] std::vector<std::string> hashes_of(const std::string& output);
 
   // Deletes @a hash's content file if no record names it any more.
   // @pre m_mutex is held.

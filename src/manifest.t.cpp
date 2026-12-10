@@ -1013,4 +1013,52 @@ TEST(ManifestLink, ChecksCopiesAcrossFiles) {
   EXPECT_EQ(rules[1].command, "@/style.css");
 }
 
+// A trailing `/**` makes the output a directory whose command writes it.
+TEST(ManifestParse, ReadsADirectoryOutput) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "@/lib/dist/** = run tsc --outDir %out\n@/a.txt = run echo > %out\n");
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 2U);
+  EXPECT_EQ(manifest.rules()[0].output, std::filesystem::path("lib/dist"));
+  EXPECT_EQ(manifest.rules()[0].command, "tsc --outDir %out");
+  EXPECT_TRUE(manifest.rules()[0].directory_output);
+  EXPECT_FALSE(manifest.rules()[1].directory_output);
+}
+
+// Only a simple `run` rule can be a directory output, and nothing can be
+// declared inside one.
+TEST(ManifestParse, ExplainsEachDirectoryOutputMistake) {
+  const std::vector<std::pair<std::string_view, std::string_view>> cases = {
+      {"@/out/** = capture tsc\n", "must be assigned `run <command>`"},
+      {"@/out/** = copy a.txt\n", "must be assigned `run <command>`"},
+      {"@/out/** = status\n", "must be assigned `run <command>`"},
+      {"@/out/** = import other.makebelieve\n", "not `/**`"},
+      {"@/$x/** = run tsc src/*{x}.ts --outDir %out\n",
+       "with a capture in its command"},
+      {"@/out/**/a = run tsc %out\n", "has a `*` in its path"},
+      {"@/** = run tsc %out\n", "has a `*` in its path"},
+  };
+  for (const auto& [input, message] : cases) {
+    const makebelieve::Manifest manifest = makebelieve::Manifest::parse(input);
+    ASSERT_EQ(manifest.errors().size(), 1U) << input;
+    EXPECT_TRUE(manifest.errors()[0].message.contains(message))
+        << input << manifest.errors()[0].message;
+    EXPECT_TRUE(manifest.rules().empty()) << input;
+  }
+
+  const makebelieve::Manifest inside = makebelieve::Manifest::parse(
+      "@/out/** = run tsc %out\n@/out/extra.js = run echo > %out\n");
+  ASSERT_EQ(inside.errors().size(), 1U);
+  EXPECT_TRUE(inside.errors()[0].message.contains("is inside the output"))
+      << inside.errors()[0].message;
+
+  const makebelieve::Manifest copied = makebelieve::Manifest::parse(
+      "@/out/** = run tsc %out\n@/copy = copy @/out\n");
+  ASSERT_EQ(copied.errors().size(), 1U);
+  EXPECT_TRUE(
+      copied.errors()[0].message.contains("which is a directory output"))
+      << copied.errors()[0].message;
+  EXPECT_EQ(copied.rules().size(), 1U);
+}
+
 }  // namespace
