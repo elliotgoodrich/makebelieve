@@ -708,6 +708,30 @@ fails. Pending opens suspend as coroutines and consume no dispatcher
 thread, so there is no 64-open limit. Linux uses low-level FUSE replies;
 Windows defers WinFsp transactions. Unmount cancels pending requests.
 
+## Building Once
+
+To build everything once and keep the results as ordinary files - on CI,
+say - without leaving anything served:
+
+```sh
+makebelieve build <directory> --output <outdir>
+```
+
+This mounts at `<directory>/mount` as `mount` does, opens every output -
+building each that is not already up to date in `<directory>/.makebelieve`
+(see [Resuming](#resuming)) - copies it to the same path beneath
+`<outdir>`, then unmounts and exits. Nothing is built unasked, as with
+`--build=requested`; instead as many outputs are opened at once as may
+build at once, so they still build in parallel. A failed build is reported
+as `mount` reports it, its output is not copied, and `build` exits with a
+non-zero status once the rest are. So does Ctrl+C, or `makebelieve
+unmount <directory>`, which stops it early.
+
+`<outdir>` is created if it does not exist, must be empty if it does, and
+must not overlap the source directory or `<directory>`. `-j <builds>`
+limits builds as it does for `mount`, and options may follow the
+directory: `makebelieve build <directory> -j 2 --output=<outdir>`.
+
 ## Dependencies
 
 `deps` prints what an output was last built from, as a tree, in the style of

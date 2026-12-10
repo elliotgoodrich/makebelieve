@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <concepts>
@@ -29,6 +30,10 @@
 #include <exception>
 #include <expected>
 #include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <ios>
 #include <optional>
 #include <print>
 #include <semaphore>
@@ -70,13 +75,13 @@ int usage(const char* program) {
       "usage: {0} mount [-j <builds>] [--build=requested|predicted|all]\n"
       "                [--unread-timeout=<seconds>] <directory>\n"
       "       {0} unmount <directory>\n"
+      "       {0} build [-j <builds>] <directory> --output <outdir>\n"
       "       {0} deps [-i|--invert] [--depth <n>] "
       "[--prefix <indent|depth|none>]\n"
       "            [--charset <utf8|ascii>] [--no-dedupe] [--all]\n"
       "            <directory> <path>...\n"
       "outputs are served at <directory>/mount and kept in\n"
-      "<directory>/.makebelieve; mount's options may also follow the "
-      "directory",
+      "<directory>/.makebelieve; options may also follow the directory",
       program);
   return 1;
 }
@@ -113,6 +118,14 @@ int wait_for_stop(const Reasons&... reasons) {
   stopped.acquire();
   return std::max(
       {(reasons.token.stop_requested() ? reasons.exit_status : 0)...});
+}
+
+// Reads @a text as `-j`'s value into @a jobs, returning whether it is a whole
+// number of builds above zero.
+bool parse_jobs(std::string_view text, unsigned& jobs) {
+  const auto [end, error] =
+      std::from_chars(text.data(), text.data() + text.size(), jobs);
+  return error == std::errc() && end == text.data() + text.size() && jobs != 0;
 }
 
 // How `mount` was asked to serve.
@@ -152,14 +165,9 @@ std::optional<MountOptions> parse_mount(std::span<char* const> args) {
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view arg = args[i];
     if (arg == "-j") {
-      if (++i == args.size() || options.jobs != 0) {
-        return std::nullopt;
-      }
-      const std::string_view text = args[i];
-      const auto [end, error] =
-          std::from_chars(text.data(), text.data() + text.size(), options.jobs);
-      if (error != std::errc() || end != text.data() + text.size() ||
-          options.jobs == 0) {
+      ++i;
+      if (i == args.size() || options.jobs != 0 ||
+          !parse_jobs(args[i], options.jobs)) {
         return std::nullopt;
       }
     } else if (arg.starts_with(k_build_option)) {
@@ -193,10 +201,34 @@ std::optional<MountOptions> parse_mount(std::span<char* const> args) {
   return options;
 }
 
-// Serves the manifest's outputs as @a options asks, blocking until torn down.
-int mount(const MountOptions& options) {
-  const char* const directory_arg = options.directory;
-  const unsigned jobs = options.jobs;
+// What serve() hands whatever it serves for, once the mount is up and its
+// builds have started.
+struct Serving {
+  // Where the outputs are served.
+  std::filesystem::path mountpoint;
+  // Stopped on Ctrl+C.
+  std::stop_token interrupted;
+  // Stopped by `makebelieve unmount`.
+  std::stop_token unmount_requested;
+  // Stopped once watching the source fails, which has said why on stderr. The
+  // mount can then neither keep up with the source nor be stopped as asked.
+  std::stop_token watch_failed;
+};
+
+// Mounts the outputs of the manifest in the current directory from the build
+// directory @a directory_arg, building with at most @a jobs builds holding a
+// permit at once (one per core if 0) and keeping built what @a mode, and with
+// `predicted` @a unread_timeout, say. Once the mount is up, calls @a served
+// and returns what it does once the mount is torn down. @a served may start a
+// thread in the `std::optional<std::jthread>` it is given, which is joined
+// only after the mount is torn down - so a call it makes through the mount is
+// cancelled then, not waited out.
+int serve(const char* directory_arg,
+          unsigned jobs,
+          BuildMode mode,
+          std::chrono::milliseconds unread_timeout,
+          const std::function<int(const Serving&,
+                                  std::optional<std::jthread>&)>& served) {
   // Always recording, so a `tracing` rule added to the manifest at any point
   // shows the history leading up to it. Installed before anything below starts
   // a thread that records, and uninstalled only once they are all gone.
@@ -293,9 +325,11 @@ int mount(const MountOptions& options) {
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
       },
-      options.build.value_or(BuildMode::predicted),
-      options.unread_timeout.value_or(
-          BuildDirectoryTree::k_default_unread_timeout));
+      mode, unread_timeout);
+
+  // Joined only once the mount below is gone, which cancels whatever this
+  // thread still waits on through it.
+  std::optional<std::jthread> background;
 
   const VirtualFileSystem vfs(build_tree, mountpoint, workers.get_scheduler());
 
@@ -306,18 +340,303 @@ int mount(const MountOptions& options) {
   // it the moment its build starts.
   build_tree.start();
 
-  std::println(stderr,
-               "makebelieve serving [{}], press Ctrl+C or run "
-               "`makebelieve unmount {}` to stop",
-               mountpoint_for(directory_arg).string(), directory_arg);
+  return served(Serving{.mountpoint = mountpoint,
+                        .interrupted = interrupt.token(),
+                        .unmount_requested = unmount_channel.token(),
+                        .watch_failed = io.watch_failure_token()},
+                background);
+}
 
-  // A failed watch has already said why on stderr. It leaves the mount unable
-  // to keep up with the source, or to be stopped as asked, so it is torn down
-  // like any other stop, but ends with a failing exit status.
-  return wait_for_stop(
-      StopReason{.token = interrupt.token(), .exit_status = 0},
-      StopReason{.token = unmount_channel.token(), .exit_status = 0},
-      StopReason{.token = io.watch_failure_token(), .exit_status = 1});
+// Serves the manifest's outputs as @a options asks, blocking until torn down.
+int mount(const MountOptions& options) {
+  return serve(
+      options.directory, options.jobs,
+      options.build.value_or(BuildMode::predicted),
+      options.unread_timeout.value_or(
+          BuildDirectoryTree::k_default_unread_timeout),
+      [&options](const Serving& serving, std::optional<std::jthread>&) {
+        std::println(stderr,
+                     "makebelieve serving [{}], press Ctrl+C or run "
+                     "`makebelieve unmount {}` to stop",
+                     mountpoint_for(options.directory).string(),
+                     options.directory);
+
+        // A failed watch is torn down like any other stop, but ends with a
+        // failing exit status.
+        return wait_for_stop(
+            StopReason{.token = serving.interrupted, .exit_status = 0},
+            StopReason{.token = serving.unmount_requested, .exit_status = 0},
+            StopReason{.token = serving.watch_failed, .exit_status = 1});
+      });
+}
+
+// How `build` was asked to build.
+struct BuildOptions {
+  // Holds the mount and the cache.
+  const char* directory = nullptr;
+  // Where the outputs are copied to.
+  const char* output = nullptr;
+  // At most this many builds hold a permit at once; one per core if 0.
+  unsigned jobs = 0;
+};
+
+// Reads `build`'s arguments - @a args, those after the command - or nothing
+// if they are not one directory, `--output` and options, each given at most
+// once. `--output`'s value may be the next argument or follow an `=`.
+std::optional<BuildOptions> parse_build(std::span<char* const> args) {
+  constexpr std::string_view k_output_option = "--output";
+  BuildOptions options;
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    const std::string_view arg = args[i];
+    if (arg == "-j") {
+      ++i;
+      if (i == args.size() || options.jobs != 0 ||
+          !parse_jobs(args[i], options.jobs)) {
+        return std::nullopt;
+      }
+    } else if (arg == k_output_option ||
+               arg.starts_with(std::string(k_output_option) + "=")) {
+      if (options.output != nullptr) {
+        return std::nullopt;
+      }
+      if (arg.size() != k_output_option.size()) {
+        options.output = args[i] + k_output_option.size() + 1;
+      } else if (++i < args.size()) {
+        options.output = args[i];
+      } else {
+        return std::nullopt;
+      }
+      if (*options.output == '\0') {
+        return std::nullopt;
+      }
+    } else if (arg.starts_with('-') || options.directory != nullptr) {
+      return std::nullopt;
+    } else {
+      options.directory = args[i];
+    }
+  }
+  if (options.directory == nullptr || options.output == nullptr) {
+    return std::nullopt;
+  }
+  return options;
+}
+
+// Reports, unless @a stop is stopped, that @a path, relative to the mount,
+// could not be copied, for @a error. Best-effort, as it runs on the threads
+// copying.
+void report_uncopied(const std::filesystem::path& path,
+                     const std::error_code& error,
+                     const std::stop_token& stop) {
+  if (stop.stop_requested()) {
+    return;
+  }
+  try {
+    std::println(stderr, "makebelieve: could not copy @/{}: {}",
+                 path.generic_string(), error.message());
+  } catch (...) {  // NOLINT(bugprone-empty-catch)
+  }
+}
+
+// Lists the directory @a from, and every directory inside it, until a stop
+// is requested on @a stop: makes each directory at the same place beneath
+// @a to, and adds each file, relative to @a from, to @a files. Each directory
+// that cannot be listed or made is reported and counted; returns the count. A
+// listing that waits on an output - such as a directory output - waits here.
+std::size_t list_tree(const std::filesystem::path& from,
+                      const std::filesystem::path& to,
+                      std::vector<std::filesystem::path>& files,
+                      const std::stop_token& stop) {
+  std::size_t failures = 0;
+  // Directories still to list, relative to @a from.
+  std::vector<std::filesystem::path> pending{{}};
+  while (!pending.empty() && !stop.stop_requested()) {
+    const std::filesystem::path relative = std::move(pending.back());
+    pending.pop_back();
+
+    // Listed in full before anything inside is looked at, so the directory is
+    // not held open meanwhile.
+    std::vector<std::filesystem::directory_entry> entries;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(from / relative, error);
+         !error && it != std::filesystem::directory_iterator();
+         it.increment(error)) {
+      entries.push_back(*it);
+    }
+    if (error) {
+      report_uncopied(relative, error, stop);
+      ++failures;
+      continue;
+    }
+
+    for (const std::filesystem::directory_entry& entry : entries) {
+      std::filesystem::path path = relative / entry.path().filename();
+      if (!entry.is_directory(error) && !error) {
+        files.push_back(std::move(path));
+      } else if (!error && (std::filesystem::create_directory(to / path, error),
+                            !error)) {
+        pending.push_back(std::move(path));
+      } else {
+        report_uncopied(path, error, stop);
+        ++failures;
+      }
+    }
+  }
+  return failures;
+}
+
+// Copies the file @a from to the new file @a to, opening @a from once - as
+// each open of an output whose last build failed builds it again - and
+// returns what went wrong, if anything.
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): as named
+std::error_code copy_once(const std::filesystem::path& from,
+                          const std::filesystem::path& to) {
+  std::ifstream in(from, std::ios::binary);
+  if (!in) {
+    // As the mount fails an open of an output whose build failed, which says
+    // why itself. A stream says nothing more, and errno is not reliably set.
+    return std::make_error_code(std::errc::io_error);
+  }
+  std::ofstream out(to, std::ios::binary);
+  std::vector<char> buffer(std::size_t{1} << 16U);
+  while (out &&
+         (in.read(buffer.data(), std::ssize(buffer)) || in.gcount() > 0)) {
+    out.write(buffer.data(), in.gcount());
+  }
+  out.close();
+  if (in.bad() || !out) {
+    return std::make_error_code(std::errc::io_error);
+  }
+#ifndef _WIN32
+  // Keeps an executable output executable. Looked at only now that the open
+  // has waited for its build; Windows has nothing comparable to keep. Unlike
+  // what the mount serves, the copy is the user's to change, so is writable,
+  // as it is on Windows.
+  std::error_code error;
+  const std::filesystem::file_status status =
+      std::filesystem::status(from, error);
+  if (!error) {
+    std::filesystem::permissions(
+        to, status.permissions() | std::filesystem::perms::owner_write, error);
+  }
+  return error;
+#else
+  return {};
+#endif
+}
+
+// Copies everything beneath @a from to the same place beneath @a to, until a
+// stop is requested on @a stop, with @a threads files copied at once. Each
+// entry that cannot be copied - an output whose build failed, say - is
+// reported on stderr, unless stopped by then, and counted; returns the count.
+std::size_t copy_outputs(const std::filesystem::path& from,
+                         const std::filesystem::path& to,
+                         unsigned threads,
+                         const std::stop_token& stop) {
+  std::vector<std::filesystem::path> files;
+  std::atomic<std::size_t> failures = list_tree(from, to, files, stop);
+  std::atomic<std::size_t> next = 0;
+  {
+    std::vector<std::jthread> copiers;
+    const std::size_t count = std::min<std::size_t>(threads, files.size());
+    copiers.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      copiers.emplace_back([&] {
+        for (std::size_t j = next++; j < files.size() && !stop.stop_requested();
+             j = next++) {
+          const std::error_code error =
+              copy_once(from / files[j], to / files[j]);
+          if (error) {
+            report_uncopied(files[j], error, stop);
+            ++failures;
+          }
+        }
+      });
+    }
+  }
+  return failures;
+}
+
+// Builds every output the manifest declares, as @a options asks, and copies
+// each into its output directory; stops early on Ctrl+C or `unmount`. Fails
+// if any could not be copied - because its build failed, say - or it stopped
+// before they all were.
+int build(const BuildOptions& options) {
+  const std::filesystem::path source = std::filesystem::current_path();
+  const std::filesystem::path directory =
+      std::filesystem::absolute(options.directory).lexically_normal();
+  const std::filesystem::path output =
+      std::filesystem::absolute(options.output).lexically_normal();
+
+  // Copying into the source would change what the builds read, and into the
+  // build directory what is served or kept.
+  for (const auto& [what, path] : {std::pair{"source directory", source},
+                                   std::pair{"build directory", directory}}) {
+    if (!FileSystemUtil::are_disjoint(output, path)) {
+      std::println(stderr,
+                   "makebelieve: output directory [{}] must not be, contain "
+                   "or be inside the {} [{}]",
+                   output.string(), what, path.string());
+      return 1;
+    }
+  }
+
+  // So nothing from an earlier build is mistaken for what this one made.
+  std::filesystem::create_directories(output);
+  if (!std::filesystem::is_empty(output)) {
+    std::println(stderr, "makebelieve: output directory [{}] is not empty",
+                 output.string());
+    return 1;
+  }
+
+  return serve(
+      options.directory, options.jobs, BuildMode::requested,
+      BuildDirectoryTree::k_default_unread_timeout,
+      [&options, &output](const Serving& serving,
+                          std::optional<std::jthread>& background) {
+        // Requested once the copy is done, after its count is set.
+        // Not const, as MSVC's request_stop() is not.
+        // NOLINTNEXTLINE(misc-const-correctness)
+        std::stop_source finished;
+        std::promise<std::size_t> copied;
+        std::future<std::size_t> failures = copied.get_future();
+
+        // Opening each output through the mount builds it and waits, so as
+        // many are copied at once as may build at once. Nothing is built
+        // unasked, so an output that fails to build is built once, not again
+        // when the copy opens it.
+        const unsigned threads =
+            options.jobs != 0
+                ? options.jobs
+                : std::max(1U, std::thread::hardware_concurrency());
+        background.emplace([finished, copied = std::move(copied),
+                            from = serving.mountpoint, to = output,
+                            threads](const std::stop_token& stop) mutable {
+          try {
+            copied.set_value(copy_outputs(from, to, threads, stop));
+          } catch (...) {
+            copied.set_exception(std::current_exception());
+          }
+          finished.request_stop();
+        });
+
+        const int stopped = wait_for_stop(
+            StopReason{.token = serving.interrupted, .exit_status = 1},
+            StopReason{.token = serving.unmount_requested, .exit_status = 1},
+            StopReason{.token = serving.watch_failed, .exit_status = 1},
+            StopReason{.token = finished.get_token(), .exit_status = 0});
+        background->request_stop();
+        if (stopped != 0) {
+          return stopped;
+        }
+        const std::size_t count = failures.get();
+        if (count != 0) {
+          std::println(stderr, "makebelieve: {} {} could not be copied to [{}]",
+                       count, count == 1 ? "entry" : "entries",
+                       output.string());
+          return 1;
+        }
+        return 0;
+      });
 }
 
 // Signals the daemon serving from @a directory_arg to shut down and waits for
@@ -496,6 +815,15 @@ int main(int argc, char** argv) {
         return usage(argv[0]);
       }
       return mount(*options);
+    }
+    if (command == "build") {
+      const std::optional<BuildOptions> options = parse_build(
+          std::span<char* const>(argv, static_cast<std::size_t>(argc))
+              .subspan(2));
+      if (!options.has_value()) {
+        return usage(argv[0]);
+      }
+      return build(*options);
     }
     if (command == "unmount" && argc == 3) {
       return unmount(argv[2]);
