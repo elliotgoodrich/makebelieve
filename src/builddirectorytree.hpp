@@ -32,6 +32,11 @@ enum class BuildMode : std::uint8_t {
   predicted,
   /// Every output, as soon as it is declared.
   all,
+  /// As `requested`, but a build that fails stands until one of its inputs,
+  /// or its rule, changes: opening its output meanwhile fails as that build
+  /// did, rather than building it again. For building everything once, where
+  /// whatever reads a failing output should not run its command again.
+  once,
 };
 
 /// @class BuildDirectoryTree
@@ -186,6 +191,9 @@ class BuildDirectoryTree : public DirectoryTree {
   /// - `BuildMode::all`: as `BuildMode::predicted` until start() is called,
   ///   then every declared output is treated as already opened, as start()
   ///   describes.
+  /// - `BuildMode::once`: as `BuildMode::requested`, except that an output
+  ///   whose build failed is not built again on open until its inputs or rule
+  ///   change: the open fails as the build did.
   ///
   /// Builds started unasked are nobody's request, so builds that someone does
   /// open overtake them in the coordinator's line for a permit.

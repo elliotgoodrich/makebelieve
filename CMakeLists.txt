@@ -295,6 +295,14 @@ if(BUILD_TESTING)
       -P "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_resume_test.cmake")
   set_tests_properties(makebelieve_resume PROPERTIES TIMEOUT 300)
 
+  # Every output built once and copied out, without staying mounted
+  add_test(NAME makebelieve_build
+    COMMAND "${CMAKE_COMMAND}"
+      "-DMAKEBELIEVE_EXE=${makebelieve_path}"
+      "-DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/integration/build-work"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/integration/run_build_test.cmake")
+  set_tests_properties(makebelieve_build PROPERTIES TIMEOUT 600)
+
   # Why builds fail, told without watching the mount
   add_test(NAME makebelieve_status
     COMMAND "${CMAKE_COMMAND}"
@@ -329,6 +337,7 @@ if(BUILD_TESTING)
       makebelieve_dependencies_jobs_after_mountpoint
       makebelieve_dependencies_build_all
       makebelieve_resume
+      makebelieve_build
       makebelieve_status
       makebelieve_executable
     TARGETS ${integration_targets}
