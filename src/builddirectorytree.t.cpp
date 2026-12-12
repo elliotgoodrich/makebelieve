@@ -1739,6 +1739,46 @@ TEST_F(BuildDirectoryTreeTest, RequestedRetriesAFailureOnlyWhenOpened) {
   EXPECT_EQ(runs, 2);
 }
 
+// Building once, a failure stands: opening the output again, or a copy of
+// it, fails as it did without building it again, until one of its inputs
+// changes.
+TEST_F(BuildDirectoryTreeTest, OnceKeepsAFailureUntilAnInputChanges) {
+  source.write_file("input.txt", "v1");
+  write_manifest(
+      "@/output.txt = run build input.txt %out\n"
+      "@/copy.txt = copy @/output.txt\n");
+
+  const std::error_code failure = exit_status_error(3);
+  int runs = 0;
+  bool broken = true;
+  const BuildDirectoryTree tree(
+      source,
+      [&](const Command& /*command*/) {
+        ++runs;
+        return TestSupportUtil::finished(
+            broken ? BuildResult(
+                         std::unexpected(BuildFailure(failure, {"input.txt"})))
+                   : built("built"));
+      },
+      {}, nullptr, {}, BuildMode::once);
+
+  for (const char* path : {"output.txt", "copy.txt", "output.txt"}) {
+    const std::expected<std::shared_ptr<const OpenedFile>, std::error_code>
+        opened = DirectoryTreeUtil::open(tree, path);
+    ASSERT_FALSE(opened.has_value()) << path;
+    EXPECT_EQ(opened.error(), failure) << path;
+  }
+  EXPECT_EQ(runs, 1);
+
+  // Nothing is built unasked, as with BuildMode::requested...
+  broken = false;
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 1);
+  // ...but the change lets the next open build it again.
+  EXPECT_EQ(read_output(tree, "copy.txt"), "built");
+  EXPECT_EQ(runs, 2);
+}
+
 // A failure that read nothing - one that never got to run its command, say -
 // says nothing of what the output depends on, so it keeps the inputs its last
 // build read, and a change to them still retries it, rather than recording

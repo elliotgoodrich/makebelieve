@@ -845,7 +845,8 @@ class BuildDirectoryTree::Impl {
 
   // Outputs opened at least once - or, with BuildMode::all, every output but a
   // report, as soon as it is declared - which an input change rebuilds unasked
-  // unless m_mode is BuildMode::requested; see rebuilds_unasked().
+  // unless m_mode is BuildMode::requested or BuildMode::once; see
+  // rebuilds_unasked().
   std::set<std::filesystem::path> m_materialized;
 
   // Which outputs are built unasked, though BuildMode::all acts as
@@ -938,6 +939,12 @@ class BuildDirectoryTree::Impl {
 
   // Every output whose last build failed, until one succeeds or its rule goes.
   std::map<std::filesystem::path, Failure> m_failures;
+
+  // With BuildMode::once, the outputs in m_failures whose inputs and rule
+  // have not changed since that build started, which an open fails as
+  // rather than building again. Cleared by invalidate(), which every such
+  // change goes through, and with m_failures.
+  std::set<std::filesystem::path> m_standing_failures;
 
   // The builds under way that have started running, rather than waiting
   // their turn: a subset of m_in_flight.
@@ -1389,13 +1396,16 @@ class BuildDirectoryTree::Impl {
       }
     });
     while (true) {
-      const BuildCoordinator::AttemptPtr target =
-          bring_up_to_date(output, lane, counted);
-      if (target == nullptr) {
+      const std::expected<BuildCoordinator::AttemptPtr, std::error_code>
+          target = bring_up_to_date(output, lane, counted);
+      if (!target.has_value()) {
+        co_return target.error();
+      }
+      if (*target == nullptr) {
         co_return std::error_code{};
       }
       const std::error_code error =
-          co_await m_coordinator->wait_as(target, requester);
+          co_await m_coordinator->wait_as(*target, requester);
       if (error != superseded()) {
         co_return error;
       }
@@ -1790,12 +1800,15 @@ class BuildDirectoryTree::Impl {
   };
 
   // The build that brings @a output up to date, as build_now describes, or
-  // nullptr if it is up to date already or not declared. A build started here
-  // is traced as asked for by @a origin's span. Unless @a counted, the caller
-  // is counted as waiting on the build returned, and @a counted set, until it
+  // nullptr if it is up to date already or not declared - or, with
+  // BuildMode::once, the error of its last build if that failure stands,
+  // decided under the same lock as claiming a build, so a failure that comes
+  // to stand meanwhile is never built again. A build started here is traced
+  // as asked for by @a origin's span. Unless @a counted, the caller is
+  // counted as waiting on the build returned, and @a counted set, until it
   // calls stop_waiting().
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
-  BuildCoordinator::AttemptPtr bring_up_to_date(
+  std::expected<BuildCoordinator::AttemptPtr, std::error_code> bring_up_to_date(
       const std::filesystem::path& output,
       std::optional<TraceLane> origin,
       bool& counted) {
@@ -1825,6 +1838,11 @@ class BuildDirectoryTree::Impl {
       }
       m_materialized.insert(output);
       m_unread_since.erase(output);
+
+      // Never in flight: only a change, which ends it, lets it build again.
+      if (m_standing_failures.contains(output)) {
+        return std::unexpected(m_failures.at(output).error);
+      }
 
       // A trace is out of date the moment anything else happens, so each open
       // takes a fresh one.
@@ -2002,7 +2020,8 @@ class BuildDirectoryTree::Impl {
   // Whether a change to @a output's inputs - or a failure of its build -
   // builds it again without anyone opening it. A generated manifest always
   // is, as the rules it declares are needed to look anything up beneath it.
-  // Otherwise one materialized is, unless only what is opened is built - or,
+  // Otherwise one materialized is, unless only what is opened is built
+  // (BuildMode::requested or BuildMode::once) - or,
   // with BuildMode::predicted, a build of it nobody waited on has gone unread
   // for m_unread_timeout.
   // @pre m_mutex is held.
@@ -2011,8 +2030,8 @@ class BuildDirectoryTree::Impl {
     if (m_generated_outputs.contains(output)) {
       return true;
     }
-    return m_mode != BuildMode::requested && !unread_too_long(output) &&
-           m_materialized.contains(output);
+    return m_mode != BuildMode::requested && m_mode != BuildMode::once &&
+           !unread_too_long(output) && m_materialized.contains(output);
   }
 
   // Whether, with BuildMode::predicted, a build of @a output nobody waited on
@@ -2447,6 +2466,11 @@ class BuildDirectoryTree::Impl {
         const bool stopped =
             !result.has_value() &&
             result.error().error == std::errc::operation_canceled;
+        // Nothing has changed since it started that a retry would see.
+        if (m_mode == BuildMode::once && !abandoned && !changed && !stopped &&
+            m_failures.contains(output)) {
+          m_standing_failures.insert(output);
+        }
         // A failed build stays stale, so a later open or input change retries -
         // unless its rule became a report's mid-build, which nobody builds.
         if (!result.has_value() &&
@@ -2635,6 +2659,7 @@ class BuildDirectoryTree::Impl {
     if (Manifest::is_report(ran.action) || result.has_value()) {
       if (current) {
         m_failures.erase(output);
+        m_standing_failures.erase(output);
       }
       return {};
     }
@@ -3733,6 +3758,7 @@ class BuildDirectoryTree::Impl {
             // A failure of what it used to run says nothing of what it runs
             // now; one that is watched rebuilds at once, showing as building.
             m_failures.erase(output);
+            m_standing_failures.erase(output);
             if (command.action == Manifest::Action::Status) {
               // Built by nobody: it holds the report from now on.
               m_stale.erase(output);
@@ -3754,6 +3780,7 @@ class BuildDirectoryTree::Impl {
           m_unread_since.erase(output);
           m_hashes.erase(output);
           m_failures.erase(output);
+          m_standing_failures.erase(output);
           m_snapshots.erase(output);
           m_baselines.erase(output);
           ++m_invalidations[output];
@@ -4018,6 +4045,7 @@ class BuildDirectoryTree::Impl {
           continue;
         }
         m_stale.insert(output);
+        m_standing_failures.erase(output);
         ++m_invalidations[output];
         const bool abandons =
             m_in_flight.contains(output) && abandon_locked(output, abandoned);

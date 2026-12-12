@@ -62,6 +62,14 @@ $ makebelieve unmount ../output
 which asks the running instance to unmount and blocks until it has torn
 down.
 
+To build everything once without staying mounted - on CI, say - run,
+
+```sh
+$ makebelieve build ../output --output ../dist
+```
+
+which copies every output to `../dist` and exits, failing if any build did.
+
 Reading an output whose build failed fails too. To find out why, without
 watching the terminal running the mount, add `@/status.txt = status` to
 the manifest and read it,
