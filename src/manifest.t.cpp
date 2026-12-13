@@ -19,6 +19,31 @@ namespace {
 
 using Action = makebelieve::Manifest::Action;
 
+struct ActionName {
+  Action action;
+  std::string_view name;
+};
+
+class ManifestAction : public testing::TestWithParam<ActionName> {};
+
+TEST_P(ManifestAction, ConvertsInBothDirections) {
+  const auto& [action, name] = GetParam();
+  EXPECT_EQ(makebelieve::Manifest::action_name(action), name);
+  EXPECT_EQ(makebelieve::Manifest::parse_action(name), action);
+}
+
+INSTANTIATE_TEST_SUITE_P(Actions,
+                         ManifestAction,
+                         testing::Values(ActionName{Action::Run, "run"},
+                                         ActionName{Action::Capture, "capture"},
+                                         ActionName{Action::Copy, "copy"},
+                                         ActionName{Action::Tracing, "tracing"},
+                                         ActionName{Action::Status, "status"}));
+
+TEST(ManifestActions, RejectsUnknownName) {
+  EXPECT_EQ(makebelieve::Manifest::parse_action("unknown"), std::nullopt);
+}
+
 // The rule a case expects, spelled with string_views so cases stay literals.
 struct ExpectedRule {
   std::string_view output;

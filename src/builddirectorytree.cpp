@@ -247,23 +247,6 @@ bool is_missing(const std::error_code& error) {
          error == std::errc::not_a_directory;
 }
 
-// The name of @a action as a manifest spells it.
-std::string_view to_string(Manifest::Action action) {
-  switch (action) {
-    case Manifest::Action::Run:
-      return "run";
-    case Manifest::Action::Capture:
-      return "capture";
-    case Manifest::Action::Copy:
-      return "copy";
-    case Manifest::Action::Tracing:
-      return "tracing";
-    case Manifest::Action::Status:
-      return "status";
-  }
-  return "unknown";
-}
-
 // The content of a `tracing` output: the trace so far, or an empty one when
 // nothing is being traced.
 std::string trace_snapshot() {
@@ -278,7 +261,7 @@ void append_output(std::string& report, const std::filesystem::path& output) {
 
 // Appends @a command as its manifest line spells it after the `=`.
 void append_command(std::string& report, const Command& command) {
-  report += to_string(command.action);
+  report += Manifest::action_name(command.action);
   if (!command.text.empty()) {
     report += ' ';
     report += command.text;
@@ -2226,7 +2209,7 @@ class BuildDirectoryTree::Impl {
         tracer->flow_out(*launch.origin, "build", "build", build_id);
       }
       TraceArgs args;
-      args.add("action", to_string(launch.command.action));
+      args.add("action", Manifest::action_name(launch.command.action));
       args.add("command", launch.command.text);
       tracer->begin(*lane, "build", output, args);
       if (launch.origin.has_value()) {
