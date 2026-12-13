@@ -2,6 +2,7 @@
 #include "inmemorydirectorytree.hpp"
 
 #include "directorytreeutil.hpp"
+#include "pathmap.hpp"
 
 #include <stdexec/execution.hpp>
 
@@ -13,7 +14,6 @@
 #include <filesystem>
 #include <functional>
 #include <list>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -81,8 +81,7 @@ class InMemoryDirectoryTree::Impl {
     return std::get<StoredFile>(node).info;
   }
 
-  std::map<std::filesystem::path, Node> m_entries{
-      {std::filesystem::path{}, DirectoryInfo{}}};
+  PathMap<Node> m_entries{{std::filesystem::path{}, DirectoryInfo{}}};
 
   // Guards m_entries: shared for readers, exclusive for mutators. A mutator
   // releases it before notifying subscribers, so a callback that reads back
@@ -162,15 +161,10 @@ class InMemoryDirectoryTree::Impl {
       // Everything beneath it is named too, though its subtree stands for
       // it, as a mount announces each path that goes.
       diff.changed_listings.insert(normalized->parent_path());
-      for (auto it = m_entries.begin(); it != m_entries.end();) {
-        if (it->first == *normalized ||
-            DirectoryTreeUtil::is_within(it->first, *normalized)) {
-          diff.changed_subtrees.insert(it->first);
-          it = m_entries.erase(it);
-        } else {
-          ++it;
-        }
+      for (const auto& [entry_path, node] : m_entries.subtree(*normalized)) {
+        diff.changed_subtrees.insert(entry_path);
       }
+      m_entries.erase_subtree(*normalized);
     }
     notify_subscribers(diff);
   }
@@ -240,16 +234,10 @@ class InMemoryDirectoryTree::Impl {
           std::make_error_code(std::errc::no_such_file_or_directory));
     }
 
-    // entry_path != *normalized excludes the root from its own listing: ""
-    // is its own parent_path(), which every other entry's key is exempt
-    // from (a child's key is always strictly longer than its parent's).
     std::vector<TreeEntry> entries;
-    for (const auto& [entry_path, node] : m_entries) {
-      if (entry_path != *normalized &&
-          entry_path.parent_path() == *normalized) {
-        entries.push_back(
-            {.name = entry_path.filename(), .info = entry_info(node)});
-      }
+    for (const auto& [entry_path, node] : m_entries.children(*normalized)) {
+      entries.push_back(
+          {.name = entry_path.filename(), .info = entry_info(node)});
     }
     return entries;
   }

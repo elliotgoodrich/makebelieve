@@ -9,6 +9,7 @@
 #include "inmemorydirectorytree.hpp"
 #include "manifest.hpp"
 #include "openedfileutil.hpp"
+#include "pathmap.hpp"
 #include "processinfo.hpp"
 #include "scopeguard.hpp"
 #include "shellrunner.hpp"
@@ -238,13 +239,6 @@ std::filesystem::path as_input(const std::filesystem::path& output) {
                         : std::filesystem::path("@") / output;
 }
 
-// Whether @a path is @a ancestor or lies beneath it. Every path lies beneath
-// the root, the empty path.
-bool is_within(const std::filesystem::path& path,
-               const std::filesystem::path& ancestor) {
-  return std::ranges::mismatch(ancestor, path).in1 == ancestor.end();
-}
-
 // Whether @a error says there is nothing at a path: neither it nor, perhaps,
 // a directory on the way to it.
 bool is_missing(const std::error_code& error) {
@@ -383,16 +377,56 @@ void for_each_file(const DirectoryTree& source,
   }
 }
 
-// Inserts @a directory, and every directory on the way to it, into
-// @a directories, by their keys: any of them coming or going changes what is
-// in it.
-void insert_with_ancestors(std::set<std::filesystem::path>& directories,
-                           std::filesystem::path directory) {
-  while (directories.insert(FileSystemUtil::path_key(directory)).second &&
-         !directory.empty()) {
-    directory = directory.parent_path();
+// The directories whose entries decide which files some patterns match, by
+// key: each that a pattern matches in, mapped to whether the pattern lists
+// every directory beneath it too, and each on the way to one, mapped to false,
+// since any of them coming or going changes what is in it.
+class PatternDirectories {
+  PathMap<bool> m_directories;
+
+ public:
+  // Adds the directory a pattern matches in, listing every directory beneath
+  // it if @a recursive.
+  void add(const std::filesystem::path& directory, bool recursive) {
+    std::filesystem::path key = FileSystemUtil::path_key(directory);
+    bool& lists_beneath = m_directories[key];
+    lists_beneath = lists_beneath || recursive;
+    // Each directory held has its ancestors held already.
+    while (!key.empty()) {
+      key = key.parent_path();
+      if (m_directories.contains(key)) {
+        break;
+      }
+      m_directories[key] = false;
+    }
   }
-}
+
+  // Whether @a diff changes the entries of one of these directories, or of
+  // any directory beneath one a pattern lists recursively, or one of them
+  // coming or going, alone or beneath something that did.
+  [[nodiscard]] bool changed_by(const DirectoryTreeDiff& diff) const {
+    const auto key = [](const std::filesystem::path& path) {
+      return FileSystemUtil::path_key(path.lexically_normal());
+    };
+    const auto beneath_recursive = [&](const std::filesystem::path& at) {
+      return std::ranges::any_of(
+          m_directories.ancestors(at),
+          [](const auto& entry) { return entry.second; });
+    };
+    return std::ranges::any_of(diff.changed_listings,
+                               [&](const std::filesystem::path& path) {
+                                 const std::filesystem::path k = key(path);
+                                 return m_directories.contains(k) ||
+                                        beneath_recursive(k);
+                               }) ||
+           std::ranges::any_of(diff.changed_subtrees,
+                               [&](const std::filesystem::path& path) {
+                                 const std::filesystem::path k = key(path);
+                                 return !m_directories.subtree(k).empty() ||
+                                        beneath_recursive(k);
+                               });
+  }
+};
 
 // What reading a manifest and every file it imports found: their rules, or
 // why - one problem per line - they could not be read or have lines that
@@ -403,11 +437,9 @@ struct LoadedManifest {
   // Every manifest file read, or looked for and missing.
   std::vector<std::filesystem::path> files;
 
-  // Every directory whose entries decide which files a pattern import
-  // matches, and every directory on the way to one, by key; and those a
-  // pattern import lists every directory beneath.
-  std::set<std::filesystem::path> directories;
-  std::set<std::filesystem::path> recursive_directories;
+  // The directories whose entries decide which files a pattern import
+  // matches.
+  PatternDirectories directories;
 
   // Each import of an output - a generated manifest - with the directory of
   // outputs it gives that manifest, whose lookups wait for it.
@@ -495,11 +527,8 @@ LoadedManifest load_manifest(
       if (!import.is_pattern()) {
         imports.push_back(import);
       } else {
-        if (import.pattern->recursive) {
-          loaded.recursive_directories.insert(
-              FileSystemUtil::path_key(import.pattern->directory));
-        }
-        insert_with_ancestors(loaded.directories, import.pattern->directory);
+        loaded.directories.add(import.pattern->directory,
+                               import.pattern->recursive);
         for_each_file(
             source, import.pattern->directory, import.pattern->recursive,
             [&](const std::filesystem::path& path) {
@@ -769,18 +798,14 @@ class BuildDirectoryTree::Impl {
   // of children decides which files their patterns match. Touched only by the
   // constructor and the source-change callback, so unguarded.
   std::vector<Manifest::Rule> m_rules;
-  std::set<std::filesystem::path> m_pattern_directories;
-  // Of those, each that a pattern lists every directory beneath, so a change
-  // to any of them may change what it matches.
-  std::set<std::filesystem::path> m_recursive_directories;
+  PatternDirectories m_pattern_directories;
 
   // Every manifest file the manifest was last read from, or looked for, and
   // the directories deciding which files its pattern imports match, as
   // load_manifest() found them: a change to any is a change to the manifest.
   // Touched only as m_rules is.
   std::vector<std::filesystem::path> m_manifest_files;
-  std::set<std::filesystem::path> m_import_directories;
-  std::set<std::filesystem::path> m_recursive_import_directories;
+  PatternDirectories m_import_directories;
 
   // Every declared output mapped to the command that (re)builds it, following
   // the manifest and the files its patterns match as they change.
@@ -890,10 +915,9 @@ class BuildDirectoryTree::Impl {
 
   // The reverse of m_dependencies: each input's FileSystemUtil::path_key
   // mapped to the outputs that read it, and whether each listed it, matched
-  // against a change to find what to rebuild. Ordered, so that everything
-  // beneath a path is a run starting at it.
-  std::map<std::filesystem::path, std::map<std::filesystem::path, bool>>
-      m_dependents;
+  // against a change to find what to rebuild, or what is beneath a path that
+  // came or went.
+  PathMap<std::map<std::filesystem::path, bool>> m_dependents;
 
   // How many times each output has gone stale through invalidate(), or had
   // its rule removed: a build started at one count describes the output only
@@ -3431,10 +3455,9 @@ class BuildDirectoryTree::Impl {
       add_dependents(into, path, true);
     }
     for (const std::filesystem::path& path : diff.changed_subtrees) {
-      const std::filesystem::path key = FileSystemUtil::path_key(path);
-      for (auto it = m_dependents.lower_bound(key);
-           it != m_dependents.end() && is_within(it->first, key); ++it) {
-        for (const auto& [reader, listed] : it->second) {
+      for (const auto& [input, readers] :
+           m_dependents.subtree(FileSystemUtil::path_key(path))) {
+        for (const auto& [reader, listed] : readers) {
           into.push_back(reader);
         }
       }
@@ -3446,41 +3469,7 @@ class BuildDirectoryTree::Impl {
   // coming or going, alone or beneath something that did.
   [[nodiscard]] bool changes_pattern_directory(
       const DirectoryTreeDiff& diff) const {
-    return changes_directory(diff, m_pattern_directories,
-                             m_recursive_directories);
-  }
-
-  // Whether @a diff changes the entries of one of @a directories, or of any
-  // directory beneath one of @a recursive, or one of them coming or going,
-  // alone or beneath something that did.
-  [[nodiscard]] static bool changes_directory(
-      const DirectoryTreeDiff& diff,
-      // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-      const std::set<std::filesystem::path>& directories,
-      const std::set<std::filesystem::path>& recursive) {
-    const auto named = [&](const std::filesystem::path& path) {
-      return directories.contains(
-          FileSystemUtil::path_key(path.lexically_normal()));
-    };
-    const auto holds_one = [&](const std::filesystem::path& path) {
-      const std::filesystem::path key =
-          FileSystemUtil::path_key(path.lexically_normal());
-      const auto it = directories.lower_bound(key);
-      return it != directories.end() && is_within(*it, key);
-    };
-    // Anything beneath a directory a pattern lists recursively.
-    const auto beneath_one = [&](const std::filesystem::path& path) {
-      const std::filesystem::path key =
-          FileSystemUtil::path_key(path.lexically_normal());
-      return std::ranges::any_of(recursive,
-                                 [&](const std::filesystem::path& top) {
-                                   return is_within(key, top);
-                                 });
-    };
-    return std::ranges::any_of(diff.changed_listings, named) ||
-           std::ranges::any_of(diff.changed_subtrees, holds_one) ||
-           std::ranges::any_of(diff.changed_listings, beneath_one) ||
-           std::ranges::any_of(diff.changed_subtrees, beneath_one);
+    return m_pattern_directories.changed_by(diff);
   }
 
   // Adds to @a inputs, those @a output's build read, the outputs it opened,
@@ -3633,7 +3622,6 @@ class BuildDirectoryTree::Impl {
   void watch_manifest(LoadedManifest loaded) {
     m_manifest_files = std::move(loaded.files);
     m_import_directories = std::move(loaded.directories);
-    m_recursive_import_directories = std::move(loaded.recursive_directories);
   }
 
   // Whether @a diff may change the manifest: one of its files, or which files
@@ -3643,27 +3631,19 @@ class BuildDirectoryTree::Impl {
                                [&](const std::filesystem::path& file) {
                                  return diff.changes(file);
                                }) ||
-           changes_directory(diff, m_import_directories,
-                             m_recursive_import_directories);
+           m_import_directories.changed_by(diff);
   }
 
   // Takes @a rules as the manifest's and declares the outputs they stand for.
   // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void set_rules(std::vector<Manifest::Rule> rules) {
     m_rules = std::move(rules);
-    m_pattern_directories.clear();
-    m_recursive_directories.clear();
+    m_pattern_directories = {};
     for (const Manifest::Rule& rule : m_rules) {
-      if (!rule.is_pattern() || rule.pattern->over_outputs) {
-        continue;
+      if (rule.is_pattern() && !rule.pattern->over_outputs) {
+        m_pattern_directories.add(rule.pattern->directory,
+                                  rule.pattern->recursive);
       }
-      if (rule.pattern->recursive) {
-        m_recursive_directories.insert(
-            FileSystemUtil::path_key(rule.pattern->directory));
-      }
-      // Its ancestors too, down to the root: the directory itself may be the
-      // thing that comes or goes.
-      insert_with_ancestors(m_pattern_directories, rule.pattern->directory);
     }
     apply_rules(expand_rules(m_source, m_rules));
   }
