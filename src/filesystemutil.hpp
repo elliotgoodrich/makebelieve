@@ -13,6 +13,20 @@ namespace makebelieve {
 /// @class FileSystemUtil
 /// Provides a namespace for filesystem-related functions.
 struct FileSystemUtil {
+  /// Reads a path from UTF-8 text, preserving native bytes on POSIX.
+  [[nodiscard]] static std::filesystem::path path_from_utf8(
+      std::string_view text);
+
+  /// Writes @a path with forward slashes for manifests, cache keys and
+  /// diagnostics. Preserves POSIX filename bytes, including backslashes.
+  [[nodiscard]] static std::string path_to_utf8(
+      const std::filesystem::path& path);
+
+  /// Writes @a path in its native spelling for command arguments that
+  /// require platform separators.
+  [[nodiscard]] static std::string native_path_utf8(
+      const std::filesystem::path& path);
+
   /// Returns whether @a a and @a b are disjoint. i.e. `a != b` and neither
   /// is a parent of the other.
   /// @pre Both paths are be absolute.

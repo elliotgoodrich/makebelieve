@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: MIT
+// Use a fresh process per filter for comparable resident memory deltas.
+#include "builddirectorytree.hpp"
+#include "directorytreeutil.hpp"
+#include "inmemorydirectorytree.hpp"
+
+#include <benchmark/benchmark.h>
+#include <stdexec/execution.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+
+#include <psapi.h>
+#else
+#include <unistd.h>
+#endif
+
+namespace {
+using namespace makebelieve;
+using FileName = std::filesystem::path;
+
+long long resident() {
+#ifdef _WIN32
+  PROCESS_MEMORY_COUNTERS counters{};
+  if (!GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters))) {
+    throw std::runtime_error("GetProcessMemoryInfo failed");
+  }
+  return static_cast<long long>(counters.WorkingSetSize);
+#else
+  long long total, pages;
+  if (!(std::ifstream("/proc/self/statm") >> total >> pages)) {
+    throw std::runtime_error("Cannot read resident memory");
+  }
+  return pages * sysconf(_SC_PAGESIZE);
+#endif
+}
+
+void report_memory(benchmark::State& state, long long before) {
+  const auto delta = static_cast<double>(resident() - before);
+  state.counters["resident_delta_bytes"] = delta;
+  state.counters["resident_bytes_per_item"] =
+      delta / static_cast<double>(state.iterations());
+}
+
+// Run one batch per fixture so every output is built exactly once. Batch
+// accounting makes the reported time the cost of one output, including its
+// dependency records. Only the in-process runner and tree are involved.
+constexpr std::int64_t k_outputs = 2048;
+
+void dependencies(benchmark::State& state) {
+  const auto headers = static_cast<std::size_t>(state.range(0));
+  InMemoryDirectoryTree source;
+  std::vector<Input> inputs;
+  for (std::size_t i = 0; i < headers; ++i) {
+    inputs.emplace_back("thirdparty/library/include/private/detail/header-" +
+                        std::to_string(i) + ".hpp");
+  }
+  std::string manifest;
+  std::vector<FileName> names;
+  for (std::size_t i = 0; i < k_outputs; ++i) {
+    const auto name =
+        "debug/compiler/objects/source-" + std::to_string(i) + ".o";
+    manifest += "@/" + name + " = run build %out\n";
+    names.emplace_back(name);
+  }
+  source.write_file("build.makebelieve", manifest);
+  BuildDirectoryTree tree(source, [&](Command) -> BuildSender {
+    return stdexec::just(BuildResult(
+        BuildOutput{.content = std::string("x"), .inputs = inputs}));
+  });
+  const auto before = resident();
+  std::size_t bytes = 0;
+  while (state.KeepRunningBatch(k_outputs)) {
+    for (const auto& name : names) {
+      bytes += DirectoryTreeUtil::wait_read(
+                   DirectoryTreeUtil::read_whole(tree, name))
+                   .value()
+                   .size();
+    }
+  }
+  if (bytes != k_outputs) {
+    state.SkipWithError("Incorrect build output");
+    return;
+  }
+  report_memory(state, before);
+  state.SetItemsProcessed(state.iterations());
+}
+
+constexpr std::size_t k_groups = 1024;
+constexpr std::size_t k_width = 64;
+constexpr std::size_t k_files = k_groups * k_width;
+
+// Construct the request set outside both timing and memory measurements.
+struct Requests {
+  FileName base{u8"generated/東京/compiler/debug/objects"};
+  std::vector<FileName> dirs;
+  std::vector<FileName> files;
+
+  Requests() {
+    for (std::size_t i = 0; i < k_groups; ++i) {
+      dirs.push_back(base / ("package-" + std::to_string(i)));
+      for (std::size_t j = 0; j < k_width; ++j) {
+        files.push_back(dirs.back() / ("source-" + std::to_string(j) + ".obj"));
+      }
+    }
+  }
+
+  void populate(InMemoryDirectoryTree& tree) const {
+    FileName at;
+    for (const auto& part : base) {
+      at /= part;
+      tree.make_directory(at);
+    }
+    for (const auto& dir : dirs) {
+      tree.make_directory(dir);
+    }
+    for (const auto& file : files) {
+      tree.write_file(file, "x");
+    }
+  }
+};
+
+void populate(benchmark::State& state) {
+  const Requests requests;
+  const auto before = resident();
+  InMemoryDirectoryTree tree;
+  while (state.KeepRunningBatch(k_files)) {
+    requests.populate(tree);
+  }
+  report_memory(state, before);
+  state.SetItemsProcessed(state.iterations());
+}
+
+void status(benchmark::State& state) {
+  const Requests requests;
+  InMemoryDirectoryTree tree;
+  requests.populate(tree);
+  std::size_t index = 0;
+  std::int64_t hits = 0;
+  for (auto _ : state) {
+    hits += tree.status_sync(requests.files[index]).has_value();
+    index = (index + 7919) % k_files;
+  }
+  if (hits != state.iterations()) {
+    state.SkipWithError("Incorrect status count");
+    return;
+  }
+  state.SetItemsProcessed(hits);
+}
+
+void list(benchmark::State& state) {
+  const Requests requests;
+  InMemoryDirectoryTree tree;
+  requests.populate(tree);
+  std::size_t index = 0;
+  std::size_t entries = 0;
+  for (auto _ : state) {
+    entries += tree.ls_sync(requests.dirs[index]).value().size();
+    index = (index + 31) % k_groups;
+  }
+  if (entries != static_cast<std::size_t>(state.iterations()) * k_width) {
+    state.SkipWithError("Incorrect listing count");
+    return;
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+
+void remove_subtrees(benchmark::State& state) {
+  const Requests requests;
+  const auto before = resident();
+  InMemoryDirectoryTree tree;
+  requests.populate(tree);
+  while (state.KeepRunningBatch(k_groups)) {
+    for (const auto& dir : requests.dirs) {
+      tree.remove(dir);
+    }
+  }
+  if (!tree.ls_sync(requests.base).value().empty()) {
+    state.SkipWithError("Subtrees remain after removal");
+    return;
+  }
+  // Residual process memory relative to before population, not bytes freed.
+  state.counters["after_remove_delta_bytes"] =
+      static_cast<double>(resident() - before);
+  state.SetItemsProcessed(state.iterations());
+}
+
+BENCHMARK(dependencies)
+    ->ArgName("headers")
+    ->Arg(0)
+    ->Arg(1)
+    ->Arg(10)
+    ->Arg(128)
+    ->Arg(1000)
+    ->Iterations(k_outputs)
+    ->MeasureProcessCPUTime()
+    ->Unit(benchmark::kMicrosecond);
+BENCHMARK(populate)->Iterations(k_files)->MeasureProcessCPUTime();
+BENCHMARK(status)->Iterations(k_files * 8)->MeasureProcessCPUTime();
+BENCHMARK(list)->Iterations(k_files)->MeasureProcessCPUTime();
+BENCHMARK(remove_subtrees)->Iterations(k_groups)->MeasureProcessCPUTime();
+
+}  // namespace

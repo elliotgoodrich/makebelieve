@@ -446,6 +446,46 @@ TEST_F(InMemoryDirectoryTreeChanges, RemoveDeletesADirectoryAndItsContents) {
                                       "subtree sub/nested.txt"}));
 }
 
+TEST_F(InMemoryDirectoryTree, LiveEntriesSurviveLargeSnapshotReplacement) {
+  for (int pass = 0; pass < 2; ++pass) {
+    tree().make_directory("old");
+    for (int i = 0; i < 1500; ++i) {
+      tree().write_file(std::filesystem::path("old") / std::to_string(i), "x");
+    }
+    tree().remove("old");
+    ASSERT_TRUE(tree().status_sync("sub/nested.txt").has_value());
+    tree().write_file("sub/added", "ok");
+    tree().remove("sub/added");
+    EXPECT_EQ(tree().ls_sync("sub").value().size(), 2U);
+  }
+}
+
+TEST_F(InMemoryDirectoryTree, ListingsTrackSubtreeRemovalAndRecreation) {
+  tree().make_directory("sub/deeper/child");
+  tree().write_file("sub/deeper/child/deep.txt", "deep");
+  tree().write_file("sub/deeper.txt", "sibling");
+  const std::filesystem::path unicode_name(u8"caf\u00e9.txt");
+  tree().write_file("sub" / unicode_name, "unicode");
+
+  tree().remove("sub/deeper");
+  auto listing = tree().ls_sync("sub");
+  ASSERT_TRUE(listing.has_value());
+  ASSERT_EQ(listing->size(), 3U);
+  EXPECT_TRUE(std::ranges::any_of(
+      *listing, [&](const auto& entry) { return entry.name == unicode_name; }));
+  EXPECT_FALSE(tree().status_sync("sub/deeper/child/deep.txt").has_value());
+
+  tree().remove("sub" / unicode_name);
+  tree().make_directory("sub/deeper");
+  listing = tree().ls_sync("sub");
+  ASSERT_TRUE(listing.has_value());
+  EXPECT_EQ(sorted_names(*listing),
+            (std::vector<std::string>{"deeper", "deeper.txt", "nested.txt"}));
+  const auto recreated = tree().ls_sync("sub/deeper");
+  ASSERT_TRUE(recreated.has_value());
+  EXPECT_TRUE(recreated->empty());
+}
+
 TEST_F(InMemoryDirectoryTreeChanges, SetMtimeUpdatesOnlyTheMtime) {
   const auto original =
       std::get<makebelieve::FileInfo>(*tree().status_sync("hello.txt")).mtime;
@@ -567,9 +607,8 @@ TEST_F(InMemoryDirectoryTree, ConcurrentReadersAndWritersStayConsistent) {
         }
       });
     }
-    // Readers race the writers; ls() is an O(n) scan, so it runs only
-    // occasionally, keeping the readers contention pressure rather than a hot
-    // loop.
+    // Readers race the writers. List the growing root occasionally so
+    // readers keep exercising both status and listing lookups.
     for (int r = 0; r < k_writers; ++r) {
       threads.emplace_back([this] {
         for (int i = 0; i < k_writes_per_thread; ++i) {

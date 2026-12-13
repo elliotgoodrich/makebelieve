@@ -3,7 +3,9 @@
 
 #include "directorytree.hpp"
 #include "directorytreeutil.hpp"
+#include "filesystemutil.hpp"
 #include "iocontext.hpp"
+#include "path.hpp"
 #include "processinfo.hpp"
 #include "senderutil.hpp"
 #include "tracer.hpp"
@@ -25,12 +27,13 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -414,7 +417,7 @@ class VirtualFileSystem::Impl {
                       "through, is not installed or failed to load; install "
                       "it from https://winfsp.dev/rel/ (or `winget install "
                       "WinFsp.WinFsp`) and try again",
-                      m_mountpoint.string()));
+                      FileSystemUtil::path_to_utf8(m_mountpoint)));
     }
 
     const UINT64 created = to_filetime(std::chrono::file_clock::now());
@@ -487,9 +490,10 @@ class VirtualFileSystem::Impl {
     if (const NTSTATUS status =
             FspFileSystemSetMountPoint(m_filesystem, m_root.data());
         !NT_SUCCESS(status)) {
-      throw_status(status, std::format("cannot mount WinFsp at [{}]",
-                                       m_mountpoint.string())
-                               .c_str());
+      throw_status(status,
+                   std::format("cannot mount WinFsp at [{}]",
+                               FileSystemUtil::path_to_utf8(m_mountpoint))
+                       .c_str());
     }
     m_mounted = true;
 
@@ -568,6 +572,7 @@ class VirtualFileSystem::Impl {
   // hands us - one per handle, see UmFileContextIsUserContext2.
   struct OpenFile {
     std::filesystem::path path;
+    Path key;
 
     // Set once an open to read the file completes, and what its reads - and
     // the paging reads of a mapping or running program made through it - are
@@ -778,9 +783,11 @@ class VirtualFileSystem::Impl {
       return STATUS_NOT_A_DIRECTORY;
     }
     if (!is_directory) {
-      remember(handle.path);
+      // Only successful file opens add names to the mount's pool.
+      handle.key = m_pool.intern(handle.path);
+      remember(handle.key);
       const std::lock_guard<std::mutex> lock(m_open_mutex);
-      ++m_open_counts[handle.path];
+      ++m_open_counts[handle.key];
       handle.counted = true;
     }
     return STATUS_SUCCESS;
@@ -1038,7 +1045,7 @@ class VirtualFileSystem::Impl {
       if (!std::exchange(handle.counted, false)) {
         return;
       }
-      const auto it = m_open_counts.find(handle.path);
+      const auto it = m_open_counts.find(handle.key);
       if (it != m_open_counts.end() && --it->second <= 0) {
         m_open_counts.erase(it);
         last = true;
@@ -1306,7 +1313,7 @@ class VirtualFileSystem::Impl {
   // Records a file something has opened through us, which bounds what an
   // "everything changed" notification has to announce. It only grows while the
   // mount lives (minus what notify() finds deleted).
-  void remember(const std::filesystem::path& path) {
+  void remember(Path path) {
     const std::lock_guard<std::mutex> lock(m_known_mutex);
     m_known.insert(path);
   }
@@ -1367,8 +1374,8 @@ class VirtualFileSystem::Impl {
           m_everything_dirty = false;
           m_pending.clear();
           const std::lock_guard<std::mutex> known_lock(m_known_mutex);
-          for (const std::filesystem::path& path : m_known) {
-            batch.emplace(path, ChangeKind::modified);
+          for (Path path : m_known) {
+            batch.emplace(path.native(), ChangeKind::modified);
           }
         } else {
           batch = std::exchange(m_pending, {});
@@ -1423,7 +1430,8 @@ class VirtualFileSystem::Impl {
 
   [[nodiscard]] bool is_open(const std::filesystem::path& path) {
     const std::lock_guard<std::mutex> lock(m_open_mutex);
-    return m_open_counts.contains(path);
+    const auto key = m_pool.find(path);
+    return key && m_open_counts.contains(*key);
   }
 
   // Holds changes to files that are open until cleanup() lets them out.
@@ -1488,7 +1496,9 @@ class VirtualFileSystem::Impl {
       // Gone from the tree. Forget it, so a path that comes back is re-learned
       // by the open that finds it.
       const std::lock_guard<std::mutex> lock(m_known_mutex);
-      m_known.erase(path);
+      if (const auto key = m_pool.find(path)) {
+        m_known.erase(*key);
+      }
     }
 
     struct Announcement {
@@ -1548,8 +1558,9 @@ class VirtualFileSystem::Impl {
 
   // Files something has opened through us, and so the candidate set for an
   // "everything changed" notification.
+  PathPool m_pool;
   std::mutex m_known_mutex;
-  std::set<std::filesystem::path> m_known;
+  std::unordered_set<Path> m_known;
 
   // Files with a handle open right now, counted because one file can be open
   // several times over. Consulted before every notification and drained by
@@ -1559,7 +1570,7 @@ class VirtualFileSystem::Impl {
   stdexec::inplace_stop_source m_request_stop;
   stdexec::counting_scope m_requests;
   IoContext m_file_io;
-  std::map<std::filesystem::path, int> m_open_counts;
+  std::unordered_map<Path, int> m_open_counts;
 
   // The queue on_tree_changed hands the notifier. m_pending coalesces: a path
   // repeated across diffs is announced once per pass, and m_everything_dirty

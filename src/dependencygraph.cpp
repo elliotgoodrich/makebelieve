@@ -22,26 +22,16 @@ namespace makebelieve {
 
 namespace {
 
-// @a path as printed: UTF-8, with `/` between parts.
-std::string to_text(const std::filesystem::path& path) {
-  const std::u8string text = path.generic_u8string();
-  return {reinterpret_cast<const char*>(text.data()), text.size()};
-}
-
-std::filesystem::path from_text(std::string_view text) {
-  return {std::u8string(reinterpret_cast<const char8_t*>(text.data()),
-                        text.size())};
-}
-
 // @a path as printed, with the root of the source - the empty path - as `.`.
 std::string display(const std::filesystem::path& path) {
-  return path.empty() ? "." : to_text(path);
+  return path.empty() ? "." : FileSystemUtil::path_to_utf8(path);
 }
 
 // The path recorded for what @a text names: normalized, without a trailing
 // separator, and with `.` as the empty path of the source's root.
 std::filesystem::path recorded_path(std::string_view text) {
-  std::filesystem::path path = from_text(text).lexically_normal();
+  std::filesystem::path path =
+      FileSystemUtil::path_from_utf8(text).lexically_normal();
   if (!path.has_filename()) {
     path = path.parent_path();
   }

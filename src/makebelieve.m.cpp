@@ -12,6 +12,7 @@
 #include "realdirectorytree.hpp"
 #include "scopeguard.hpp"
 #include "shellrunner.hpp"
+#include "stringutil.hpp"
 #include "tracer.hpp"
 #include "unmountchannel.hpp"
 #include "virtualfilesystem.hpp"
@@ -258,7 +259,8 @@ int serve(const char* directory_arg,
 
   const std::filesystem::path source = std::filesystem::current_path();
   const std::filesystem::path directory =
-      std::filesystem::absolute(directory_arg).lexically_normal();
+      std::filesystem::absolute(FileSystemUtil::path_from_utf8(directory_arg))
+          .lexically_normal();
 
   // It holds the mount and the cache, whose writes must not reach the source's
   // change notifications, nor be taken for what a build read.
@@ -268,7 +270,8 @@ int serve(const char* directory_arg,
                  "inside the source directory [{}], the one makebelieve was "
                  "started in; serve from somewhere else, such as "
                  "`makebelieve mount ../output`",
-                 directory.string(), source.string());
+                 FileSystemUtil::path_to_utf8(directory),
+                 FileSystemUtil::path_to_utf8(source));
     return 1;
   }
   const std::filesystem::path mountpoint = mountpoint_for(directory);
@@ -358,11 +361,13 @@ int mount(const MountOptions& options) {
       options.unread_timeout.value_or(
           BuildDirectoryTree::k_default_unread_timeout),
       [&options](const Serving& serving, std::optional<std::jthread>&) {
+        const auto directory =
+            FileSystemUtil::path_from_utf8(options.directory);
         std::println(stderr,
                      "makebelieve serving [{}], press Ctrl+C or run "
                      "`makebelieve unmount {}` to stop",
-                     mountpoint_for(options.directory).string(),
-                     options.directory);
+                     FileSystemUtil::path_to_utf8(mountpoint_for(directory)),
+                     FileSystemUtil::path_to_utf8(directory));
 
         // A failed watch is torn down like any other stop, but ends with a
         // failing exit status.
@@ -435,7 +440,7 @@ void report_uncopied(const std::filesystem::path& path,
   }
   try {
     std::println(stderr, "makebelieve: could not copy @/{}: {}",
-                 path.generic_string(), error.message());
+                 FileSystemUtil::path_to_utf8(path), error.message());
   } catch (...) {  // NOLINT(bugprone-empty-catch)
   }
 }
@@ -594,9 +599,12 @@ std::size_t copy_outputs(const std::filesystem::path& from,
 int build(const BuildOptions& options) {
   const std::filesystem::path source = std::filesystem::current_path();
   const std::filesystem::path directory =
-      std::filesystem::absolute(options.directory).lexically_normal();
+      std::filesystem::absolute(
+          FileSystemUtil::path_from_utf8(options.directory))
+          .lexically_normal();
   const std::filesystem::path output =
-      std::filesystem::absolute(options.output).lexically_normal();
+      std::filesystem::absolute(FileSystemUtil::path_from_utf8(options.output))
+          .lexically_normal();
 
   // Copying into the source would change what the builds read, and into the
   // build directory what is served or kept.
@@ -606,7 +614,8 @@ int build(const BuildOptions& options) {
       std::println(stderr,
                    "makebelieve: output directory [{}] must not be, contain "
                    "or be inside the {} [{}]",
-                   output.string(), what, path.string());
+                   FileSystemUtil::path_to_utf8(output), what,
+                   FileSystemUtil::path_to_utf8(path));
       return 1;
     }
   }
@@ -615,7 +624,7 @@ int build(const BuildOptions& options) {
   std::filesystem::create_directories(output);
   if (!std::filesystem::is_empty(output)) {
     std::println(stderr, "makebelieve: output directory [{}] is not empty",
-                 output.string());
+                 FileSystemUtil::path_to_utf8(output));
     return 1;
   }
 
@@ -664,7 +673,7 @@ int build(const BuildOptions& options) {
         if (count != 0) {
           std::println(stderr, "makebelieve: {} {} could not be copied to [{}]",
                        count, count == 1 ? "entry" : "entries",
-                       output.string());
+                       FileSystemUtil::path_to_utf8(output));
           return 1;
         }
         return 0;
@@ -674,12 +683,13 @@ int build(const BuildOptions& options) {
 // Signals the daemon serving from @a directory_arg to shut down and waits for
 // it to go.
 int unmount(const char* directory_arg) {
-  switch (UnmountChannel::request_unmount(mountpoint_for(directory_arg))) {
+  const auto directory = FileSystemUtil::path_from_utf8(directory_arg);
+  switch (UnmountChannel::request_unmount(mountpoint_for(directory))) {
     case UnmountChannel::Result::ok:
       return 0;
     case UnmountChannel::Result::not_mounted:
       std::println(stderr, "makebelieve: nothing is mounted from [{}]",
-                   directory_arg);
+                   FileSystemUtil::path_to_utf8(directory));
       return 1;
   }
   std::unreachable();
@@ -816,8 +826,8 @@ void print_utf8(std::string_view text) {
 // Prints what @a options asks about the builds kept in its directory, which
 // may be being served from at the time.
 int deps(const DepsOptions& options) {
-  const std::vector<BuildCache::Record> records =
-      BuildCache::read_records(cache_directory_for(options.directory));
+  const std::vector<BuildCache::Record> records = BuildCache::read_records(
+      cache_directory_for(FileSystemUtil::path_from_utf8(options.directory)));
   const DependencyGraph graph(records);
   const std::expected<std::string, std::string> printed =
       graph.print(options.paths, options.graph);
@@ -831,9 +841,25 @@ int deps(const DepsOptions& options) {
 
 }  // namespace
 
+#ifdef _WIN32
+int wmain(int argc, wchar_t** wide) {
+#else
 int main(int argc, char** argv) {
+#endif
   raise_open_file_limit();
   try {
+#ifdef _WIN32
+    // The narrow CRT argv has already lost names outside the active code page.
+    std::vector<std::string> arguments;
+    arguments.reserve(argc);
+    std::vector<char*> pointers;
+    for (int i = 0; i < argc; ++i) {
+      pointers.push_back(
+          arguments.emplace_back(makebelieve::StringUtil::to_utf8(wide[i]))
+              .data());
+    }
+    char** argv = pointers.data();
+#endif
     if (argc < 3) {
       return usage(argv[0]);
     }

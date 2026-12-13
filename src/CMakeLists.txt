@@ -45,6 +45,7 @@ add_library(makebelieve_core STATIC
   manifest.cpp
   openedfileutil-${MAKEBELIEVE_PLATFORM}.cpp
   osbuildprocesstracker-${MAKEBELIEVE_PLATFORM}.cpp
+  path.cpp
   processinfo-${MAKEBELIEVE_PLATFORM}.cpp
   processutil-${MAKEBELIEVE_PLATFORM}.cpp
   processutil-common.cpp
@@ -178,6 +179,7 @@ if(BUILD_TESTING)
   makebelieve_add_test(filesystemutil)
   makebelieve_add_test(manifest)
   makebelieve_add_test(osbuildprocesstracker)
+  makebelieve_add_test(path)
   makebelieve_add_test(pathmap)
   makebelieve_add_test(processutil)
   makebelieve_add_test(realdirectorytree)
@@ -222,4 +224,5 @@ if(MAKEBELIEVE_BUILD_BENCHMARKS)
 
   makebelieve_add_benchmark(iocontext)
   makebelieve_add_benchmark(outputread)
+  makebelieve_add_benchmark(path)
 endif()

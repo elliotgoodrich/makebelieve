@@ -17,6 +17,30 @@
 
 namespace {
 
+TEST(FileSystemUtil, PathTextRoundTripsUnicode) {
+  using makebelieve::FileSystemUtil;
+  const auto path = FileSystemUtil::path_from_utf8("資料/café/😀.txt");
+  EXPECT_EQ(path, std::filesystem::path(u8"資料/café/😀.txt"));
+  EXPECT_EQ(FileSystemUtil::path_to_utf8(path), "資料/café/😀.txt");
+  EXPECT_EQ(
+      FileSystemUtil::path_from_utf8(FileSystemUtil::native_path_utf8(path)),
+      path);
+}
+
+TEST(FileSystemUtil, GenericAndNativeSeparators) {
+  using makebelieve::FileSystemUtil;
+#ifdef _WIN32
+  const auto path = FileSystemUtil::path_from_utf8("src\\資料\\file");
+  EXPECT_EQ(FileSystemUtil::path_to_utf8(path), "src/資料/file");
+  EXPECT_EQ(FileSystemUtil::native_path_utf8(path), "src\\資料\\file");
+#else
+  const std::string bytes = "src\\dir/\xff";
+  const auto path = FileSystemUtil::path_from_utf8(bytes);
+  EXPECT_EQ(FileSystemUtil::path_to_utf8(path), bytes);
+  EXPECT_EQ(FileSystemUtil::native_path_utf8(path), bytes);
+#endif
+}
+
 // are_disjoint requires absolute inputs, and what counts as absolute is
 // platform-specific: a POSIX root on Linux, a drive-qualified root on Windows.
 // Anchoring the same relative fragments to a platform root is what lets one set

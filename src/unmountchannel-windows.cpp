@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "unmountchannel.hpp"
 
+#include "filesystemutil.hpp"
 #include "iocontext.hpp"
 #include "scopeguard.hpp"
 
@@ -149,7 +150,7 @@ class UnmountChannel::Impl {
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
       throw std::runtime_error(
           "another makebelieve instance is already serving [" +
-          mountpoint.string() + "]");
+          FileSystemUtil::path_to_utf8(mountpoint) + "]");
     }
     // Not released on a failure below, where the destructor will not run:
     // whoever waits on it would return while the mount that failed to listen
@@ -166,7 +167,7 @@ class UnmountChannel::Impl {
     if (already_exists) {
       throw std::runtime_error(
           "another makebelieve instance is already serving [" +
-          mountpoint.string() + "]");
+          FileSystemUtil::path_to_utf8(mountpoint) + "]");
     }
 
     // The poke is idempotent, so the watch keeps going to the end.

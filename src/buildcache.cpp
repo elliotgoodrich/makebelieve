@@ -207,17 +207,6 @@ class Transaction {
   }
 };
 
-// A path as stored: UTF-8 whatever the platform, with `/` between parts.
-std::string to_text(const std::filesystem::path& path) {
-  const std::u8string text = path.generic_u8string();
-  return {reinterpret_cast<const char*>(text.data()), text.size()};
-}
-
-std::filesystem::path from_text(std::string_view text) {
-  return {std::u8string(reinterpret_cast<const char8_t*>(text.data()),
-                        text.size())};
-}
-
 std::string_view to_text(Manifest::Action action) {
   switch (action) {
     case Manifest::Action::Run:
@@ -298,7 +287,7 @@ std::chrono::file_clock::time_point from_raw_mtime(std::int64_t raw) {
 
 // Opens the database at @a path with @a flags, or throws.
 sqlite3* open_database(const std::filesystem::path& path, int flags) {
-  const std::string name = to_text(path);
+  const std::string name = FileSystemUtil::path_to_utf8(path);
   sqlite3* db = nullptr;
   if (const int code = sqlite3_open_v2(name.c_str(), &db,
                                        flags | SQLITE_OPEN_NOMUTEX, nullptr);
@@ -327,10 +316,11 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
     const std::string path = outputs.text(0);
     by_output.emplace(path, records.size());
     records.push_back(BuildCache::Record{
-        .command = Command{.output = from_text(path),
+        .command = Command{.output = FileSystemUtil::path_from_utf8(path),
                            .action = *action,
                            .text = outputs.text(2),
-                           .directory = from_text(outputs.text(3)),
+                           .directory =
+                               FileSystemUtil::path_from_utf8(outputs.text(3)),
                            .directory_output = outputs.integer(4) != 0},
         .hash = outputs.text(5),
         .mtime = from_raw_mtime(outputs.integer(6)),
@@ -346,12 +336,12 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
     if (it == by_output.end()) {
       continue;
     }
-    records[it->second].entries.push_back(
-        BuildCache::Entry{.path = from_text(entries.text(1)),
-                          .hash = entries.text(2),
-                          .mtime = from_raw_mtime(entries.integer(3)),
-                          .written = from_raw_mtime(entries.integer(4)),
-                          .written_size = entries.integer(5)});
+    records[it->second].entries.push_back(BuildCache::Entry{
+        .path = FileSystemUtil::path_from_utf8(entries.text(1)),
+        .hash = entries.text(2),
+        .mtime = from_raw_mtime(entries.integer(3)),
+        .written = from_raw_mtime(entries.integer(4)),
+        .written_size = entries.integer(5)});
   }
   // In the order paths compare, part by part, so each directory comes before
   // what it holds.
@@ -369,7 +359,7 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
       continue;
     }
     records[it->second].inputs.push_back(BuildCache::Input{
-        .path = from_text(inputs.text(1)),
+        .path = FileSystemUtil::path_from_utf8(inputs.text(1)),
         .kind = static_cast<BuildCache::Input::Kind>(inputs.integer(2)),
         .mtime = inputs.integer(3),
         .size = inputs.integer(4),
@@ -411,7 +401,7 @@ BuildCache::BuildCache(std::filesystem::path directory)
             "build cache [{}] is in use by another makebelieve, which "
             "is serving from it or still stopping; stop that one with "
             "`makebelieve unmount <the directory holding it>` and try again",
-            m_directory.string()));
+            FileSystemUtil::path_to_utf8(m_directory)));
   }
   if (locked != SQLITE_OK) {
     fail(m_lock, locked, "locking the database");
@@ -623,7 +613,7 @@ void BuildCache::record(const Command& command,
                         std::chrono::file_clock::time_point mtime,
                         std::span<const Input> inputs,
                         std::span<const Entry> entries) {
-  const std::string output = to_text(command.output);
+  const std::string output = FileSystemUtil::path_to_utf8(command.output);
   std::vector<std::string> previous;
   try {
     Transaction transaction(m_db);
@@ -635,7 +625,7 @@ void BuildCache::record(const Command& command,
               "directory, directory_output, hash, mtime) VALUES (?, ?, ?, ?, "
               "?, ?, ?)")
         .bind(output, to_text(command.action), command.text,
-              to_text(command.directory),
+              FileSystemUtil::path_to_utf8(command.directory),
               std::int64_t{command.directory_output ? 1 : 0}, hash,
               raw_mtime(mtime))
         .run();
@@ -645,8 +635,9 @@ void BuildCache::record(const Command& command,
                            "?, ?)");
     for (const Entry& entry : entries) {
       insert_entry
-          .bind(output, to_text(entry.path), entry.hash, raw_mtime(entry.mtime),
-                raw_mtime(entry.written), entry.written_size)
+          .bind(output, FileSystemUtil::path_to_utf8(entry.path), entry.hash,
+                raw_mtime(entry.mtime), raw_mtime(entry.written),
+                entry.written_size)
           .run();
     }
     Statement insert(m_db,
@@ -654,7 +645,7 @@ void BuildCache::record(const Command& command,
                      "size, hash) VALUES (?, ?, ?, ?, ?, ?)");
     for (const Input& input : inputs) {
       insert
-          .bind(output, to_text(input.path),
+          .bind(output, FileSystemUtil::path_to_utf8(input.path),
                 static_cast<std::int64_t>(input.kind), input.mtime, input.size,
                 input.hash)
           .run();
@@ -705,7 +696,7 @@ void BuildCache::forget(std::span<const std::filesystem::path> outputs) {
     Statement remove_entries(m_db, "DELETE FROM entries WHERE output = ?");
     Statement remove_output(m_db, "DELETE FROM outputs WHERE path = ?");
     for (const std::filesystem::path& output : outputs) {
-      const std::string path = to_text(output);
+      const std::string path = FileSystemUtil::path_to_utf8(output);
       for (std::string& hash : hashes_of(path)) {
         dropped.insert(std::move(hash));
       }
@@ -733,7 +724,8 @@ void BuildCache::collect_garbage() {
   std::vector<std::filesystem::path> unreferenced;
   for (std::filesystem::directory_iterator it(m_objects, error), end;
        !error && it != end; it.increment(error)) {
-    if (!referenced.contains(to_text(it->path().filename()))) {
+    if (!referenced.contains(
+            FileSystemUtil::path_to_utf8(it->path().filename()))) {
       unreferenced.push_back(it->path());
     }
   }
