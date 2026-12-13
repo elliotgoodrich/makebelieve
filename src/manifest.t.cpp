@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "manifest.hpp"
 
+#include "filesystemutil.hpp"
+
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -26,6 +28,64 @@ struct ExpectedRule {
   std::string_view source = {};
   bool over_outputs = false;
 };
+
+TEST(ManifestPaths, PortableCopyPathsPreserveFilenameCharacters) {
+  const auto manifest = makebelieve::Manifest::parse(
+      "@/out/dir/file = copy data/dir/file\n"
+      "@/out\\dir/other = copy data\\dir/other\n");
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 2U);
+  const auto& first = manifest.rules()[0];
+  const auto& second = manifest.rules()[1];
+  EXPECT_EQ(makebelieve::FileSystemUtil::path_to_utf8(first.output),
+            "out/dir/file");
+  EXPECT_EQ(first.command, "data/dir/file");
+#ifdef _WIN32
+  EXPECT_EQ(makebelieve::FileSystemUtil::path_to_utf8(second.output),
+            "out/dir/other");
+  EXPECT_EQ(second.command, "data/dir/other");
+#else
+  EXPECT_EQ(makebelieve::FileSystemUtil::path_to_utf8(second.output),
+            "out\\dir/other");
+  EXPECT_EQ(second.command, "data\\dir/other");
+#endif
+}
+
+TEST(ManifestUnicode, ParsesCopyAndGeneratedImportPaths) {
+  const auto manifest = makebelieve::Manifest::parse(
+      "@/caf\xc3\xa9.txt = copy sources/\xe6\x9d\xb1.txt\n"
+      "@/\xf0\x9f\x8c\x8d.makebelieve = copy extra.makebelieve\n"
+      "@/caf\xc3\xa9/ = import @/\xf0\x9f\x8c\x8d.makebelieve\n"
+      "    %cwd = sources/\xe6\x9d\xb1/\n");
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 2U);
+  EXPECT_EQ(manifest.rules()[0].output,
+            std::filesystem::path(u"caf\u00e9.txt"));
+  EXPECT_EQ(manifest.rules()[0].command, "sources/\xe6\x9d\xb1.txt");
+  ASSERT_EQ(manifest.imports().size(), 1U);
+  const auto& import = manifest.imports().front();
+  EXPECT_EQ(import.prefix, std::filesystem::path(u"caf\u00e9"));
+  EXPECT_EQ(import.path, std::filesystem::path(u"@/\U0001f30d.makebelieve"));
+  EXPECT_EQ(import.directory, std::filesystem::path(u"sources/\u6771"));
+}
+
+TEST(ManifestUnicode, CarriesNativePathsThroughPatternInstantiation) {
+  const auto manifest = makebelieve::Manifest::parse(
+      "@/caf\xc3\xa9/$name.o = run cc -c \xe6\x9d\xb1/*{name}.cpp -o %out\n");
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 1U);
+  const auto& rule = manifest.rules().front();
+  ASSERT_TRUE(rule.is_pattern());
+  EXPECT_EQ(rule.pattern->directory, std::filesystem::path(u"\u6771"));
+  const auto matched = makebelieve::Manifest::instantiate(
+      rule, "\xe6\x9d\xb1/\xf0\x9f\x8c\x8d.cpp");
+  if (!matched.has_value()) {
+    FAIL() << "Expected the Unicode source to match the pattern";
+  }
+  EXPECT_EQ(matched->output, std::filesystem::path(u"caf\u00e9/\U0001f30d.o"));
+  EXPECT_EQ(matched->command,
+            "cc -c \xe6\x9d\xb1/\xf0\x9f\x8c\x8d.cpp -o %out");
+}
 
 // One parsing case: a manifest, the rules it should yield, the lines it should
 // reject, and an identifier that names the case in the test output.

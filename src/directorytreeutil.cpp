@@ -60,7 +60,8 @@ class MemoryFile final : public OpenedFile {
 };
 
 std::string describe(const std::filesystem::path& path) {
-  return path.empty() ? std::string("<root>") : path.generic_string();
+  return path.empty() ? std::string("<root>")
+                      : FileSystemUtil::path_to_utf8(path);
 }
 
 std::string kind_name(const EntryInfo& info) {
@@ -82,7 +83,7 @@ std::vector<std::string> sorted_names(const std::vector<TreeEntry>& entries) {
   std::vector<std::string> names;
   names.reserve(entries.size());
   for (const TreeEntry& entry : entries) {
-    names.push_back(entry.name.string());
+    names.push_back(FileSystemUtil::path_to_utf8(entry.name));
   }
   std::ranges::sort(names);
   return names;
@@ -145,7 +146,8 @@ std::string diff_at(const DirectoryTree& a,
   }
 
   for (const std::string& name : names_a) {
-    std::string child_diff = diff_at(a, b, path / name);
+    std::string child_diff =
+        diff_at(a, b, path / FileSystemUtil::path_from_utf8(name));
     if (!child_diff.empty()) {
       return child_diff;
     }

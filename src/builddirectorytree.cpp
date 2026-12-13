@@ -9,6 +9,7 @@
 #include "inmemorydirectorytree.hpp"
 #include "manifest.hpp"
 #include "openedfileutil.hpp"
+#include "path.hpp"
 #include "pathmap.hpp"
 #include "processinfo.hpp"
 #include "scopeguard.hpp"
@@ -272,7 +273,7 @@ std::string trace_snapshot() {
 // Appends @a output as a manifest names it, `@/` and all.
 void append_output(std::string& report, const std::filesystem::path& output) {
   report += k_generated_prefix;
-  report += output.generic_string();
+  report += FileSystemUtil::path_to_utf8(output);
 }
 
 // Appends @a command as its manifest line spells it after the `=`.
@@ -495,7 +496,7 @@ LoadedManifest load_manifest(
                         std::vector<std::filesystem::path>& chain,
                         const std::string* given)
       -> std::optional<std::set<std::string, std::less<>>> {
-    const std::string name = file.generic_string();
+    const std::string name = FileSystemUtil::path_to_utf8(file);
     std::expected<std::string, std::error_code> text;
     if (given != nullptr) {
       text = *given;
@@ -533,7 +534,8 @@ LoadedManifest load_manifest(
             source, import.pattern->directory, import.pattern->recursive,
             [&](const std::filesystem::path& path) {
               if (std::optional<Manifest::Import> matched =
-                      Manifest::instantiate(import, path.generic_string())) {
+                      Manifest::instantiate(
+                          import, FileSystemUtil::path_to_utf8(path))) {
                 imports.push_back(std::move(*matched));
               }
             });
@@ -546,7 +548,8 @@ LoadedManifest load_manifest(
           problem(
               std::format("{}:{}: `{}` imports `{}`, which imports it in "
                           "turn, so its outputs would never end",
-                          name, one.line, one.text, one.path.generic_string()));
+                          name, one.line, one.text,
+                          FileSystemUtil::path_to_utf8(one.path)));
           continue;
         }
         Manifest::Context imported{
@@ -559,14 +562,16 @@ LoadedManifest load_manifest(
         }
         chain.push_back(one.path);
         std::optional<std::set<std::string, std::less<>>> used;
-        const std::string imported_name = one.path.generic_string();
+        const std::string imported_name =
+            FileSystemUtil::path_to_utf8(one.path);
         if (!imported_name.starts_with("@/")) {
           used = self(self, one.path, imported, chain, nullptr);
         } else {
           // Its text as just built, else as last loaded - each taken only if
           // it, and everything it imports, loads without a problem, which
           // is otherwise reported as one of its own.
-          const std::filesystem::path output(imported_name.substr(2));
+          const std::filesystem::path output =
+              FileSystemUtil::path_from_utf8(imported_name.substr(2));
           loaded.generated.push_back(LoadedManifest::Generated{
               .prefix = one.prefix, .output = output});
           std::vector<std::string> candidates;
@@ -615,7 +620,7 @@ LoadedManifest load_manifest(
           if (!set.captured && !used->contains(variable)) {
             problem(std::format("{}:{}: `{}` sets `${}`, which `{}` never uses",
                                 name, set.line, one.text, variable,
-                                one.path.generic_string()));
+                                FileSystemUtil::path_to_utf8(one.path)));
           }
         }
       }
@@ -634,8 +639,8 @@ LoadedManifest load_manifest(
   }
 
   for (const Manifest::Error& error : Manifest::link(rules)) {
-    problem(std::format("{}:{}: {}", error.file.generic_string(), error.line,
-                        error.message));
+    problem(std::format("{}:{}: {}", FileSystemUtil::path_to_utf8(error.file),
+                        error.line, error.message));
   }
   if (problems.empty()) {
     loaded.rules = std::move(rules);
@@ -682,14 +687,14 @@ Expansion expand_rules(const DirectoryTree& source,
     if (rule.pattern->over_outputs) {
       continue;  // below, once there are outputs to match
     }
-    for_each_file(
-        source, rule.pattern->directory, rule.pattern->recursive,
-        [&](const std::filesystem::path& path) {
-          if (const std::optional<Manifest::Rule> matched =
-                  Manifest::instantiate(rule, path.generic_string())) {
-            claim(rule, *matched, path);
-          }
-        });
+    for_each_file(source, rule.pattern->directory, rule.pattern->recursive,
+                  [&](const std::filesystem::path& path) {
+                    if (const std::optional<Manifest::Rule> matched =
+                            Manifest::instantiate(
+                                rule, FileSystemUtil::path_to_utf8(path))) {
+                      claim(rule, *matched, path);
+                    }
+                  });
   }
 
   // A pattern over outputs matches every path claimed so far, which may be
@@ -716,8 +721,8 @@ Expansion expand_rules(const DirectoryTree& source,
             })) {
           continue;
         }
-        if (std::optional<Manifest::Rule> matched =
-                Manifest::instantiate(rule, output.generic_string())) {
+        if (std::optional<Manifest::Rule> matched = Manifest::instantiate(
+                rule, FileSystemUtil::path_to_utf8(output))) {
           matches.emplace_back(std::move(*matched), output);
         }
       }
@@ -794,6 +799,9 @@ class BuildDirectoryTree::Impl {
   // runner or a subscriber reading back through us cannot deadlock on it.
   std::mutex m_mutex;
 
+  // Names used by the dependency index and by builds recording their reads.
+  PathPool m_dependency_paths;
+
   // The rules of the manifest as last accepted, and every directory whose list
   // of children decides which files their patterns match. Touched only by the
   // constructor and the source-change callback, so unguarded.
@@ -830,7 +838,7 @@ class BuildDirectoryTree::Impl {
 
     // Outputs opened, looked up or listed through us, mapped to whether they
     // were listed. Tracing sees only the source.
-    std::map<std::filesystem::path, bool> reads;
+    std::unordered_map<Path, bool> reads;
   };
 
   // Builds from claim to completion, in path order for status reports. An
@@ -911,13 +919,14 @@ class BuildDirectoryTree::Impl {
 
   // The inputs each built output last read. Kept so a rebuild can refresh
   // m_dependents when an output's set of inputs changes.
-  std::map<std::filesystem::path, std::vector<Input>> m_dependencies;
+  std::unordered_map<Path, std::vector<Path>> m_dependencies;
 
   // The reverse of m_dependencies: each input's FileSystemUtil::path_key
   // mapped to the outputs that read it, and whether each listed it, matched
-  // against a change to find what to rebuild, or what is beneath a path that
-  // came or went.
-  PathMap<std::map<std::filesystem::path, bool>> m_dependents;
+  // against a change to find what to rebuild. Ordered, so that everything
+  // beneath a path is a run starting at it.
+  using Readers = std::map<Path, bool>;
+  std::map<Path, Readers> m_dependents;
 
   // How many times each output has gone stale through invalidate(), or had
   // its rule removed: a build started at one count describes the output only
@@ -1282,12 +1291,16 @@ class BuildDirectoryTree::Impl {
       return;
     }
     const std::filesystem::path output = path.lexically_normal();
+    if (output.has_root_path()) {
+      return;
+    }
     const std::lock_guard lock(m_mutex);
     const auto active = m_active_builds.find(*reader);
     if (active == m_active_builds.end()) {
       return;
     }
-    bool& was_listed = active->second.reads[as_input(output)];
+    bool& was_listed =
+        active->second.reads[m_dependency_paths.intern(as_input(output))];
     was_listed = was_listed || listed;
     // What it saw of an output that is not yet what it will be.
     if (output != *reader && m_commands.contains(output) &&
@@ -2119,7 +2132,8 @@ class BuildDirectoryTree::Impl {
     const std::lock_guard lock(m_mutex);
     if (const auto active = m_active_builds.find(reader);
         active != m_active_builds.end()) {
-      active->second.reads.try_emplace(as_input(output), false);
+      active->second.reads.try_emplace(
+          m_dependency_paths.intern(as_input(output)), false);
     }
     // It reads the output once up to date, whatever it saw before.
     if (const auto saw = m_saw_out_of_date.find(output);
@@ -2231,9 +2245,10 @@ class BuildDirectoryTree::Impl {
       BuildSender work =
           copies_output
               ? BuildSender(stdexec::write_env(
-                    copy_output(
-                        launch.command.text.substr(k_generated_prefix.size()),
-                        launch.attempt, lane, copied),
+                    copy_output(FileSystemUtil::path_from_utf8(
+                                    std::string_view(launch.command.text)
+                                        .substr(k_generated_prefix.size())),
+                                launch.attempt, lane, copied),
                     stdexec::prop{stdexec::get_start_scheduler,
                                   stdexec::inline_scheduler{}}))
               : m_runner(std::move(launch.command));
@@ -2399,7 +2414,7 @@ class BuildDirectoryTree::Impl {
                               m_attempts[output].invalidations_at_start};
             }
           }
-          update_dependents(output, std::move(result->inputs));
+          update_dependents(output, result->inputs);
         }
       }
       // Outside m_mutex: write_file notifies subscribers, who may read back
@@ -2637,15 +2652,16 @@ class BuildDirectoryTree::Impl {
     append_output(report, output);
     report += " is claimed by more than one rule:\n";
     for (const Claim& claim : claims) {
-      report += std::format("    {}:{}: {}", claim.file.generic_string(),
-                            claim.line, claim.rule);
+      report +=
+          std::format("    {}:{}: {}", FileSystemUtil::path_to_utf8(claim.file),
+                      claim.line, claim.rule);
       const bool matched = !claim.matched.empty();
       const bool above = claim.command.output != output;
       if (matched || above) {
         report += " (";
         if (matched) {
           report += "matching ";
-          report += claim.matched.generic_string();
+          report += FileSystemUtil::path_to_utf8(claim.matched);
         }
         if (above) {
           report += matched ? "; it makes " : "it makes ";
@@ -2692,8 +2708,9 @@ class BuildDirectoryTree::Impl {
     // A copy of an output copies that output; otherwise, every output it read
     // is among its inputs, those it opened through us added already.
     const std::optional<std::filesystem::path> copied =
-        ran.action == Manifest::Action::Copy ? output_named_by(ran.text)
-                                             : std::nullopt;
+        ran.action == Manifest::Action::Copy
+            ? output_named_by(FileSystemUtil::path_from_utf8(ran.text))
+            : std::nullopt;
     for (const Input& input : result.error().inputs) {
       if (const std::optional<std::filesystem::path> named =
               output_named_by(input.path);
@@ -2950,14 +2967,15 @@ class BuildDirectoryTree::Impl {
   // the path.
   static std::optional<std::filesystem::path> output_named_by(
       const std::filesystem::path& input) {
-    const std::string text = input.generic_string();
+    const std::string text = FileSystemUtil::path_to_utf8(input);
     if (text == "@") {
       return std::filesystem::path();
     }
     if (!text.starts_with(k_generated_prefix)) {
       return std::nullopt;
     }
-    return std::filesystem::path(text.substr(k_generated_prefix.size()));
+    return FileSystemUtil::path_from_utf8(
+        text.substr(k_generated_prefix.size()));
   }
 
   // The hash of what is served at the output path @a path - an output, or a
@@ -3370,7 +3388,7 @@ class BuildDirectoryTree::Impl {
         for (const BuildCache::Input& input : record.inputs) {
           inputs.emplace_back(input.path, stamps_listing(input));
         }
-        update_dependents(output, std::move(inputs));
+        update_dependents(output, inputs);
       }
     }
     if (!final) {
@@ -3406,24 +3424,45 @@ class BuildDirectoryTree::Impl {
   // from its previous inputs' dependent sets and adds it to the new ones.
   // @pre m_mutex is held.
   void update_dependents(const std::filesystem::path& output,
-                         std::vector<Input> inputs) {
-    const auto previous = m_dependencies.find(output);
+                         const std::vector<Input>& inputs) {
+    const std::optional<Path> reader =
+        inputs.empty() ? m_dependency_paths.find(output)
+                       : std::optional(m_dependency_paths.intern(output));
+    if (!reader.has_value()) {
+      return;
+    }
+    const auto previous = m_dependencies.find(*reader);
     if (previous != m_dependencies.end()) {
-      for (const Input& input : previous->second) {
-        const auto it = m_dependents.find(FileSystemUtil::path_key(input.path));
+      for (const Path key : previous->second) {
+        const auto it = m_dependents.find(key);
         if (it != m_dependents.end()) {
-          it->second.erase(output);
+          it->second.erase(*reader);
           if (it->second.empty()) {
             m_dependents.erase(it);
           }
         }
       }
+      m_dependencies.erase(previous);
     }
+    std::vector<Path> keys;
+    keys.reserve(inputs.size());
     for (const Input& input : inputs) {
-      bool& listed = m_dependents[FileSystemUtil::path_key(input.path)][output];
-      listed = listed || input.listed;
+      if (input.path.has_root_path()) {
+        continue;
+      }
+      const Path key =
+          m_dependency_paths.intern(FileSystemUtil::path_key(input.path));
+      auto [read, inserted] =
+          m_dependents[key].try_emplace(*reader, input.listed);
+      if (inserted) {
+        keys.push_back(key);
+      } else {
+        read->second = read->second || input.listed;
+      }
     }
-    m_dependencies.insert_or_assign(output, std::move(inputs));
+    if (!keys.empty()) {
+      m_dependencies.emplace(*reader, std::move(keys));
+    }
   }
 
   // Adds to @a into every output that depends on what is at @a path: on its
@@ -3433,12 +3472,33 @@ class BuildDirectoryTree::Impl {
   void add_dependents(std::vector<std::filesystem::path>& into,
                       const std::filesystem::path& path,
                       bool entries_only) const {
-    if (const auto readers = m_dependents.find(FileSystemUtil::path_key(path));
+    const auto key = m_dependency_paths.find(FileSystemUtil::path_key(path));
+    if (!key.has_value()) {
+      return;
+    }
+    if (const auto readers = m_dependents.find(*key);
         readers != m_dependents.end()) {
       for (const auto& [reader, listed] : readers->second) {
         if (listed || !entries_only) {
-          into.push_back(reader);
+          into.push_back(reader.native());
         }
+      }
+    }
+  }
+
+  // Adds readers of @a path or anything beneath it. The pool also contains
+  // ancestors of indexed inputs, so a miss excludes the whole subtree.
+  // @pre m_mutex is held.
+  void add_subtree_dependents(std::vector<std::filesystem::path>& into,
+                              const std::filesystem::path& path) const {
+    const auto key = m_dependency_paths.find(FileSystemUtil::path_key(path));
+    if (!key.has_value()) {
+      return;
+    }
+    for (auto it = m_dependents.lower_bound(*key);
+         it != m_dependents.end() && it->first.is_within(*key); ++it) {
+      for (const auto& [reader, listed] : it->second) {
+        into.push_back(reader.native());
       }
     }
   }
@@ -3455,12 +3515,7 @@ class BuildDirectoryTree::Impl {
       add_dependents(into, path, true);
     }
     for (const std::filesystem::path& path : diff.changed_subtrees) {
-      for (const auto& [input, readers] :
-           m_dependents.subtree(FileSystemUtil::path_key(path))) {
-        for (const auto& [reader, listed] : readers) {
-          into.push_back(reader);
-        }
-      }
+      add_subtree_dependents(into, path);
     }
   }
 
@@ -3481,7 +3536,7 @@ class BuildDirectoryTree::Impl {
     if (const auto active = m_active_builds.find(output);
         active != m_active_builds.end()) {
       for (const auto& [path, listed] : active->second.reads) {
-        inputs.emplace_back(path, listed);
+        inputs.emplace_back(path.native(), listed);
       }
       merge_inputs(inputs);
     }
@@ -3763,7 +3818,6 @@ class BuildDirectoryTree::Impl {
             m_attempts.erase(output);
           }
           update_dependents(output, {});
-          m_dependencies.erase(output);
         }
         // Unbuilt as what it is now.
         for (const std::filesystem::path& output : reshaped) {
@@ -4036,9 +4090,7 @@ class BuildDirectoryTree::Impl {
         if (command->second.directory_output) {
           // Whatever read anything inside it, as what changes there is not
           // known until it is built.
-          DirectoryTreeDiff inside;
-          inside.changed_subtrees.insert(as_input(output));
-          add_affected(outputs, inside);
+          add_subtree_dependents(outputs, as_input(output));
         } else {
           add_dependents(outputs, as_input(output), false);
         }

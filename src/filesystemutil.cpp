@@ -24,6 +24,33 @@
 
 namespace makebelieve {
 
+std::filesystem::path FileSystemUtil::path_from_utf8(std::string_view text) {
+#ifdef _WIN32
+  return {std::u8string(text.begin(), text.end())};
+#else
+  return {text};
+#endif
+}
+
+std::string FileSystemUtil::path_to_utf8(const std::filesystem::path& path) {
+#ifdef _WIN32
+  const std::u8string text = path.generic_u8string();
+  return {reinterpret_cast<const char*>(text.data()), text.size()};
+#else
+  return path.generic_string();
+#endif
+}
+
+std::string FileSystemUtil::native_path_utf8(
+    const std::filesystem::path& path) {
+#ifdef _WIN32
+  const std::u8string text = path.u8string();
+  return {reinterpret_cast<const char*>(text.data()), text.size()};
+#else
+  return path.native();
+#endif
+}
+
 bool FileSystemUtil::are_disjoint(std::filesystem::path a,
                                   std::filesystem::path b) {
   assert(a.is_absolute());

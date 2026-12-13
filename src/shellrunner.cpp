@@ -121,7 +121,8 @@ std::expected<std::filesystem::path, std::error_code> make_temp_directory(
 // containing spaces survive the shell.
 std::string substitute_out(std::string_view command,
                            const std::filesystem::path& out_path) {
-  const std::string replacement = "\"" + out_path.string() + "\"";
+  const std::string replacement =
+      "\"" + FileSystemUtil::native_path_utf8(out_path) + "\"";
   std::string result;
   std::size_t pos = 0;
   while (true) {
@@ -142,9 +143,9 @@ std::string substitute_out(std::string_view command,
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): named by the comment
 std::filesystem::path in_mount(const std::filesystem::path& directory,
                                const std::filesystem::path& mountpoint) {
-  const std::string text = directory.generic_string();
+  const std::string text = FileSystemUtil::path_to_utf8(directory);
   if (text == "@" || text.starts_with(k_generated_prefix)) {
-    return mountpoint / std::filesystem::path(text.substr(
+    return mountpoint / FileSystemUtil::path_from_utf8(text.substr(
                             std::min(text.size(), k_generated_prefix.size())));
   }
   return directory;
@@ -157,9 +158,8 @@ std::filesystem::path in_mount(const std::filesystem::path& directory,
 std::string expand_generated(std::string_view command,
                              const std::filesystem::path& mountpoint) {
   // Without a trailing separator.
-  const std::string root =
-      (mountpoint.has_filename() ? mountpoint : mountpoint.parent_path())
-          .string();
+  const std::string root = FileSystemUtil::native_path_utf8(
+      mountpoint.has_filename() ? mountpoint : mountpoint.parent_path());
   std::string result;
   char quote = 0;
   std::size_t pos = 0;
@@ -307,7 +307,8 @@ std::string directory_key(const std::filesystem::path& output) {
   constexpr std::uint64_t k_offset = 0xcbf29ce484222325ULL;
   constexpr std::uint64_t k_prime = 0x100000001b3ULL;
   std::uint64_t hash = k_offset;
-  for (const char c : FileSystemUtil::path_key(output).generic_string()) {
+  for (const char c :
+       FileSystemUtil::path_to_utf8(FileSystemUtil::path_key(output))) {
     hash = (hash ^ static_cast<unsigned char>(c)) * k_prime;
   }
   return std::format("{:016x}", hash);
@@ -377,7 +378,8 @@ exec::task<BuildResult> detail::run_shell_command(
   // unavailable. The parser has already held the path to one inside the
   // working directory.
   if (command.action == Manifest::Action::Copy) {
-    const std::filesystem::path source = command.text;
+    const std::filesystem::path source =
+        FileSystemUtil::path_from_utf8(command.text);
     // The reader sees the output, so the source's own error - that it does
     // not exist, say - would read as being about the output. The source is
     // still its input, so creating or fixing it retries the copy: a tracer
@@ -387,7 +389,8 @@ exec::task<BuildResult> detail::run_shell_command(
       co_return std::unexpected(BuildFailure(
           make_error_code(BuildError::copy_source_unreadable), {source},
           with_reason(
-              {}, "cannot copy [" + source.generic_string() + "]: " +
+              {}, "cannot copy [" + FileSystemUtil::path_to_utf8(source) +
+                      "]: " +
                       explain(error, working_directory / source).message())));
     }
     discard_kept.dismiss();
