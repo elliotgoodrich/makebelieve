@@ -796,10 +796,21 @@ class BuildDirectoryTree::Impl {
   // marks it stale again.
   std::set<std::filesystem::path> m_stale;
 
-  // Outputs whose build has started and is awaiting completion, so a second
-  // open or a coincident input change does not launch it again. An output
-  // both in flight and stale changed after its build started.
-  std::set<std::filesystem::path> m_in_flight;
+  struct ActiveBuild {
+    // The command as it was when claimed, even if its rule changes mid-build.
+    Command command;
+
+    // Set when the coordinator starts the command.
+    bool running = false;
+
+    // Outputs opened, looked up or listed through us, mapped to whether they
+    // were listed. Tracing sees only the source.
+    std::map<std::filesystem::path, bool> reads;
+  };
+
+  // Builds from claim to completion, in path order for status reports. An
+  // output both active and stale changed after its build was claimed.
+  std::map<std::filesystem::path, ActiveBuild> m_active_builds;
 
   // Each output's build attempts, as the coordinator knows them: the one
   // under way or last run, and the next, created by an open that arrived
@@ -826,14 +837,6 @@ class BuildDirectoryTree::Impl {
     unsigned waiters = 0;
   };
   std::map<std::filesystem::path, Attempts> m_attempts;
-
-  // The outputs each build under way has opened, or looked up or listed,
-  // through us, by the output it builds, each with whether it was listed,
-  // added to its inputs when it finishes. Tracing sees only the source, so
-  // not these.
-  std::unordered_map<std::filesystem::path,
-                     std::map<std::filesystem::path, bool>>
-      m_reads;
 
   // The builds under way, or finished since, that looked up each output
   // through the mount while it was unbuilt, out of date or building: they saw
@@ -945,14 +948,6 @@ class BuildDirectoryTree::Impl {
   // rather than building again. Cleared by invalidate(), which every such
   // change goes through, and with m_failures.
   std::set<std::filesystem::path> m_standing_failures;
-
-  // The builds under way that have started running, rather than waiting
-  // their turn: a subset of m_in_flight.
-  std::set<std::filesystem::path> m_running;
-
-  // The command each build under way runs, as it was when claimed - which a
-  // change to its rule mid-build does not change.
-  std::map<std::filesystem::path, Command> m_claimed;
 
   // Every declared `status` output, kept in step with m_commands.
   std::vector<std::filesystem::path> m_status_outputs;
@@ -1252,7 +1247,7 @@ class BuildDirectoryTree::Impl {
     {
       // Nothing to resolve while no build is under way.
       const std::lock_guard lock(m_mutex);
-      if (m_reads.empty()) {
+      if (m_active_builds.empty()) {
         return;
       }
     }
@@ -1264,15 +1259,15 @@ class BuildDirectoryTree::Impl {
     }
     const std::filesystem::path output = path.lexically_normal();
     const std::lock_guard lock(m_mutex);
-    const auto reads = m_reads.find(*reader);
-    if (reads == m_reads.end()) {
+    const auto active = m_active_builds.find(*reader);
+    if (active == m_active_builds.end()) {
       return;
     }
-    bool& was_listed = reads->second[as_input(output)];
+    bool& was_listed = active->second.reads[as_input(output)];
     was_listed = was_listed || listed;
     // What it saw of an output that is not yet what it will be.
     if (output != *reader && m_commands.contains(output) &&
-        (m_stale.contains(output) || m_in_flight.contains(output))) {
+        (m_stale.contains(output) || m_active_builds.contains(output))) {
       m_saw_out_of_date[output].insert(*reader);
     }
   }
@@ -1295,25 +1290,25 @@ class BuildDirectoryTree::Impl {
     for (const auto& [output, claims] : m_conflicts) {
       append_conflict(report, output, claims);
     }
-    for (const auto& [output, claimed] : m_claimed) {
+    for (const auto& [output, build] : m_active_builds) {
       // One whose rule went, or became a report's, mid-build is no longer the
       // report's concern.
       const auto rule = m_commands.find(output);
-      if (Manifest::is_report(claimed.action) || rule == m_commands.end() ||
+      if (Manifest::is_report(build.command.action) ||
+          rule == m_commands.end() ||
           Manifest::is_report(rule->second.action)) {
         continue;
       }
       append_output(report, output);
-      report +=
-          m_running.contains(output) ? " building: " : " waiting to build: ";
-      append_command(report, claimed);
+      report += build.running ? " building: " : " waiting to build: ";
+      append_command(report, build.command);
       if (m_failures.contains(output)) {
         report += " (its last build failed)";
       }
       report += '\n';
     }
     for (const auto& [output, failure] : m_failures) {
-      if (!m_in_flight.contains(output)) {
+      if (!m_active_builds.contains(output)) {
         append_failure(report, output, failure,
                        failure.failed_input.has_value() &&
                            is_failing(*failure.failed_input));
@@ -1847,12 +1842,12 @@ class BuildDirectoryTree::Impl {
       // A trace is out of date the moment anything else happens, so each open
       // takes a fresh one.
       if (command->second.action == Manifest::Action::Tracing &&
-          !m_in_flight.contains(output)) {
+          !m_active_builds.contains(output)) {
         m_stale.insert(output);
       }
 
       Attempts& attempts = m_attempts[output];
-      if (m_in_flight.contains(output)) {
+      if (m_active_builds.contains(output)) {
         if (!m_stale.contains(output)) {
           target = attempts.current;
         } else {
@@ -1972,7 +1967,7 @@ class BuildDirectoryTree::Impl {
     const auto command = m_commands.find(output);
     return command != m_commands.end() &&
            command->second.action != Manifest::Action::Status &&
-           (m_stale.contains(output) || m_in_flight.contains(output));
+           (m_stale.contains(output) || m_active_builds.contains(output));
   }
 
   // Brings each of @a outputs up to date in turn, as an open of it for
@@ -2007,7 +2002,7 @@ class BuildDirectoryTree::Impl {
   [[nodiscard]] bool passed_over_locked(
       const std::filesystem::path& output) const {
     return m_generated_outputs.contains(output) &&
-           m_failures.contains(output) && !m_in_flight.contains(output);
+           m_failures.contains(output) && !m_active_builds.contains(output);
   }
 
   // Whether every declared output but a report is treated as opened: with
@@ -2098,8 +2093,9 @@ class BuildDirectoryTree::Impl {
   void record_read(const std::filesystem::path& reader,
                    const std::filesystem::path& output) {
     const std::lock_guard lock(m_mutex);
-    if (const auto reads = m_reads.find(reader); reads != m_reads.end()) {
-      reads->second.try_emplace(as_input(output), false);
+    if (const auto active = m_active_builds.find(reader);
+        active != m_active_builds.end()) {
+      active->second.reads.try_emplace(as_input(output), false);
     }
     // It reads the output once up to date, whatever it saw before.
     if (const auto saw = m_saw_out_of_date.find(output);
@@ -2110,7 +2106,7 @@ class BuildDirectoryTree::Impl {
 
   // Marks @a output as building - as the attempt an open is already waiting
   // on, if one is - and returns what launch_build needs to start it.
-  // @pre m_mutex is held; @a output is declared, stale and not in flight.
+  // @pre m_mutex is held; @a output is declared, stale and idle.
   Launch claim_build(const std::filesystem::path& output) {
     Attempts& attempts = m_attempts[output];
     BuildCoordinator::AttemptPtr attempt =
@@ -2120,12 +2116,10 @@ class BuildDirectoryTree::Impl {
     attempts.abandoned = false;
     attempts.invalidations_at_start = m_invalidations[output];
     m_stale.erase(output);
-    m_in_flight.insert(output);
-    m_claimed.insert_or_assign(output, m_commands.at(output));
-    m_reads.try_emplace(output);
-    Launch launch{.output = output,
-                  .attempt = std::move(attempt),
-                  .command = m_commands.at(output)};
+    const Command& command = m_commands.at(output);
+    m_active_builds.try_emplace(output, ActiveBuild{.command = command});
+    Launch launch{
+        .output = output, .attempt = std::move(attempt), .command = command};
     // A `tracing` output is left out of the trace, whose snapshot would
     // otherwise always hold its own unfinished build, and so is a `status`
     // output, which is no build either.
@@ -2143,7 +2137,7 @@ class BuildDirectoryTree::Impl {
     std::optional<Launch> launch;
     {
       const std::lock_guard lock(m_mutex);
-      if (!m_stale.contains(output) || m_in_flight.contains(output) ||
+      if (!m_stale.contains(output) || m_active_builds.contains(output) ||
           !m_commands.contains(output)) {
         return;
       }
@@ -2225,8 +2219,9 @@ class BuildDirectoryTree::Impl {
           stdexec::let_value([this, output, work = std::move(work)]() mutable {
             {
               const std::lock_guard lock(m_mutex);
-              if (m_in_flight.contains(output)) {
-                m_running.insert(output);
+              if (const auto active = m_active_builds.find(output);
+                  active != m_active_builds.end()) {
+                active->second.running = true;
               }
             }
             status_changed();
@@ -2431,10 +2426,7 @@ class BuildDirectoryTree::Impl {
           saw_before.assign(saw.mapped().begin(), saw.mapped().end());
         }
       }
-      m_in_flight.erase(output);
-      m_running.erase(output);
-      m_claimed.erase(output);
-      m_reads.erase(output);
+      m_active_builds.erase(output);
       const auto attempts = m_attempts.find(output);
       const bool waited_on =
           attempts != m_attempts.end() && attempts->second.next != nullptr;
@@ -3494,11 +3486,12 @@ class BuildDirectoryTree::Impl {
   // Adds to @a inputs, those @a output's build read, the outputs it opened,
   // looked up or listed through us, which tracing does not see - whether it
   // built or failed. @pre m_mutex is held, and the build's reads are still
-  // in m_reads.
+  // in m_active_builds.
   void add_reads(const std::filesystem::path& output,
                  std::vector<Input>& inputs) const {
-    if (const auto reads = m_reads.find(output); reads != m_reads.end()) {
-      for (const auto& [path, listed] : reads->second) {
+    if (const auto active = m_active_builds.find(output);
+        active != m_active_builds.end()) {
+      for (const auto& [path, listed] : active->second.reads) {
         inputs.emplace_back(path, listed);
       }
       merge_inputs(inputs);
@@ -3587,7 +3580,7 @@ class BuildDirectoryTree::Impl {
     {
       const std::lock_guard lock(m_mutex);
       if (!m_commands.contains(output) || m_stale.contains(output) ||
-          m_in_flight.contains(output) || m_failures.contains(output)) {
+          m_active_builds.contains(output) || m_failures.contains(output)) {
         return std::nullopt;
       }
     }
@@ -3786,7 +3779,7 @@ class BuildDirectoryTree::Impl {
           ++m_invalidations[output];
           // A build under way keeps its attempts until it finishes, which
           // settles whatever waits on them.
-          if (!m_in_flight.contains(output)) {
+          if (!m_active_builds.contains(output)) {
             m_attempts.erase(output);
           }
           update_dependents(output, {});
@@ -4047,8 +4040,8 @@ class BuildDirectoryTree::Impl {
         m_stale.insert(output);
         m_standing_failures.erase(output);
         ++m_invalidations[output];
-        const bool abandons =
-            m_in_flight.contains(output) && abandon_locked(output, abandoned);
+        const bool abandons = m_active_builds.contains(output) &&
+                              abandon_locked(output, abandoned);
         if (abandons || !rebuilds_unasked(output)) {
           // Even one whose build goes on: it may fail, and publish nothing. Not
           // one left unread too long, as its readers were told it changed
@@ -4056,7 +4049,7 @@ class BuildDirectoryTree::Impl {
           if (m_materialized.contains(output) && !unread_too_long(output)) {
             touched.push_back(output);
           }
-        } else if (!m_in_flight.contains(output)) {
+        } else if (!m_active_builds.contains(output)) {
           // One in flight re-runs as it finishes, as it is stale.
           unasked.push_back(output);
         }
