@@ -43,6 +43,13 @@ class Manifest {
     Status,
   };
 
+  /// The spelling of @a action used in manifests, reports and the build cache.
+  [[nodiscard]] static std::string_view action_name(Action action);
+
+  /// The action named by @a name, or nullopt for an unknown name.
+  [[nodiscard]] static std::optional<Action> parse_action(
+      std::string_view name);
+
   /// Whether @a action is one whose output reports on makebelieve itself -
   /// `Tracing` or `Status` - rather than being built: it takes no argument,
   /// cannot have captures, and is served by the tree itself.

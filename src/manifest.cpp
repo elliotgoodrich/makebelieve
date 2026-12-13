@@ -4,6 +4,7 @@
 #include "filesystemutil.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -73,25 +74,14 @@ std::string_view first_word(std::string_view text) {
   return text.substr(0, end);
 }
 
-// The action @a word names, or nullopt when it names none.
-std::optional<Manifest::Action> to_action(std::string_view word) {
-  if (word == "run") {
-    return Manifest::Action::Run;
-  }
-  if (word == "capture") {
-    return Manifest::Action::Capture;
-  }
-  if (word == "copy") {
-    return Manifest::Action::Copy;
-  }
-  if (word == "tracing") {
-    return Manifest::Action::Tracing;
-  }
-  if (word == "status") {
-    return Manifest::Action::Status;
-  }
-  return std::nullopt;
-}
+constexpr auto k_actions =
+    std::to_array<std::pair<Manifest::Action, std::string_view>>({
+        {Manifest::Action::Run, "run"},
+        {Manifest::Action::Capture, "capture"},
+        {Manifest::Action::Copy, "copy"},
+        {Manifest::Action::Tracing, "tracing"},
+        {Manifest::Action::Status, "status"},
+    });
 
 // What @a action takes after its name, for the messages that reject a line.
 std::string_view argument_of(Manifest::Action action) {
@@ -719,6 +709,24 @@ void expand_body(Expanded& into,
 
 }  // namespace
 
+std::string_view Manifest::action_name(Action action) {
+  for (const auto& [value, name] : k_actions) {
+    if (value == action) {
+      return name;
+    }
+  }
+  return "unknown";
+}
+
+std::optional<Manifest::Action> Manifest::parse_action(std::string_view name) {
+  for (const auto& [action, spelling] : k_actions) {
+    if (spelling == name) {
+      return action;
+    }
+  }
+  return std::nullopt;
+}
+
 std::string Manifest::Template::fill(
     std::span<const std::string> values) const {
   std::string text = literals.front();
@@ -974,7 +982,7 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
                         left));
         continue;
       }
-      const std::optional<Manifest::Action> action = to_action(word);
+      const std::optional<Manifest::Action> action = parse_action(word);
       if (!action.has_value() || Manifest::is_report(*action)) {
         reject(
             std::format("rule `{}` must be assigned `run <command>`, "
@@ -1110,7 +1118,7 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
       }
       action = rule->action;
     } else {
-      action = to_action(word);
+      action = parse_action(word);
       argument = trim(value.substr(word.size()));
     }
     if (!action.has_value()) {

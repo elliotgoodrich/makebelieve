@@ -207,37 +207,6 @@ class Transaction {
   }
 };
 
-std::string_view to_text(Manifest::Action action) {
-  switch (action) {
-    case Manifest::Action::Run:
-      return "run";
-    case Manifest::Action::Capture:
-      return "capture";
-    case Manifest::Action::Copy:
-      return "copy";
-    case Manifest::Action::Tracing:
-      return "tracing";
-    case Manifest::Action::Status:
-      return "status";
-  }
-  return "unknown";
-}
-
-std::optional<Manifest::Action> action_from_text(std::string_view text) {
-  for (const Manifest::Action action : {
-           Manifest::Action::Run,
-           Manifest::Action::Capture,
-           Manifest::Action::Copy,
-           Manifest::Action::Tracing,
-           Manifest::Action::Status,
-       }) {
-    if (to_text(action) == text) {
-      return action;
-    }
-  }
-  return std::nullopt;
-}
-
 // How much of a file BuildCache::hash reads at a time.
 constexpr std::size_t k_hash_piece_bytes = std::size_t{1} << 20;
 
@@ -309,7 +278,7 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
                     "directory_output, hash, mtime FROM outputs");
   while (outputs.step()) {
     const std::optional<Manifest::Action> action =
-        action_from_text(outputs.text(1));
+        Manifest::parse_action(outputs.text(1));
     if (!action.has_value()) {
       continue;  // nothing this version wrote, so nothing it can rebuild from
     }
@@ -624,7 +593,7 @@ void BuildCache::record(const Command& command,
               "INSERT OR REPLACE INTO outputs(path, action, command, "
               "directory, directory_output, hash, mtime) VALUES (?, ?, ?, ?, "
               "?, ?, ?)")
-        .bind(output, to_text(command.action), command.text,
+        .bind(output, Manifest::action_name(command.action), command.text,
               FileSystemUtil::path_to_utf8(command.directory),
               std::int64_t{command.directory_output ? 1 : 0}, hash,
               raw_mtime(mtime))
