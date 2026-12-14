@@ -207,7 +207,15 @@ bool write_whole_file(const char* path, std::string_view data) {
   }
   ::close(handoff_sock);
 
-  ::chdir(cwd.c_str());
+  // Run from anywhere else, the command would see the directory beneath the
+  // mount and its reads would go untraced. The handoff socket is closed, so
+  // this is reported as fail_child() does, without telling the parent.
+  if (::chdir(cwd.c_str()) != 0) {
+    std::fprintf(stderr,
+                 "fuse_tracing_experiment: tracer setup failed at chdir: %s\n",
+                 std::strerror(errno));
+    _exit(125);
+  }
   ::execvp(argv[0], argv.data());
   _exit(127);  // execve failed
 }
@@ -548,7 +556,10 @@ std::optional<std::pair<int, std::vector<std::filesystem::path>>> run_traced(
   // its chdir()) - only from this point on is anything actually reading
   // the mount and able to reply.
   const char ack = 1;
-  ::write(parent_socket.get(), &ack, 1);
+  // Unchecked, as a failed write is seen by the child: the socket closes
+  // below, so its read of the ack fails and it exits, which waitpid reports.
+  const ssize_t written = ::write(parent_socket.get(), &ack, 1);
+  static_cast<void>(written);
   parent_socket.reset();
 
   int status = 0;

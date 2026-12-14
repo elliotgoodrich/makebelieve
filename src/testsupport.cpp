@@ -167,22 +167,22 @@ class HoldingTree::State {
       // nothing queued, and leaves completing to the block below.
       m_on_stop.emplace(stdexec::get_stop_token(stdexec::get_env(m_receiver)),
                         OnStop{this});
-      bool stopped = false;
-      bool released = false;
+      bool was_stopped = false;
+      bool was_released = false;
       {
         const std::lock_guard lock(m_state->mutex);
         ++m_state->held;
-        stopped = m_stopped_early;
-        released = m_state->released;
-        if (!stopped && !released) {
+        was_stopped = m_stopped_early;
+        was_released = m_state->released;
+        if (!was_stopped && !was_released) {
           m_state->waiting.push_back(this);
           m_queued = true;
         }
       }
       m_state->changed.notify_all();
-      if (stopped) {
+      if (was_stopped) {
         m_state->complete_stopped(this);
-      } else if (released) {
+      } else if (was_released) {
         finish(true);
       }
     }
@@ -362,19 +362,19 @@ class DeferredRunner::State {
       // Its own copy, as once queued this build may be completed and destroyed
       // by another thread before the notification below.
       const std::shared_ptr<State> state = m_state;
-      bool stopped = false;
+      bool was_stopped = false;
       {
         const std::lock_guard lock(state->mutex);
         ++state->runs;
-        stopped = m_stopped_early;
-        if (stopped) {
+        was_stopped = m_stopped_early;
+        if (was_stopped) {
           ++state->stopped;
         } else {
           state->pending.push_back(this);
         }
       }
       state->started.notify_all();
-      if (stopped) {
+      if (was_stopped) {
         complete_stopped();
       }
     }

@@ -140,6 +140,8 @@ if(MAKEBELIEVE_BUILD_BENCHMARKS)
     MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
 endif()
 
+set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
+
 add_compile_options(
   $<$<CXX_COMPILER_ID:MSVC>:/W4>
   $<$<CXX_COMPILER_ID:MSVC>:/utf-8>

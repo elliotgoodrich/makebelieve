@@ -134,7 +134,10 @@ void fire_dummy_write() {
   const int fd = ::open(g_mount_file.c_str(), O_WRONLY);
   if (fd >= 0) {
     constexpr char kDummyByte = '\0';
-    ::write(fd, &kDummyByte, sizeof(kDummyByte));
+    // Unchecked, as the write is best effort: a failed one only means this
+    // change goes unnoticed, and there is nothing to do about that here.
+    const ssize_t written = ::write(fd, &kDummyByte, sizeof(kDummyByte));
+    static_cast<void>(written);
     ::close(fd);
   }
   // Close the trust window before allowing schedule_dummy_write to open a

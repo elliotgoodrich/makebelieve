@@ -498,14 +498,17 @@ TEST_F(BuildCacheTest, HashesADirectoryByItsEntriesAlone) {
                      .info = FileInfo{.size = size,
                                       .mtime = std::chrono::file_clock::now()}};
   };
-  const auto directory = [](const char* name) {
+  const auto directory_entry = [](const char* name) {
     return TreeEntry{.name = name, .info = DirectoryInfo{}};
   };
-  const std::vector<TreeEntry> entries = {file("a.txt", 1), directory("sub")};
-  const std::vector<TreeEntry> reordered = {directory("sub"),
+  const std::vector<TreeEntry> entries = {file("a.txt", 1),
+                                          directory_entry("sub")};
+  const std::vector<TreeEntry> reordered = {directory_entry("sub"),
                                             file("a.txt", 999)};
-  const std::vector<TreeEntry> retyped = {directory("a.txt"), directory("sub")};
-  const std::vector<TreeEntry> renamed = {file("b.txt", 1), directory("sub")};
+  const std::vector<TreeEntry> retyped = {directory_entry("a.txt"),
+                                          directory_entry("sub")};
+  const std::vector<TreeEntry> renamed = {file("b.txt", 1),
+                                          directory_entry("sub")};
 
   EXPECT_EQ(BuildCache::hash_entries(entries),
             BuildCache::hash_entries(reordered));
