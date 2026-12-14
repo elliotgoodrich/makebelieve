@@ -785,8 +785,12 @@ class FailingReadTree : public makebelieve::ForwardingTree {
         ForwardingTree::open(path, context),
         [error = m_error](const makebelieve::OpenedFile&, makebelieve::Offset,
                           std::size_t) -> makebelieve::ReadSender {
-          return stdexec::just(std::expected<std::string, std::error_code>(
-              std::unexpected(error)));
+          return stdexec::just(error) |
+                 stdexec::then(
+                     [](std::error_code failed)
+                         -> std::expected<std::string, std::error_code> {
+                       return std::unexpected(failed);
+                     });
         });
   }
 };

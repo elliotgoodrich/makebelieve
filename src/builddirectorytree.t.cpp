@@ -995,9 +995,9 @@ TEST_F(BuildDirectoryTreeTest, AChangeWhileAnOpenWaitsAbandonsItsBuild) {
   source.write_file("input.txt", "v1");
   write_manifest("@/output.txt = run build %out\n");
 
-  exec::static_thread_pool pool(2);
+  exec::static_thread_pool threads(2);
   BuildCoordinator coordinator(unlimited_permits(), BuildProcessTracker::none(),
-                               pool.get_scheduler());
+                               threads.get_scheduler());
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner(), coordinator);
   const auto result = [](std::string bytes) {
@@ -1052,9 +1052,9 @@ TEST_F(BuildDirectoryTreeTest, OnlyAFewBuildsInARowAreAbandoned) {
   source.write_file("input.txt", "0");
   write_manifest("@/output.txt = run build %out\n");
 
-  exec::static_thread_pool pool(2);
+  exec::static_thread_pool threads(2);
   BuildCoordinator coordinator(unlimited_permits(), BuildProcessTracker::none(),
-                               pool.get_scheduler());
+                               threads.get_scheduler());
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner(), coordinator, {},
                                 nullptr, {}, BuildMode::requested);
@@ -1434,13 +1434,19 @@ TEST_F(BuildDirectoryTreeTest, ABadEditKeepsThePreviousRules) {
   EXPECT_EQ(read_output(tree, "b.txt"), "ran b %out");
 }
 
-// Forwards to an InMemoryDirectoryTree, but can be told to fail every read.
-class FlakyTree : public ForwardingTree {
- public:
+// The tree a test double forwards to, as a base listed before ForwardingTree
+// so that it is built first.
+struct InnerTree {
   InMemoryDirectoryTree inner;
+};
+
+// Forwards to an InMemoryDirectoryTree, but can be told to fail every read.
+class FlakyTree : public InnerTree, public ForwardingTree {
+ public:
+  using InnerTree::inner;
+
   std::atomic<bool> fail_reads = false;
 
-  // Forwards to `inner`, which it only needs the address of yet.
   FlakyTree() : ForwardingTree(inner) {}
 
   [[nodiscard]] makebelieve::OpenSender open(
@@ -2041,10 +2047,10 @@ TEST_F(BuildDirectoryTreeTest, AStatusOutputShowsABuildWaitingItsTurn) {
       "@/a.txt = run build a %out\n"
       "@/b.txt = run build b %out\n");
 
-  exec::static_thread_pool pool(1);
-  BuildQueue queue(1, pool.get_scheduler());
+  exec::static_thread_pool threads(1);
+  BuildQueue queue(1, threads.get_scheduler());
   BuildCoordinator coordinator(permits_from(queue), BuildProcessTracker::none(),
-                               pool.get_scheduler());
+                               threads.get_scheduler());
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner(), coordinator, {},
                                 nullptr, {}, BuildMode::all);
@@ -2292,10 +2298,10 @@ TEST_F(BuildDirectoryTreeTest, AStatusOutputForgetsAWaitingBuildWhoseRuleWent) {
       "@/a.txt = run build a %out\n"
       "@/b.txt = run build b %out\n");
 
-  exec::static_thread_pool pool(1);
-  BuildQueue queue(1, pool.get_scheduler());
+  exec::static_thread_pool threads(1);
+  BuildQueue queue(1, threads.get_scheduler());
   BuildCoordinator coordinator(permits_from(queue), BuildProcessTracker::none(),
-                               pool.get_scheduler());
+                               threads.get_scheduler());
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner(), coordinator, {},
                                 nullptr, {}, BuildMode::all);
@@ -2348,9 +2354,9 @@ TEST_F(BuildDirectoryTreeTest, AStatusChangeDuringAnAnnouncementIsAnnounced) {
       "@/a.txt = run build a %out\n"
       "@/b.txt = run build b %out\n");
 
-  exec::static_thread_pool pool(4);
+  exec::static_thread_pool threads(4);
   BuildCoordinator coordinator(unlimited_permits(), BuildProcessTracker::none(),
-                               pool.get_scheduler());
+                               threads.get_scheduler());
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner(), coordinator);
   std::thread a([&tree] {
@@ -3884,11 +3890,10 @@ TEST_F(BuildDirectoryTreeInputTest, ANewFileInAStattedDirectoryDoesNotRebuild) {
 
 // Forwards to an InMemoryDirectoryTree, but lets a test announce changes of
 // its own - as a real tree does a directory moved away, naming it alone.
-class AnnouncingTree : public ForwardingTree {
+class AnnouncingTree : public InnerTree, public ForwardingTree {
  public:
-  InMemoryDirectoryTree inner;
+  using InnerTree::inner;
 
-  // Forwards to `inner`, which it only needs the address of yet.
   AnnouncingTree() : ForwardingTree(inner) {}
 
   [[nodiscard]] Subscription subscribe_to_changes(

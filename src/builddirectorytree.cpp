@@ -579,12 +579,12 @@ LoadedManifest load_manifest(
               break;
             }
             used.reset();
-            for (std::string& text : std::ranges::subrange(
+            for (std::string& failure : std::ranges::subrange(
                      problems.begin() +
                          static_cast<std::ptrdiff_t>(problems_before),
                      problems.end())) {
-              if (!std::ranges::contains(generated_problems, text)) {
-                generated_problems.push_back(std::move(text));
+              if (!std::ranges::contains(generated_problems, failure)) {
+                generated_problems.push_back(std::move(failure));
               }
             }
             problems.resize(problems_before);
