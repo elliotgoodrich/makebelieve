@@ -163,9 +163,7 @@ exec::task<std::expected<std::string, std::error_code>> read_file_range(
   // Keep the path-read convention for empty requests and invalid offsets,
   // including rejection of an escaping path before examining the range.
   if (size == 0 || offset < 0) {
-    const std::filesystem::path normal = path.lexically_normal();
-    if (path.has_root_path() ||
-        (normal.begin() != normal.end() && *normal.begin() == "..")) {
+    if (!DirectoryTreeUtil::normalize(path)) {
       co_return std::unexpected(
           std::make_error_code(std::errc::no_such_file_or_directory));
     }
