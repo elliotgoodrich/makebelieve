@@ -120,6 +120,9 @@ TEST_F(DirectoryTreeUtil, NormalizesPathsUnderTheRootAndRejectsOthers) {
   EXPECT_EQ(DirectoryTreeUtil::normalize("."), std::filesystem::path());
   EXPECT_EQ(DirectoryTreeUtil::normalize("a/./b/../c"),
             std::filesystem::path("a/c").lexically_normal());
+#ifdef _WIN32
+  EXPECT_FALSE(DirectoryTreeUtil::normalize("C:relative").has_value());
+#endif
   EXPECT_FALSE(DirectoryTreeUtil::normalize("../a").has_value());
   EXPECT_FALSE(DirectoryTreeUtil::normalize("a/../../b").has_value());
   EXPECT_FALSE(

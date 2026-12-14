@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "realdirectorytree.hpp"
 
+#include "directorytreeutil.hpp"
 #include "iocontext.hpp"
 #include "openedfileutil.hpp"
 #include "scopeguard.hpp"
@@ -247,25 +248,10 @@ class RealDirectoryTree::Impl {
 
 std::optional<std::filesystem::path> RealDirectoryTree::Impl::resolve(
     const std::filesystem::path& path) const {
-  if (path.empty()) {
-    return m_root;
-  }
-
-  // An absolute or drive-qualified path would make operator/ discard the root
-  // outright, so both are refused before anything else looks at them.
-  if (path.is_absolute() || path.has_root_name() || path.has_root_directory()) {
-    return std::nullopt;
-  }
-
-  // Normalizing first collapses interior "..", so a leading ".." afterwards
-  // is exactly the set of paths that climb out of the root.
-  const std::filesystem::path normal = path.lexically_normal();
-  const auto first = normal.begin();
-  if (first != normal.end() && *first == "..") {
-    return std::nullopt;
-  }
-
-  return m_root / normal;
+  return DirectoryTreeUtil::normalize(path).transform(
+      [this](const std::filesystem::path& normal) {
+        return normal.empty() ? m_root : m_root / normal;
+      });
 }
 
 std::expected<EntryInfo, std::error_code> RealDirectoryTree::Impl::status(
