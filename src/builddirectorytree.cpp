@@ -758,6 +758,11 @@ Expansion expand_rules(const DirectoryTree& source,
 }  // namespace
 
 class BuildDirectoryTree::Impl {
+  // Used when the tree is given no coordinator: no limit on builds, and no
+  // request found to come from any.
+  std::optional<exec::static_thread_pool> m_own_workers;
+  std::optional<BuildCoordinator> m_own_coordinator;
+
   // The directory structure and file contents we present. Each declared output
   // starts as a placeholder, replaced by real content once its command
   // succeeds - but for a `status` output, which holds its report from the
@@ -929,11 +934,6 @@ class BuildDirectoryTree::Impl {
   std::mutex m_cache_mutex;
 
   CommandRunner m_runner;
-
-  // Used when the tree is given no coordinator: no limit on builds, and no
-  // request found to come from any.
-  std::optional<exec::static_thread_pool> m_own_workers;
-  std::optional<BuildCoordinator> m_own_coordinator;
 
   // Runs every build and holds every open that waits on one.
   BuildCoordinator* m_coordinator;
