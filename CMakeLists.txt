@@ -41,8 +41,8 @@ endfunction()
 
 makebelieve_fetch(
   stdexec
-  URL https://github.com/NVIDIA/stdexec/archive/5afe072bc89627cf5e0b960ee588ee28259fca33.tar.gz
-  URL_HASH SHA256=5a12deff9072068064bdd66c8609afc13fcc9d9dc3af5033bec1f97041a10609
+  URL https://github.com/NVIDIA/stdexec/archive/042782fe6927a0754f812ce9a1e9cf924a742927.tar.gz
+  URL_HASH SHA256=cac322f746a8752b44ad79dd314c23c4179920749afc0470f476cd937701c3df
   # A missing directory, so stdexec is only downloaded and its CMakeLists never runs, see https://cmake.org/cmake/help/latest/module/FetchContent.html#populating-content-without-adding-it-to-the-build
   SOURCE_SUBDIR do-not-configure
 )

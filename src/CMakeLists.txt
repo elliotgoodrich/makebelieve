@@ -34,6 +34,7 @@ endif()
 add_library(makebelieve_core STATIC
   buildcache.cpp
   buildcoordinator.cpp
+  buildpermits.cpp
   builddirectorytree.cpp
   consoleinterrupthandler-${MAKEBELIEVE_PLATFORM}.cpp
   dependencygraph.cpp
