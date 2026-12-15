@@ -5,6 +5,7 @@
 #include "commandrunner.hpp"
 
 #include <exec/any_sender_of.hpp>
+#include <exec/static_thread_pool.hpp>
 #include <stdexec/execution.hpp>
 
 #include <concepts>
@@ -209,19 +210,14 @@ template <class Queue>
   };
 }
 
+// The queue the daemon runs builds through, instantiated once in
+// buildpermits.cpp rather than in every file using it: erasing its senders
+// into an AttemptSender costs seconds to compile.
+extern template PermitProvider permits_from(
+    BuildQueue<exec::static_thread_pool::scheduler>& queue);
+
 /// A provider with no limit: every attempt starts at once, so there is no line
 /// to promote anything in.
-[[nodiscard]] inline PermitProvider unlimited_permits() {
-  return {
-      .schedule = [](QueueTicket& /*ticket*/,
-                     PermitProvider::MakeWork make) -> AttemptSender {
-        return stdexec::just() |
-               stdexec::let_value([make = std::move(make)]() mutable {
-                 return make(PermitLease::unlimited());
-               });
-      },
-      .promote = [](QueueTicket& /*ticket*/) {},
-  };
-}
+[[nodiscard]] PermitProvider unlimited_permits();
 
 }  // namespace makebelieve

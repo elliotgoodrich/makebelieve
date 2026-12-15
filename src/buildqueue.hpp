@@ -1,18 +1,29 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include <exec/finally.hpp>
+#include <exec/completion_signatures.hpp>
 #include <stdexec/execution.hpp>
 
+#include <concepts>
 #include <cstddef>
+#include <exception>
+#include <functional>
 #include <mutex>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace makebelieve {
 
 template <stdexec::scheduler Handoff>
 class BuildQueue;
+
+/// What `BuildQueue::schedule_leased()` can be given: something that, called
+/// with a @a Lease, returns the work to run under it.
+template <class MakeWork, class Lease>
+concept LeasedWorkMaker =
+    std::move_constructible<MakeWork> && std::invocable<MakeWork&, Lease&> &&
+    stdexec::sender<std::invoke_result_t<MakeWork&, Lease&>>;
 
 /// @class QueueTicket
 /// One piece of work's place in line for a `BuildQueue` slot, through which
@@ -73,7 +84,6 @@ class QueueTicket {
 template <stdexec::scheduler Handoff>
 class BuildQueue {
   class Slot;
-  class SlotSender;
   class ReacquireSender;
   template <class Receiver, bool Reacquire>
   class SlotOperation;
@@ -194,6 +204,110 @@ class BuildQueue {
     }
   }
 
+  // Runs what schedule_leased() was given: waits for a slot, then runs the work
+  // made for the lease on it, giving the slot back - if the lease still holds
+  // it - as the work completes and before passing on how it did. See
+  // LeasedSender for why it is written out by hand.
+  template <LeasedWorkMaker<Lease> MakeWork, stdexec::receiver Receiver>
+  class LeasedOperation {
+    using Work = std::invoke_result_t<MakeWork&, Lease&>;
+
+    // Waits for the slot, which starts the work, or for a stop, which
+    // completes stopped without making it.
+    struct SlotReceiver {
+      using receiver_concept = stdexec::receiver_t;
+      LeasedOperation* self;
+
+      // By reference: Slot is not yet complete here.
+      void set_value(Slot&& slot) noexcept { self->start_work(slot); }
+      void set_stopped() noexcept {
+        stdexec::set_stopped(std::move(self->m_receiver));
+      }
+      [[nodiscard]] stdexec::env_of_t<Receiver> get_env() const noexcept {
+        return stdexec::get_env(self->m_receiver);
+      }
+    };
+
+    // Gives the slot back as the work completes, however it completes. Not left
+    // to the Lease's destructor: this operation may outlive the work by a long
+    // way - a when_all's lives until all its work is done, which may need this
+    // very slot.
+    struct WorkReceiver {
+      using receiver_concept = stdexec::receiver_t;
+      LeasedOperation* self;
+
+      template <class... Values>
+      void set_value(Values&&... values) noexcept {
+        self->m_lease->release();
+        stdexec::set_value(std::move(self->m_receiver),
+                           std::forward<Values>(values)...);
+      }
+      template <class Error>
+      void set_error(Error&& error) noexcept {
+        self->m_lease->release();
+        stdexec::set_error(std::move(self->m_receiver),
+                           std::forward<Error>(error));
+      }
+      void set_stopped() noexcept {
+        self->m_lease->release();
+        stdexec::set_stopped(std::move(self->m_receiver));
+      }
+      [[nodiscard]] stdexec::env_of_t<Receiver> get_env() const noexcept {
+        return stdexec::get_env(self->m_receiver);
+      }
+    };
+    using WorkOperation = stdexec::connect_result_t<Work, WorkReceiver>;
+
+    // Lets std::optional build a WorkOperation, which cannot be moved, from
+    // what connect() returns.
+    struct ConnectWork {
+      LeasedOperation* self;
+      // NOLINTNEXTLINE(google-explicit-constructor,hicpp-explicit-conversions)
+      operator WorkOperation() const {
+        return stdexec::connect(std::invoke(self->m_make, *self->m_lease),
+                                WorkReceiver{self});
+      }
+    };
+
+    MakeWork m_make;
+    Receiver m_receiver;
+    // Gives back any slot it still holds when this is destroyed.
+    std::optional<Lease> m_lease;
+    SlotOperation<SlotReceiver, false> m_waiting;
+    std::optional<WorkOperation> m_work;
+
+    void start_work(Slot& slot) noexcept {
+      m_lease.emplace(slot);
+      try {
+        m_work.emplace(ConnectWork{this});
+      } catch (...) {
+        m_lease->release();
+        stdexec::set_error(std::move(m_receiver), std::current_exception());
+        return;
+      }
+      stdexec::start(*m_work);
+    }
+
+   public:
+    using operation_state_concept = stdexec::operation_state_t;
+
+    LeasedOperation(BuildQueue& queue,
+                    QueueTicket* ticket,
+                    MakeWork make,
+                    Receiver receiver)
+        : m_make(std::move(make)),
+          m_receiver(std::move(receiver)),
+          m_waiting(queue, nullptr, ticket, SlotReceiver{this}) {}
+
+    LeasedOperation(const LeasedOperation&) = delete;
+    LeasedOperation& operator=(const LeasedOperation&) = delete;
+    LeasedOperation(LeasedOperation&&) = delete;
+    LeasedOperation& operator=(LeasedOperation&&) = delete;
+    ~LeasedOperation() = default;
+
+    void start() & noexcept { m_waiting.start(); }
+  };
+
   // Gives a slot back: to the oldest lease taking one back, else to the
   // oldest promoted work, else to the oldest new work, which then resumes on
   // m_handoff, or to the free slots.
@@ -219,12 +333,66 @@ class BuildQueue {
     waiter->call(waiter->target);
   }
 
-  // A sender that completes with a Slot once one is free - at once if one
-  // already is - or stopped if a stop is requested first. Waits under
-  // @a ticket, if given.
-  [[nodiscard]] SlotSender take(QueueTicket* ticket) noexcept {
-    return SlotSender(*this, ticket);
-  }
+  // What schedule_leased() returns: completes as the work it makes does;
+  // stopped if stopped before it has a slot; or with the exception making or
+  // connecting that work threw. It behaves as
+  //
+  //   take(ticket) | let_value([make](Slot& slot) mutable {
+  //     return just(Lease(slot)) | let_value([&make](Lease& lease) {
+  //       return exec::finally(make(lease), just() | then([&lease]() noexcept {
+  //                              lease.release();
+  //                            }));
+  //     });
+  //   })
+  //
+  // where take() sends a free slot, but is written out by hand to cut compile
+  // times: each of those adaptors works out completion signatures, domains and
+  // variants of operation states for every work it wraps, and finally stores
+  // and replays the work's results, so that composition cost several times as
+  // much to compile at every use - buildqueue.t.cpp took 21 s to compile with
+  // it, 12 s without.
+  template <LeasedWorkMaker<Lease> MakeWork>
+  class LeasedSender {
+    using Work = std::invoke_result_t<MakeWork&, Lease&>;
+    // Its own completions, besides the work's: stopped waiting for a slot, or
+    // an exception from making or connecting the work.
+    using OwnCompletions =
+        stdexec::completion_signatures<stdexec::set_error_t(std::exception_ptr),
+                                       stdexec::set_stopped_t()>;
+
+    BuildQueue* m_queue;
+    QueueTicket* m_ticket;
+    MakeWork m_make;
+
+   public:
+    using sender_concept = stdexec::sender_t;
+
+    LeasedSender(
+        BuildQueue& queue,
+        QueueTicket* ticket,
+        MakeWork make) noexcept(std::is_nothrow_move_constructible_v<MakeWork>)
+        : m_queue(&queue), m_ticket(ticket), m_make(std::move(make)) {}
+
+    // The work sees the environment of whatever this is connected to.
+    template <class Self, class... Env>
+    static consteval auto get_completion_signatures() {
+      return exec::concat_completion_signatures(
+          stdexec::get_completion_signatures<Work, Env...>(), OwnCompletions());
+    }
+
+    template <stdexec::receiver Receiver>
+    LeasedOperation<MakeWork, Receiver> connect(Receiver receiver) && {
+      return LeasedOperation<MakeWork, Receiver>(
+          *m_queue, m_ticket, std::move(m_make), std::move(receiver));
+    }
+
+    template <stdexec::receiver Receiver>
+      requires std::copy_constructible<MakeWork>
+    LeasedOperation<MakeWork, Receiver> connect(Receiver receiver) const& {
+      return LeasedOperation<MakeWork, Receiver>(*m_queue, m_ticket, m_make,
+                                                 std::move(receiver));
+    }
+  };
 
  public:
   /// Creates a queue running at most @a concurrency pieces of work at a time,
@@ -249,24 +417,11 @@ class BuildQueue {
   /// @pre The work does not complete while a `Lease::reacquire()` it started is
   /// still under way.
   /// @pre @a ticket, if given, is used for no other work.
-  template <class MakeWork>
-  [[nodiscard]] auto schedule_leased(MakeWork make,
-                                     QueueTicket* ticket = nullptr) {
-    return take(ticket) |
-           stdexec::let_value([make = std::move(make)](Slot& slot) mutable {
-             return stdexec::just(Lease(slot)) |
-                    stdexec::let_value([&make](Lease& lease) {
-                      // Not left to the Lease's destructor: this operation may
-                      // outlive the work by a long way - a when_all's lives
-                      // until all its work is done, which may need this very
-                      // slot.
-                      return exec::finally(
-                          make(lease),
-                          stdexec::just() | stdexec::then([&lease]() noexcept {
-                            lease.release();
-                          }));
-                    });
-           });
+  template <LeasedWorkMaker<Lease> MakeWork>
+  [[nodiscard]] LeasedSender<MakeWork> schedule_leased(
+      MakeWork make,
+      QueueTicket* ticket = nullptr) {
+    return LeasedSender<MakeWork>(*this, ticket, std::move(make));
   }
 
   /// A sender that starts @a work once a slot is free and completes as it
@@ -525,27 +680,6 @@ class BuildQueue<Handoff>::SlotOperation {
     } else if (given) {
       complete_given();
     }
-  }
-};
-
-template <stdexec::scheduler Handoff>
-class BuildQueue<Handoff>::SlotSender {
-  BuildQueue* m_queue;
-  QueueTicket* m_ticket;
-
- public:
-  using sender_concept = stdexec::sender_t;
-  using completion_signatures =
-      stdexec::completion_signatures<stdexec::set_value_t(Slot),
-                                     stdexec::set_stopped_t()>;
-
-  SlotSender(BuildQueue& queue, QueueTicket* ticket) noexcept
-      : m_queue(&queue), m_ticket(ticket) {}
-
-  template <class Receiver>
-  SlotOperation<Receiver, false> connect(Receiver receiver) const {
-    return SlotOperation<Receiver, false>(*m_queue, nullptr, m_ticket,
-                                          std::move(receiver));
   }
 };
 
