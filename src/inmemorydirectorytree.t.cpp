@@ -22,6 +22,7 @@
 #include <vector>
 
 namespace {
+using makebelieve::Path;
 
 void expect_file(const makebelieve::EntryInfo& info,
                  std::size_t expected_size) {
@@ -42,7 +43,7 @@ std::vector<std::string> sorted_names(
   std::vector<std::string> names;
   names.reserve(entries.size());
   for (const makebelieve::TreeEntry& entry : entries) {
-    names.push_back(entry.name.string());
+    names.push_back(std::format("{}", entry.name));
   }
   std::sort(names.begin(), names.end());
   return names;
@@ -50,20 +51,21 @@ std::vector<std::string> sorted_names(
 
 // What @a diff names, in path order, as `<set> <path>`: the root as `.`.
 std::vector<std::string> described(const makebelieve::DirectoryTreeDiff& diff) {
-  std::map<std::filesystem::path, std::string> named;
-  for (const std::filesystem::path& path : diff.changed_paths) {
+  std::map<Path, std::string> named;
+  for (const makebelieve::Path path : diff.changed_paths) {
     named[path] = "path";
   }
-  for (const std::filesystem::path& path : diff.changed_listings) {
+  for (const makebelieve::Path path : diff.changed_listings) {
     named[path] = "listing";
   }
-  for (const std::filesystem::path& path : diff.changed_subtrees) {
+  for (const makebelieve::Path path : diff.changed_subtrees) {
     named[path] = "subtree";
   }
   std::vector<std::string> lines;
   for (const auto& [path, set] : named) {
-    lines.push_back(set + " " +
-                    (path.empty() ? std::string(".") : path.generic_string()));
+    lines.push_back(
+        set + " " +
+        (path.empty() ? std::string(".") : std::format("{}", path)));
   }
   return lines;
 }
@@ -90,11 +92,7 @@ class InMemoryDirectoryTree : public ::testing::Test {
 };
 
 // ---------------------------------------------------------------------------
-// Paths that escape the root. status() and ls() collapse every failure into
-// one code, so one table can assert the same expectation across all four
-// calls, matching RealDirectoryTree's contract.
-// ---------------------------------------------------------------------------
-
+// Invalid external names must be rejected before the tree is consulted.
 struct EscapeCase {
   std::string_view label;
   std::filesystem::path input;
@@ -103,29 +101,18 @@ struct EscapeCase {
 class EscapingPath : public InMemoryDirectoryTree,
                      public ::testing::WithParamInterface<EscapeCase> {};
 
-TEST_P(EscapingPath, IsRejectedByEveryOperation) {
+TEST_P(EscapingPath, IsRejectedBeforeTreeAccess) {
   const EscapeCase& c = GetParam();
 
-  const std::expected<makebelieve::EntryInfo, std::error_code> status =
-      tree().status_sync(c.input);
-  ASSERT_FALSE(status.has_value());
-  EXPECT_EQ(status.error(), std::errc::no_such_file_or_directory);
-
-  const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      listing = tree().ls_sync(c.input);
-  ASSERT_FALSE(listing.has_value());
-  EXPECT_EQ(listing.error(), std::errc::no_such_file_or_directory);
-
-  const std::expected<std::string, std::error_code> read =
-      makebelieve::DirectoryTreeUtil::read(tree(), c.input, 0, 4);
-  ASSERT_FALSE(read.has_value());
-  EXPECT_EQ(read.error(), std::errc::no_such_file_or_directory);
-
-  // Check 0-size read (that short circuits) still returns an error.
-  const std::expected<std::string, std::error_code> empty_read =
-      makebelieve::DirectoryTreeUtil::read(tree(), c.input, 0, 0);
-  ASSERT_FALSE(empty_read.has_value());
-  EXPECT_EQ(empty_read.error(), std::errc::no_such_file_or_directory);
+  EXPECT_THROW((void)tree().status_sync(c.input.native()),
+               std::invalid_argument);
+  EXPECT_THROW((void)tree().ls_sync(c.input.native()), std::invalid_argument);
+  EXPECT_THROW((void)makebelieve::DirectoryTreeUtil::read(
+                   tree(), c.input.native(), -1, 8),
+               std::invalid_argument);
+  EXPECT_THROW((void)makebelieve::DirectoryTreeUtil::read(
+                   tree(), c.input.native(), 0, 0),
+               std::invalid_argument);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -149,7 +136,7 @@ enum class Kind { File, Directory, Error };
 
 struct StatusCase {
   std::string_view label;
-  std::filesystem::path input;
+  Path input;
   Kind expected;
   std::size_t size;
 };
@@ -210,7 +197,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 struct LsCase {
   std::string_view label;
-  std::filesystem::path input;
+  Path input;
   // nullopt means the call is expected to fail.
   std::optional<std::vector<std::string>> expected;
 };
@@ -263,7 +250,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 struct ReadCase {
   std::string_view label;
-  std::filesystem::path input;
+  Path input;
   makebelieve::Offset offset;
   std::size_t size;
   std::string expected;
@@ -309,7 +296,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 struct ReadFailureCase {
   std::string_view label;
-  std::filesystem::path input;
+  Path input;
   makebelieve::Offset offset;
   std::size_t size;
   std::errc expected;
@@ -343,9 +330,6 @@ INSTANTIATE_TEST_SUITE_P(
                         8, std::errc::invalid_argument},
         ReadFailureCase{"negative_offset_and_zero_size", "hello.txt", -1, 0,
                         std::errc::invalid_argument},
-        // ...and that the escape check runs before even that.
-        ReadFailureCase{"escape_beats_negative_offset", "..", -1, 8,
-                        std::errc::no_such_file_or_directory},
         ReadFailureCase{"directory", "sub", 0, 8, std::errc::is_a_directory},
         ReadFailureCase{"root", "", 0, 8, std::errc::is_a_directory}),
     [](const ::testing::TestParamInfo<ReadFailureCase>& info) {
@@ -354,6 +338,38 @@ INSTANTIATE_TEST_SUITE_P(
 
 // ---------------------------------------------------------------------------
 // Manipulators and the diffs they produce.
+
+TEST_F(InMemoryDirectoryTree, MissingMountLookupDoesNotInternTheName) {
+  const makebelieve::PathString missing =
+      std::filesystem::path("unseen/mount-probe").native();
+  ASSERT_FALSE(Path::find(missing));
+  EXPECT_FALSE(tree().lookup({}, missing, {}));
+  EXPECT_FALSE(Path::find(missing));
+}
+
+TEST(DirectoryTreeDiff, PathsRemainValidAfterSourceIsGone) {
+  makebelieve::DirectoryTreeDiff saved;
+  {
+    makebelieve::InMemoryDirectoryTree tree;
+    tree.make_directory("dir");
+    const makebelieve::Subscription subscription = tree.subscribe_to_changes(
+        [&](const makebelieve::DirectoryTreeDiff& diff) { saved = diff; });
+    tree.make_directory("dir/child");
+  }
+  const makebelieve::Path child = "dir/child";
+  EXPECT_TRUE(saved.changed_subtrees.contains(child));
+  const Path unknown = child / "unknown";
+  const Path other = "dir/other";
+  const std::size_t before = Path::component_count();
+  EXPECT_TRUE(saved.changes("dir"));
+  EXPECT_TRUE(saved.changes(unknown));
+  EXPECT_FALSE(saved.changes(other));
+  EXPECT_EQ(makebelieve::Path::component_count(), before);
+  makebelieve::DirectoryTreeDiff copy = saved;
+  copy.changed_paths.insert(other);
+  EXPECT_TRUE(copy.changes(other));
+  EXPECT_FALSE(saved.changes(other));
+}
 // ---------------------------------------------------------------------------
 
 // Subscribes for the fixture's lifetime and records every diff delivered, in
@@ -447,12 +463,13 @@ TEST_F(InMemoryDirectoryTreeChanges, RemoveDeletesADirectoryAndItsContents) {
 }
 
 TEST_F(InMemoryDirectoryTree, LiveEntriesSurviveLargeSnapshotReplacement) {
+  const Path old = "old";
   for (int pass = 0; pass < 2; ++pass) {
-    tree().make_directory("old");
+    tree().make_directory(old);
     for (int i = 0; i < 1500; ++i) {
-      tree().write_file(std::filesystem::path("old") / std::to_string(i), "x");
+      tree().write_file(old / std::to_string(i), "x");
     }
-    tree().remove("old");
+    tree().remove(old);
     ASSERT_TRUE(tree().status_sync("sub/nested.txt").has_value());
     tree().write_file("sub/added", "ok");
     tree().remove("sub/added");
@@ -464,8 +481,8 @@ TEST_F(InMemoryDirectoryTree, ListingsTrackSubtreeRemovalAndRecreation) {
   tree().make_directory("sub/deeper/child");
   tree().write_file("sub/deeper/child/deep.txt", "deep");
   tree().write_file("sub/deeper.txt", "sibling");
-  const std::filesystem::path unicode_name(u8"caf\u00e9.txt");
-  tree().write_file("sub" / unicode_name, "unicode");
+  const Path unicode_name("caf\u00e9.txt");
+  tree().write_file(Path("sub") / unicode_name, "unicode");
 
   tree().remove("sub/deeper");
   auto listing = tree().ls_sync("sub");
@@ -475,7 +492,7 @@ TEST_F(InMemoryDirectoryTree, ListingsTrackSubtreeRemovalAndRecreation) {
       *listing, [&](const auto& entry) { return entry.name == unicode_name; }));
   EXPECT_FALSE(tree().status_sync("sub/deeper/child/deep.txt").has_value());
 
-  tree().remove("sub" / unicode_name);
+  tree().remove(Path("sub") / unicode_name);
   tree().make_directory("sub/deeper");
   listing = tree().ls_sync("sub");
   ASSERT_TRUE(listing.has_value());
@@ -508,7 +525,7 @@ TEST_F(InMemoryDirectoryTreeChanges, SetMtimeUpdatesOnlyTheMtime) {
 // included - changes nothing a diff reports.
 TEST_F(InMemoryDirectoryTreeChanges, SetMtimeOfADirectoryIsNoChange) {
   const auto updated = std::chrono::file_clock::now() + std::chrono::hours(1);
-  tree().set_mtime("", updated);
+  tree().set_mtime(Path{}, updated);
   tree().set_mtime("sub", updated);
 
   const std::expected<makebelieve::EntryInfo, std::error_code> status =
@@ -759,7 +776,7 @@ TEST_F(InMemoryDirectoryTree, OpenFailsAsReadDoes) {
             std::errc::no_such_file_or_directory);
   EXPECT_EQ(makebelieve::DirectoryTreeUtil::open(tree(), "sub").error(),
             std::errc::is_a_directory);
-  EXPECT_EQ(
-      makebelieve::DirectoryTreeUtil::open(tree(), "../escape.txt").error(),
-      std::errc::no_such_file_or_directory);
+  EXPECT_THROW(
+      (void)makebelieve::DirectoryTreeUtil::open(tree(), "../escape.txt"),
+      std::invalid_argument);
 }

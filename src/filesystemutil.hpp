@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "path.hpp"
+
 #include <expected>
 #include <filesystem>
 #include <functional>
@@ -57,8 +59,7 @@ struct FileSystemUtil {
   /// folded on Windows, where a directory usually ignores case. So on Windows
   /// two paths in a case-sensitive directory can share a key, which only
   /// costs whatever keeps them the work of treating them as one.
-  [[nodiscard]] static std::filesystem::path path_key(
-      const std::filesystem::path& path);
+  [[nodiscard]] static Path path_key(Path path);
 
   /// Attempts to hide the existing file or directory @a path from listings
   /// that skip hidden entries, returning the error that stopped it, if any.

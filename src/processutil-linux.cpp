@@ -2,6 +2,7 @@
 #include "processutil.hpp"
 
 #include "iocontext.hpp"
+#include "path.hpp"
 #include "processutilinternal.hpp"
 #include "scopeguard.hpp"
 
@@ -191,15 +192,14 @@ pid_t clone_process(std::uint64_t flags, int* pidfd = nullptr) {
 // Opens @a relative under @a root_fd with @a flags, following no symlink and
 // never leaving @a root_fd - not even through a directory swapped for a
 // symlink since it was looked up.
-UniqueFd open_beneath(int root_fd,
-                      const std::filesystem::path& relative,
-                      int flags) {
+UniqueFd open_beneath(int root_fd, Path relative, int flags) {
+  const PathString name = relative.empty() ? "." : relative.native();
   const open_how how{
       .flags = static_cast<std::uint64_t>(flags | O_NOFOLLOW | O_CLOEXEC),
       .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
   };
   return UniqueFd(static_cast<int>(
-      ::syscall(SYS_openat2, root_fd, relative.c_str(), &how, sizeof(how))));
+      ::syscall(SYS_openat2, root_fd, name.c_str(), &how, sizeof(how))));
 }
 
 // One inode in the tracer's passthrough view, keyed by a synthetic fuse_ino_t
@@ -208,8 +208,7 @@ UniqueFd open_beneath(int root_fd,
 // request reopens it by its path instead, checking that it is still the same
 // file.
 struct Inode {
-  std::filesystem::path relative;  // to the root; "." for the root itself
-  std::filesystem::path real_path;
+  Path relative;
   dev_t dev;
   ino_t ino;
 };
@@ -225,11 +224,12 @@ class Tracer {
   std::mutex m_mutex;
 
   // What the command looked at, and whether it listed each.
-  std::unordered_map<std::filesystem::path, bool> m_looked_at;
+  std::unordered_map<Path, bool> m_looked_at;
 
   // Set when a request could not be handled, which may have lost a read.
   std::atomic<bool> m_failed = false;
   UniqueFd m_root;
+  const std::filesystem::path m_root_path;
   std::unordered_map<fuse_ino_t, Inode> m_inodes;
   std::map<std::pair<dev_t, ino_t>, fuse_ino_t> m_by_dev_ino;
   fuse_ino_t m_next_ino = FUSE_ROOT_ID + 1;
@@ -246,10 +246,11 @@ class Tracer {
 
  public:
   // @pre @a root_fd is open on @a root.
-  Tracer(int root_fd, const std::filesystem::path& root) : m_root(root_fd) {
+  Tracer(int root_fd, std::filesystem::path root)
+      : m_root(root_fd), m_root_path(std::move(root)) {
     struct stat st {};
     ::fstat(root_fd, &st);
-    m_inodes.try_emplace(FUSE_ROOT_ID, ".", root, st.st_dev, st.st_ino);
+    m_inodes.try_emplace(FUSE_ROOT_ID, Path{}, st.st_dev, st.st_ino);
   }
 
   ~Tracer() {
@@ -270,16 +271,14 @@ class Tracer {
       fuse_reply_err(req, EIO);
       return;
     }
-    const std::filesystem::path child = parent == FUSE_ROOT_ID
-                                            ? std::filesystem::path(name)
-                                            : p->relative / name;
+    const Path child = Path::intern(p->relative, name);
     const UniqueFd fd = open_beneath(m_root.get(), child, O_PATH);
     if (!fd) {
       const int error = errno;
       // Finding nothing there is as much a dependency as finding something:
       // the command may do otherwise once something is.
       if (error == ENOENT || error == ENOTDIR) {
-        record(p->real_path / name);
+        record(child);
       }
       fuse_reply_err(req, error);
       return;
@@ -292,15 +291,14 @@ class Tracer {
     }
     // A symlink is a lookup of the link, on which the command depends as
     // well as on its target, which it then looks up in turn.
-    record(p->real_path / name);
+    record(child);
 
     auto [it, inserted] =
         m_by_dev_ino.try_emplace(std::pair(st.st_dev, st.st_ino), m_next_ino);
     if (inserted) {
       ++m_next_ino;
       assert(!m_inodes.contains(it->second));
-      m_inodes.try_emplace(it->second, child, p->real_path / name, st.st_dev,
-                           st.st_ino);
+      m_inodes.try_emplace(it->second, child, st.st_dev, st.st_ino);
     }
 
     const fuse_entry_param e = {
@@ -327,7 +325,7 @@ class Tracer {
     // of the root, which the kernel asks after for its own ends, and which
     // a command lists when it depends on it.
     if (ino != FUSE_ROOT_ID) {
-      record(n->real_path);
+      record(n->relative);
     }
     fuse_reply_attr(req, &st, 0);
   }
@@ -349,7 +347,7 @@ class Tracer {
       return;
     }
 
-    record(n->real_path);
+    record(n->relative);
 
     // The fd now belongs to fi->fh; Tracer::release() closes it. Reads go
     // through the kernel's page cache - no direct_io, which would also refuse
@@ -430,7 +428,7 @@ class Tracer {
       fuse_reply_err(req, EIO);
       return;
     }
-    record(n->real_path, true);
+    record(n->relative, true);
     DIR* const dir = directory(fi);
     // Offsets are those telldir() gave for an earlier batch, or 0.
     if (off == 0) {
@@ -506,14 +504,16 @@ class Tracer {
   // What the command looked at, in no particular order and without repeats,
   // or EIO if a request could not be handled - which may have lost
   // something.
-  std::expected<std::vector<Input>, std::error_code> take_read_files() && {
+  std::expected<std::vector<ProcessInput>, std::error_code>
+  take_read_files() && {
     if (m_failed) {
       return std::unexpected(std::make_error_code(std::errc::io_error));
     }
-    std::vector<Input> inputs;
+    std::vector<ProcessInput> inputs;
     inputs.reserve(m_looked_at.size());
-    for (auto& [path, listed] : m_looked_at) {
-      inputs.emplace_back(path, listed);
+    for (const auto& [path, listed] : m_looked_at) {
+      inputs.emplace_back(
+          path.empty() ? m_root_path : m_root_path / path.native(), listed);
     }
     return inputs;
   }
@@ -521,7 +521,7 @@ class Tracer {
  private:
   // Records that the command looked at @a path - and listed it, if
   // @a listed - which a command looking at one file many times holds once.
-  void record(const std::filesystem::path& path, bool listed = false) {
+  void record(Path path, bool listed = false) {
     const std::scoped_lock lock(m_mutex);
     bool& was_listed = m_looked_at[path];
     was_listed = was_listed || listed;
@@ -995,7 +995,7 @@ exec::task<Supervision> supervise(IoContext& io,
 // Turns a Supervision into the reported Result. @a inputs is empty on a
 // canceled or failed run.
 ProcessUtil::Result to_result(Supervision supervision,
-                              std::vector<Input> inputs) {
+                              std::vector<ProcessInput> inputs) {
   if (supervision.error) {
     return std::unexpected(supervision.error);
   }
@@ -1169,9 +1169,9 @@ class TracingSession {
   // What the command looked at, sorted and without repeats -
   // or why a request could not be handled, in which case what was recorded
   // may be incomplete and is not reported at all.
-  [[nodiscard]] std::expected<std::vector<Input>, std::error_code>
+  [[nodiscard]] std::expected<std::vector<ProcessInput>, std::error_code>
   take_inputs() && {
-    std::expected<std::vector<Input>, std::error_code> inputs =
+    std::expected<std::vector<ProcessInput>, std::error_code> inputs =
         std::move(m_tracer).take_read_files();
     if (inputs.has_value()) {
       merge_inputs(*inputs);
@@ -1311,7 +1311,7 @@ exec::task<ProcessUtil::Result> run_traced(IoContext& io,
                                            std::filesystem::path root,
                                            std::string command,
                                            BuildProcessTracker& tracker,
-                                           std::filesystem::path output,
+                                           Path output,
                                            stdexec::inplace_stop_token stop,
                                            CaptureOptions options) {
   // Close-on-exec, so that only this command gets the write ends - as its
@@ -1425,7 +1425,7 @@ exec::task<ProcessUtil::Result> run_traced(IoContext& io,
     co_return to_result(std::move(supervision), {});
   }
 
-  std::expected<std::vector<Input>, std::error_code> inputs =
+  std::expected<std::vector<ProcessInput>, std::error_code> inputs =
       std::move(**session).take_inputs();
   if (!inputs.has_value()) {
     co_return std::unexpected(inputs.error());
@@ -1440,7 +1440,7 @@ exec::task<ProcessUtil::Result> ProcessUtil::run_task(
     std::filesystem::path working_directory,
     std::string command,
     BuildProcessTracker& tracker,
-    std::filesystem::path output,
+    Path output,
     stdexec::inplace_stop_token stop,
     CaptureOptions options) {
   if (stop.stop_requested()) {
@@ -1458,8 +1458,7 @@ exec::task<ProcessUtil::Result> ProcessUtil::run_task(
     root = working_directory;
   }
   co_return co_await run_traced(io, std::move(root), std::move(command),
-                                tracker, std::move(output), stop,
-                                std::move(options));
+                                tracker, output, stop, std::move(options));
 }
 
 }  // namespace makebelieve

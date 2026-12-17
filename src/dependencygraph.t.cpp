@@ -16,12 +16,11 @@ using Kind = BuildCache::Input::Kind;
 using Options = DependencyGraph::Options;
 using Prefix = DependencyGraph::Prefix;
 
-BuildCache::Input input(const char* path, Kind kind) {
+BuildCache::Input input(Path path, Kind kind) {
   return BuildCache::Input{.path = path, .kind = kind};
 }
 
-BuildCache::Record record(const char* output,
-                          std::vector<BuildCache::Input> inputs) {
+BuildCache::Record record(Path output, std::vector<BuildCache::Input> inputs) {
   return BuildCache::Record{.command = Command{.output = output,
                                                .action = Manifest::Action::Run,
                                                .text = "c"},

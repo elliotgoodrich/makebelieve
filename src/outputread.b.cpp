@@ -33,12 +33,12 @@
 #include <format>
 #include <fstream>
 #include <functional>
-#include <map>
 #include <memory>
 #include <optional>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -51,12 +51,12 @@ constexpr std::size_t k_read_size = std::size_t{1} << 20;
 // share() opened on it.
 class SharedHandleTree final : public DirectoryTree {
   const DirectoryTree& m_tree;
-  std::map<std::filesystem::path, std::shared_ptr<const OpenedFile>> m_files;
+  std::unordered_map<Path, std::shared_ptr<const OpenedFile>> m_files;
 
  public:
   explicit SharedHandleTree(const DirectoryTree& tree) : m_tree(tree) {}
 
-  void share(const std::filesystem::path& path) {
+  void share(Path path) {
     auto opened = DirectoryTreeUtil::open(m_tree, path);
     if (!opened.has_value()) {
       throw std::system_error(opened.error(), "opening a fixture");
@@ -65,18 +65,18 @@ class SharedHandleTree final : public DirectoryTree {
   }
 
   [[nodiscard]] StatusSender status(
-      const std::filesystem::path& path,
+      Path path,
       const makebelieve::OpenContext& /*context*/ = {}) const override {
     return m_tree.status(path);
   }
 
   [[nodiscard]] ListSender ls(
-      const std::filesystem::path& path,
+      Path path,
       const makebelieve::OpenContext& /*context*/ = {}) const override {
     return m_tree.ls(path);
   }
 
-  [[nodiscard]] OpenSender open(const std::filesystem::path& path,
+  [[nodiscard]] OpenSender open(Path path,
                                 const OpenContext& context) const override {
     if (const auto it = m_files.find(path); it != m_files.end()) {
       return stdexec::just(
@@ -163,7 +163,7 @@ class Fixture {
 };
 
 void read_tree(benchmark::State& state, const DirectoryTree& tree) {
-  const std::string name = Fixture::name(state.range(0));
+  const Path name = Fixture::name(state.range(0));
   for (auto _ : state) {
     std::expected<std::string, std::error_code> bytes =
         DirectoryTreeUtil::wait_read(DirectoryTreeUtil::read_whole(tree, name));

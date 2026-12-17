@@ -105,7 +105,7 @@ class RealDirectoryTree::Impl {
   // start_watcher() and then the watch, which never run at the same time, so
   // it needs no lock.
   mutable int m_inotify_fd = -1;
-  mutable std::map<int, std::filesystem::path> m_watch_descriptors;
+  mutable std::map<int, Path> m_watch_descriptors;
 
   // The wait on m_inotify_fd, stopped and joined on destruction.
   mutable stdexec::counting_scope m_watching;
@@ -131,20 +131,17 @@ class RealDirectoryTree::Impl {
   Impl& operator=(Impl&&) = delete;
 
   [[nodiscard]] std::expected<EntryInfo, std::error_code> status(
-      const std::filesystem::path& path) const;
+      Path path) const;
   [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls(
-      const std::filesystem::path& path) const;
+      Path path) const;
   [[nodiscard]] std::expected<std::shared_ptr<const OpenedFile>,
                               std::error_code>
-  open_file(const std::filesystem::path& path) const;
+  open_file(Path path) const;
   [[nodiscard]] Subscription subscribe_to_changes(
       const std::function<void(const DirectoryTreeDiff&)>& callback) const;
 
  private:
-  // Maps a tree-relative path onto an absolute one, or nullopt when it
-  // escapes the root.
-  [[nodiscard]] std::optional<std::filesystem::path> resolve(
-      const std::filesystem::path& path) const;
+  [[nodiscard]] std::filesystem::path resolve(Path path) const;
 
   // Creates the inotify descriptor, plants the initial watches, and starts
   // waiting on it. Called once, from the first subscribe_to_changes(), with
@@ -156,7 +153,7 @@ class RealDirectoryTree::Impl {
   // meaning.
   struct WatchTarget {
     std::filesystem::path absolute;
-    std::filesystem::path relative;  // `absolute` relative to the root.
+    Path relative;  // `absolute` relative to the root.
   };
 
   // Watches `target` and, recursively, every real subdirectory beneath it.
@@ -176,44 +173,26 @@ class RealDirectoryTree::Impl {
   void notify_subscribers(const DirectoryTreeDiff& diff) const;
 };
 
-std::optional<std::filesystem::path> RealDirectoryTree::Impl::resolve(
-    const std::filesystem::path& path) const {
-  return DirectoryTreeUtil::normalize(path).transform(
-      [this](const std::filesystem::path& normal) {
-        return normal.empty() ? m_root : m_root / normal;
-      });
+std::filesystem::path RealDirectoryTree::Impl::resolve(Path path) const {
+  return path.empty() ? m_root : m_root / path.native();
 }
 
 std::expected<EntryInfo, std::error_code> RealDirectoryTree::Impl::status(
-    const std::filesystem::path& path) const {
-  // An escape reads as "no such entry"; an on-disk failure is reported as the
-  // OS gave it, so a mount can tell a reader "permission denied" or "not a
-  // directory" rather than claiming the entry is missing.
-  const std::optional<std::filesystem::path> absolute = resolve(path);
-  if (!absolute.has_value()) {
-    return std::unexpected(
-        std::make_error_code(std::errc::no_such_file_or_directory));
-  }
+    Path path) const {
+  const std::filesystem::path absolute = resolve(path);
   // stat, not lstat: a symlink inside the root is followed, matching the
   // documented behaviour (and the lexical-only escape guard above).
   struct stat info {};
-  if (::stat(absolute->c_str(), &info) != 0) {
+  if (::stat(absolute.c_str(), &info) != 0) {
     return std::unexpected(last_error_code());
   }
   return make_info(info);
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code>
-RealDirectoryTree::Impl::ls(const std::filesystem::path& path) const {
-  // An escape reads as "no such entry"; a failure to open or read the
-  // directory is reported as the OS gave it. A present-but-empty vector (an
-  // empty directory) is a success.
-  const std::optional<std::filesystem::path> resolved = resolve(path);
-  if (!resolved.has_value()) {
-    return std::unexpected(
-        std::make_error_code(std::errc::no_such_file_or_directory));
-  }
-  const UniqueDir dir(::opendir(resolved->c_str()), &::closedir);
+RealDirectoryTree::Impl::ls(Path path) const {
+  const std::filesystem::path resolved = resolve(path);
+  const UniqueDir dir(::opendir(resolved.c_str()), &::closedir);
   if (dir == nullptr) {
     return std::unexpected(last_error_code());
   }
@@ -249,8 +228,7 @@ RealDirectoryTree::Impl::ls(const std::filesystem::path& path) const {
     if (::fstatat(dir_fd, entry->d_name, &info, 0) != 0) {
       continue;
     }
-    entries.push_back(
-        {.name = std::filesystem::path(name), .info = make_info(info)});
+    entries.push_back({.name = name, .info = make_info(info)});
   }
   return entries;
 }
@@ -279,7 +257,7 @@ void RealDirectoryTree::Impl::start_watcher() const {
 
   // Planted before this returns, so a change made once the subscription is in
   // place is queued for the watch even before it first runs.
-  add_watch({.absolute = m_root, .relative = std::filesystem::path{}});
+  add_watch({.absolute = m_root, .relative = {}});
   m_io.spawn_watch(
       m_inotify_fd, m_watching,
       [this]() noexcept {
@@ -316,12 +294,12 @@ void RealDirectoryTree::Impl::add_watch(const WatchTarget& target) const {
   std::error_code error;
   for (std::filesystem::directory_iterator it(target.absolute, error), end;
        !error && it != end; it.increment(error)) {
-    const std::filesystem::path relative =
-        target.relative / it->path().filename();
     std::error_code entry_error;
     const std::filesystem::file_status entry = it->symlink_status(entry_error);
     if (!entry_error && std::filesystem::is_directory(entry)) {
-      add_watch({.absolute = it->path(), .relative = relative});
+      add_watch({.absolute = it->path(),
+                 .relative = Path::intern(target.relative,
+                                          it->path().filename().native())});
     }
   }
 }
@@ -373,10 +351,8 @@ void RealDirectoryTree::Impl::drain_events() const {
           continue;  // An event on the directory itself, with no child named.
         }
 
-        const std::filesystem::path& directory = watched->second;
-        const std::filesystem::path relative =
-            directory.empty() ? std::filesystem::path(event->name)
-                              : directory / event->name;
+        const Path directory = watched->second;
+        const Path relative = directory / event->name;
 
         // Appearing and disappearing - a rename is one of each - change the
         // directory's entries too.
@@ -395,7 +371,8 @@ void RealDirectoryTree::Impl::drain_events() const {
         // subtree has already said may have changed.
         if ((event->mask & IN_ISDIR) != 0 &&
             (event->mask & (IN_CREATE | IN_MOVED_TO)) != 0) {
-          add_watch({.absolute = m_root / relative, .relative = relative});
+          add_watch(
+              {.absolute = m_root / relative.native(), .relative = relative});
         }
       }
     }
@@ -434,26 +411,21 @@ RealDirectoryTree::RealDirectoryTree(const std::filesystem::path& root,
 RealDirectoryTree::~RealDirectoryTree() = default;
 
 std::expected<EntryInfo, std::error_code> RealDirectoryTree::status_sync(
-    const std::filesystem::path& path,
+    Path path,
     const OpenContext& /*context*/) const {
   return m_impl->status(path);
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code>
-RealDirectoryTree::ls_sync(const std::filesystem::path& path,
-                           const OpenContext& /*context*/) const {
+RealDirectoryTree::ls_sync(Path path, const OpenContext& /*context*/) const {
   return m_impl->ls(path);
 }
 
 std::expected<std::shared_ptr<const OpenedFile>, std::error_code>
-RealDirectoryTree::Impl::open_file(const std::filesystem::path& path) const {
-  const std::optional<std::filesystem::path> resolved = resolve(path);
-  if (!resolved.has_value()) {
-    return std::unexpected(
-        std::make_error_code(std::errc::no_such_file_or_directory));
-  }
+RealDirectoryTree::Impl::open_file(Path path) const {
+  const std::filesystem::path resolved = resolve(path);
   std::expected<std::shared_ptr<const OpenedFile>, std::error_code> opened =
-      OpenedFileUtil::open(*resolved);
+      OpenedFileUtil::open(resolved);
   if (!opened.has_value()) {
     return std::unexpected(opened.error());
   }
@@ -464,22 +436,20 @@ RealDirectoryTree::Impl::open_file(const std::filesystem::path& path) const {
   return std::move(*opened);
 }
 
-StatusSender RealDirectoryTree::status(const std::filesystem::path& path,
+StatusSender RealDirectoryTree::status(Path path,
                                        const OpenContext& context) const {
   return stdexec::just() | stdexec::then([this, path, context] {
            return status_sync(path, context);
          });
 }
 
-ListSender RealDirectoryTree::ls(const std::filesystem::path& path,
-                                 const OpenContext& context) const {
+ListSender RealDirectoryTree::ls(Path path, const OpenContext& context) const {
   return stdexec::just() | stdexec::then([this, path, context] {
            return ls_sync(path, context);
          });
 }
 
-OpenSender RealDirectoryTree::open(const std::filesystem::path& path,
-                                   const OpenContext&) const {
+OpenSender RealDirectoryTree::open(Path path, const OpenContext&) const {
   return stdexec::just() |
          stdexec::then([this, path] { return m_impl->open_file(path); });
 }

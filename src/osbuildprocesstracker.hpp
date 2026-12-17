@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "path.hpp"
+
 #include "buildprocesstracker.hpp"
 
 #include <cstdint>
@@ -48,15 +50,14 @@ class OsBuildProcessTracker final : public BuildProcessTracker {
   /// not, in which case the process must not be let run.
   /// @pre @a process has not yet run any of its own code.
   [[nodiscard]] std::expected<Token, std::error_code> add(
-      const std::filesystem::path& output,
+      Path output,
       const ProcessHandle& process) override;
 
   /// Deletes the record `add` returned @a token for.
   void remove(Token token) noexcept override;
 
   /// The output whose build @a requester_pid belongs to, if any.
-  [[nodiscard]] std::optional<std::filesystem::path> find(
-      std::uint32_t requester_pid) override;
+  [[nodiscard]] std::optional<Path> find(std::uint32_t requester_pid) override;
 };
 
 }  // namespace makebelieve

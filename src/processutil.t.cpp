@@ -55,6 +55,7 @@
 #endif
 
 namespace {
+using makebelieve::Path;
 
 using namespace std::chrono_literals;
 
@@ -146,8 +147,8 @@ TEST_F(ProcessUtil, TracesFilesTheCommandReadAsInputs) {
   // The command read input.txt; the tracer should report it, by absolute path
   // under the working directory. (Files it read outside the root - cmake's own
   // install, say - are filtered out, so this stays about the command's inputs.)
-  const bool found =
-      std::ranges::any_of(result->inputs, [&](const makebelieve::Input& p) {
+  const bool found = std::ranges::any_of(
+      result->inputs, [&](const makebelieve::ProcessInput& p) {
         std::error_code ec;
         return std::filesystem::equivalent(p.path, work / "input.txt", ec);
       });
@@ -180,7 +181,7 @@ bool traced(const makebelieve::ProcessUtil::Result& result,
   const std::string expected =
       spelling(relative.empty() ? canonical_root : canonical_root / relative);
   return std::ranges::any_of(
-      result->inputs, [&](const makebelieve::Input& input) {
+      result->inputs, [&](const makebelieve::ProcessInput& input) {
         return spelling(input.path) == expected && (input.listed || !listed);
       });
 }
@@ -333,8 +334,8 @@ TEST_F(ProcessUtil, TracesInputsWhenWorkingDirectoryIsAShortPath) {
       run_in(short_work, print_file_command("input.txt"));
 
   ASSERT_TRUE(result.has_value());
-  const bool found =
-      std::ranges::any_of(result->inputs, [&](const makebelieve::Input& p) {
+  const bool found = std::ranges::any_of(
+      result->inputs, [&](const makebelieve::ProcessInput& p) {
         std::error_code ec;
         return std::filesystem::equivalent(p.path, work / "input.txt", ec);
       });
@@ -366,8 +367,8 @@ TEST_F(ProcessUtil, TracesInputsWhenWorkingDirectoryIsSymlinked) {
   std::filesystem::remove(link, ec);
 
   ASSERT_TRUE(result.has_value());
-  const bool found =
-      std::ranges::any_of(result->inputs, [&](const makebelieve::Input& p) {
+  const bool found = std::ranges::any_of(
+      result->inputs, [&](const makebelieve::ProcessInput& p) {
         std::error_code equivalent_ec;
         return std::filesystem::equivalent(p.path, work / "input.txt",
                                            equivalent_ec);
@@ -413,7 +414,7 @@ TEST_F(ProcessUtil, ReadsThroughASymlinkAndTracesItsTarget) {
   EXPECT_EQ(result->standard_output, "hello world");
   // The link too, as pointing it elsewhere changes what the command reads.
   EXPECT_EQ(result->inputs,
-            (std::vector<makebelieve::Input>{
+            (std::vector<makebelieve::ProcessInput>{
                 std::filesystem::canonical(work) / "link.txt",
                 std::filesystem::canonical(work) / "target.txt"}));
 }
@@ -436,14 +437,14 @@ struct RecordingBuildProcessTracker final : makebelieve::BuildProcessTracker {
   int added = 0;
   bool ran_before_adding = false;
   bool undone = false;
-  std::filesystem::path output;
+  Path output;
   makebelieve::ProcessHandle process;
 
   explicit RecordingBuildProcessTracker(std::filesystem::path created)
       : marker(std::move(created)) {}
 
   std::expected<Token, std::error_code> add(
-      const std::filesystem::path& built,
+      Path built,
       const makebelieve::ProcessHandle& launched) override {
     ++added;
     ran_before_adding = std::filesystem::exists(marker);
@@ -454,8 +455,7 @@ struct RecordingBuildProcessTracker final : makebelieve::BuildProcessTracker {
 
   void remove(Token /*token*/) noexcept override { undone = true; }
 
-  std::optional<std::filesystem::path> find(
-      std::uint32_t /*requester_pid*/) override {
+  std::optional<Path> find(std::uint32_t /*requester_pid*/) override {
     return std::nullopt;
   }
 };
@@ -468,15 +468,14 @@ struct RefusingBuildProcessTracker final : makebelieve::BuildProcessTracker {
       : refusal(error) {}
 
   std::expected<Token, std::error_code> add(
-      const std::filesystem::path& /*output*/,
+      Path /*output*/,
       const makebelieve::ProcessHandle& /*process*/) override {
     return std::unexpected(refusal);
   }
 
   void remove(Token /*token*/) noexcept override {}
 
-  std::optional<std::filesystem::path> find(
-      std::uint32_t /*requester_pid*/) override {
+  std::optional<Path> find(std::uint32_t /*requester_pid*/) override {
     return std::nullopt;
   }
 };
@@ -485,7 +484,7 @@ TEST_F(ProcessUtil, AddsTheCommandBeforeItRunsAndRemovesItAfter) {
   const std::filesystem::path marker = marker_file();
   std::filesystem::remove(marker);
   RecordingBuildProcessTracker recording(marker);
-  const std::filesystem::path k_output = "out/built.txt";
+  const Path k_output = "out/built.txt";
   const makebelieve::ProcessUtil::Result result = std::get<0>(
       stdexec::sync_wait(makebelieve::ProcessUtil::run(
                              io, work,
@@ -535,7 +534,7 @@ struct CallingBuildProcessTracker final : makebelieve::BuildProcessTracker {
       : on_add(std::move(call)) {}
 
   std::expected<Token, std::error_code> add(
-      const std::filesystem::path& /*output*/,
+      Path /*output*/,
       const makebelieve::ProcessHandle& process) override {
     on_add(process);
     return Token{1};
@@ -543,8 +542,7 @@ struct CallingBuildProcessTracker final : makebelieve::BuildProcessTracker {
 
   void remove(Token /*token*/) noexcept override {}
 
-  std::optional<std::filesystem::path> find(
-      std::uint32_t /*requester_pid*/) override {
+  std::optional<Path> find(std::uint32_t /*requester_pid*/) override {
     return std::nullopt;
   }
 };
@@ -900,7 +898,7 @@ TEST_F(ProcessUtil, ReadsThroughAnAbsoluteDirectorySymlinkAndTracesTheTarget) {
   EXPECT_EQ(result->standard_output, "hello world");
   // The link, the directory it leads to, and the file in it: each a lookup.
   EXPECT_EQ(result->inputs,
-            (std::vector<makebelieve::Input>{
+            (std::vector<makebelieve::ProcessInput>{
                 std::filesystem::canonical(work) / "linkdir",
                 std::filesystem::canonical(work) / "sub",
                 std::filesystem::canonical(work) / "sub" / "c.txt"}));
@@ -1151,10 +1149,10 @@ TEST_F(ProcessUtil, TracesAChildGivenATracingVariableInAnotherCase) {
 
   ASSERT_TRUE(result.has_value()) << result.error().message();
   EXPECT_EQ(result->standard_output, "hello world");
-  EXPECT_TRUE(
-      std::ranges::any_of(result->inputs, [](const makebelieve::Input& input) {
-        return input.path.filename() == "input.txt";
-      }));
+  EXPECT_TRUE(std::ranges::any_of(result->inputs,
+                                  [](const makebelieve::ProcessInput& input) {
+                                    return input.path.filename() == "input.txt";
+                                  }));
 }
 
 // Once a read cannot be recorded the command has lost a dependency, so it is
@@ -1182,10 +1180,10 @@ TEST_F(ProcessUtil, TracesAChildGivenAnEnvironmentWithoutTracing) {
 
   ASSERT_TRUE(result.has_value()) << result.error().message();
   EXPECT_EQ(result->standard_output, "hello world");
-  EXPECT_TRUE(
-      std::ranges::any_of(result->inputs, [](const makebelieve::Input& input) {
-        return input.path.filename() == "input.txt";
-      }));
+  EXPECT_TRUE(std::ranges::any_of(result->inputs,
+                                  [](const makebelieve::ProcessInput& input) {
+                                    return input.path.filename() == "input.txt";
+                                  }));
 }
 #endif
 

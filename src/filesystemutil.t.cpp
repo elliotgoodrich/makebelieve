@@ -16,6 +16,7 @@
 #endif
 
 namespace {
+using makebelieve::Path;
 
 TEST(FileSystemUtil, PathTextRoundTripsUnicode) {
   using makebelieve::FileSystemUtil;
@@ -178,8 +179,8 @@ TEST(WriteFile, ReportsAMissingDirectory) {
 }
 
 TEST(PathKey, FoldsCaseOnlyWhereTheFilesystemDoes) {
-  const std::filesystem::path lower = std::filesystem::path("src") / "config.h";
-  const std::filesystem::path upper = std::filesystem::path("SRC") / "CONFIG.H";
+  const Path lower = Path("src") / "config.h";
+  const Path upper = Path("SRC") / "CONFIG.H";
 #ifdef _WIN32
   EXPECT_EQ(makebelieve::FileSystemUtil::path_key(lower),
             makebelieve::FileSystemUtil::path_key(upper));
@@ -187,7 +188,7 @@ TEST(PathKey, FoldsCaseOnlyWhereTheFilesystemDoes) {
   EXPECT_NE(makebelieve::FileSystemUtil::path_key(lower),
             makebelieve::FileSystemUtil::path_key(upper));
 #endif
-  EXPECT_EQ(makebelieve::FileSystemUtil::path_key({}), std::filesystem::path());
+  EXPECT_EQ(makebelieve::FileSystemUtil::path_key({}), Path());
 }
 
 TEST(Hide, HidesADirectory) {

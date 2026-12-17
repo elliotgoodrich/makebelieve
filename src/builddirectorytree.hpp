@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "path.hpp"
+
 #include "commandrunner.hpp"
 #include "directorytree.hpp"
 #include "manifest.hpp"
@@ -135,6 +137,8 @@ class BuildDirectoryTree : public DirectoryTree {
   // Pimpl not necessary but kind of nice to keep things rebuilding quickly
   class Impl;
   std::unique_ptr<Impl> m_impl;
+  [[nodiscard]] bool needs_lookup(Path prefix,
+                                  const OpenContext& context) const override;
 
   friend class BuildDirectoryTreeTestUtil;
 
@@ -239,27 +243,26 @@ class BuildDirectoryTree : public DirectoryTree {
   /// there, or that nothing is. One that looked up an output still to be built
   /// saw what it was before, so goes out of date once it is built - unless it
   /// then opened it, which waits for that build.
-  [[nodiscard]] StatusSender status(
-      const std::filesystem::path& path,
-      const OpenContext& context = {}) const override;
+  [[nodiscard]] StatusSender status(Path path, const OpenContext& context = {})
+      const override;
 
   /// The entries of the directory at @a path, once any hold lets a listing of
   /// it through. Asked for the command of one of our builds, as for status(),
   /// that build depends on them too.
-  [[nodiscard]] ListSender ls(const std::filesystem::path& path,
+  [[nodiscard]] ListSender ls(Path path,
                               const OpenContext& context = {}) const override;
 
   /// The entry at @a path as it is now, as status() gives it but without
   /// waiting for any hold - and so maybe as it was before what a hold waits
   /// for is built. Recorded as status() records it.
   [[nodiscard]] std::expected<EntryInfo, std::error_code> status_sync(
-      const std::filesystem::path& path,
+      Path path,
       const OpenContext& context = {}) const;
 
   /// The entries of the directory at @a path as they are now, as status_sync()
   /// is to status().
   [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls_sync(
-      const std::filesystem::path& path,
+      Path path,
       const OpenContext& context = {}) const;
 
   using DirectoryTree::open;
@@ -268,7 +271,7 @@ class BuildDirectoryTree : public DirectoryTree {
   /// returns its opened file once up to date, or the error of the failed build
   /// it waited on - or fails as the coordinator's `wait` does, for a request
   /// @a context says it cannot let wait.
-  [[nodiscard]] OpenSender open(const std::filesystem::path& path,
+  [[nodiscard]] OpenSender open(Path path,
                                 const OpenContext& context = {}) const override;
   /// With `BuildMode::all`, treats every declared output as already opened:
   /// starts building each that is not up to date, so it is in place before
@@ -350,10 +353,9 @@ class BuildDirectoryTreeTestUtil {
   /// hold lasts until the returned Subscription is destroyed; a look already
   /// waiting goes on waiting for @a output.
   /// @pre The returned Subscription does not outlive this tree.
-  [[nodiscard]] static Subscription hold_lookups(
-      const BuildDirectoryTree& tree,
-      const std::filesystem::path& directory,
-      const std::filesystem::path& output);
+  [[nodiscard]] static Subscription hold_lookups(const BuildDirectoryTree& tree,
+                                                 Path directory,
+                                                 Path output);
 };
 
 }  // namespace makebelieve

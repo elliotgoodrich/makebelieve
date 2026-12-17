@@ -225,10 +225,9 @@ std::error_code FileSystemUtil::write_file(
   }
 }
 
-std::filesystem::path FileSystemUtil::path_key(
-    const std::filesystem::path& path) {
+Path FileSystemUtil::path_key(Path path) {
 #ifdef _WIN32
-  const std::wstring& native = path.native();
+  const std::wstring native = path.native();
   if (native.empty()) {
     return path;
   }

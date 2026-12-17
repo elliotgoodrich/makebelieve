@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "path.hpp"
 #include "tracer.hpp"
 
 #include <exec/any_sender_of.hpp>
@@ -15,9 +16,9 @@
 #include <functional>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -62,7 +63,7 @@ using EntryInfo = std::variant<FileInfo, DirectoryInfo>;
 /// directory.
 class TreeEntry {
  public:
-  std::filesystem::path name;
+  Path name;
   EntryInfo info;
 };
 
@@ -97,13 +98,13 @@ class DirectoryTreeDiff {
   bool everything_dirty = false;
 
   /// Files whose content changed where they are.
-  std::set<std::filesystem::path> changed_paths;
+  std::unordered_set<Path> changed_paths;
 
   /// Directories that are still there but whose entries changed.
-  std::set<std::filesystem::path> changed_listings;
+  std::unordered_set<Path> changed_listings;
 
   /// Paths that came or went, along with anything beneath them.
-  std::set<std::filesystem::path> changed_subtrees;
+  std::unordered_set<Path> changed_subtrees;
 
   /// Whether this says nothing has changed.
   [[nodiscard]] bool empty() const {
@@ -113,15 +114,15 @@ class DirectoryTreeDiff {
 
   /// Whether what is at @a path is named as changed, in any of the sets or by
   /// lying in a changed subtree.
-  [[nodiscard]] bool changes(const std::filesystem::path& path) const {
+  [[nodiscard]] bool changes(Path path) const {
     if (changed_paths.contains(path) || changed_listings.contains(path)) {
       return true;
     }
-    for (std::filesystem::path at = path;; at = at.parent_path()) {
+    for (Path at = path;; at = at.parent()) {
       if (changed_subtrees.contains(at)) {
         return true;
       }
-      if (at.empty() || at == at.parent_path()) {
+      if (at.empty()) {
         return false;
       }
     }
@@ -209,11 +210,15 @@ class OpenedFile {
 /// @class DirectoryTree
 /// An abstract base class to describe an observable directory tree.
 class DirectoryTree {
+  // A disk-backed tree can have entries we have never seen.
+  [[nodiscard]] virtual bool needs_lookup(Path, const OpenContext&) const {
+    return true;
+  }
+
  public:
   virtual ~DirectoryTree() = default;
 
-  /// The entry at @a path, or an error_code when it is missing, unreachable,
-  /// or escapes the root.
+  /// The entry at @a path, or an error_code when it is missing or unreachable.
   ///
   /// @a context identifies the requester, as for open(). A tree that depends
   /// on who looks at what, as a `BuildDirectoryTree` does, takes a look on
@@ -231,15 +236,33 @@ class DirectoryTree {
   ///
   /// Completion follows the @link FileSender threading contract.
   [[nodiscard]] virtual StatusSender status(
-      const std::filesystem::path& path,
+      Path path,
       const OpenContext& context = {}) const = 0;
+
+  /// Resolve a mount request to a key for status(). FUSE supplies one
+  /// child under a known parent. WinFsp supplies a full name from the root.
+  /// A miss can be final for a tree whose entries are already interned.
+  [[nodiscard]] std::optional<Path> lookup(Path parent,
+                                           PathName name,
+                                           const OpenContext& context) const {
+    const std::optional<Path> key =
+        parent.empty() ? Path::find(name) : Path::find(parent, name);
+    if (key) {
+      return key;
+    }
+    const Path prefix = parent.empty() ? Path::longest_prefix(name) : parent;
+    if (!needs_lookup(prefix, context)) {
+      return std::nullopt;
+    }
+    return parent / name;
+  }
 
   /// The children of @a path, or an error_code when it cannot be listed. An
   /// existing but empty directory yields an empty vector, in no particular
   /// order. @a context is as for status(): a listing for a requester depends
   /// on the directory's entries, and may wait as a look may.
   [[nodiscard]] virtual ListSender ls(
-      const std::filesystem::path& path,
+      Path path,
       const OpenContext& context = {}) const = 0;
 
   /// Opens @a path and retains its file identity for the life of the handle.
@@ -248,7 +271,7 @@ class DirectoryTree {
   /// detaches this reader without stopping a build shared by other readers.
   /// Completion follows the @link FileSender threading contract.
   [[nodiscard]] virtual OpenSender open(
-      const std::filesystem::path& path,
+      Path path,
       const OpenContext& context = {}) const = 0;
 
   /// Subscribes to changes in this object by calling @a callback and returns an

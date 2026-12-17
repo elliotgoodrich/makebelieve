@@ -244,7 +244,7 @@ class SharedStatus {
 // that is missing, or cannot be read or decoded, is an error rather than an
 // empty list, since tracing is required and a lost read is a lost
 // dependency.
-std::expected<std::vector<Input>, std::error_code> read_trace_log(
+std::expected<std::vector<ProcessInput>, std::error_code> read_trace_log(
     const std::filesystem::path& log) {
   std::ifstream stream(log, std::ios::binary);
   if (!stream) {
@@ -254,7 +254,7 @@ std::expected<std::vector<Input>, std::error_code> read_trace_log(
             ? std::make_error_code(std::errc::io_error)
             : std::make_error_code(std::errc::no_such_file_or_directory));
   }
-  std::vector<Input> inputs;
+  std::vector<ProcessInput> inputs;
   std::string line;
   while (std::getline(stream, line)) {
     if (!line.empty() && line.back() == '\r') {
@@ -549,8 +549,8 @@ class TracingSession {
   // What the command and everything it started looked at - or why it cannot
   // be known: a hook reported a failure, none reported installing, or the
   // log could not be read. @pre Everything traced has exited.
-  [[nodiscard]] std::expected<std::vector<Input>, std::error_code> take_inputs()
-      const {
+  [[nodiscard]] std::expected<std::vector<ProcessInput>, std::error_code>
+  take_inputs() const {
     if (const std::error_code error = m_status.verdict()) {
       return std::unexpected(error);
     }
@@ -631,8 +631,8 @@ class ChildProcess {
     const std::filesystem::path& working_directory;
     HANDLE standard_output;
     HANDLE standard_error;
-    BuildProcessTracker& tracker;         // added to before the command runs
-    const std::filesystem::path& output;  // what to add the command under
+    BuildProcessTracker& tracker;  // added to before the command runs
+    Path output;                   // what to add the command under
     // Set to the command's record in the tracker as soon as it is added, for
     // the caller to remove.
     std::optional<BuildProcessTracker::Token>& added_as;
@@ -841,7 +841,7 @@ exec::task<ProcessUtil::Result> ProcessUtil::run_task(
     std::filesystem::path working_directory,
     std::string command,
     BuildProcessTracker& tracker,
-    std::filesystem::path output,
+    Path output,
     stdexec::inplace_stop_token stop,
     CaptureOptions options) {
   if (stop.stop_requested()) {
@@ -1001,7 +1001,7 @@ exec::task<ProcessUtil::Result> ProcessUtil::run_task(
   if (terminate_error) {
     co_return std::unexpected(terminate_error);
   }
-  std::expected<std::vector<Input>, std::error_code> inputs =
+  std::expected<std::vector<ProcessInput>, std::error_code> inputs =
       (*tracing)->take_inputs();
   if (!inputs.has_value()) {
     co_return std::unexpected(inputs.error());

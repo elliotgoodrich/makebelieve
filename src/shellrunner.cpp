@@ -141,14 +141,13 @@ std::string substitute_out(std::string_view command,
 // outputs under @a mountpoint, as an absolute path; any other is left
 // relative to the working directory.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): named by the comment
-std::filesystem::path in_mount(const std::filesystem::path& directory,
+std::filesystem::path in_mount(Path directory,
                                const std::filesystem::path& mountpoint) {
-  const std::string text = FileSystemUtil::path_to_utf8(directory);
-  if (text == "@" || text.starts_with(k_generated_prefix)) {
-    return mountpoint / FileSystemUtil::path_from_utf8(text.substr(
-                            std::min(text.size(), k_generated_prefix.size())));
+  static const Path outputs = "@";
+  if (directory.is_within(outputs)) {
+    return mountpoint / directory.relative_to(outputs).native();
   }
-  return directory;
+  return directory.native();
 }
 
 // Replaces every `@/<path>` in @a command with that output's path under
@@ -268,7 +267,7 @@ std::error_code take(const std::filesystem::path& written,
 // Recasts absolute traced input paths into paths relative to @a root - the
 // root itself, which a command may list, as the empty path - dropping any that
 // fall outside it.
-std::vector<Input> relativize(const std::vector<Input>& inputs,
+std::vector<Input> relativize(const std::vector<ProcessInput>& inputs,
                               const std::filesystem::path& root) {
   // relative() is lexical, so it only cancels root against an input whose
   // leading components match exactly. Traced inputs are canonicalised and can
@@ -282,7 +281,7 @@ std::vector<Input> relativize(const std::vector<Input>& inputs,
 
   std::vector<Input> result;
   result.reserve(inputs.size());
-  for (const Input& input : inputs) {
+  for (const ProcessInput& input : inputs) {
     std::error_code relative_ec;
     const std::filesystem::path relative =
         std::filesystem::relative(input.path, canonical_root, relative_ec);
@@ -293,8 +292,7 @@ std::vector<Input> relativize(const std::vector<Input>& inputs,
     if (normal.begin() != normal.end() && *normal.begin() == "..") {
       continue;  // escapes the root
     }
-    result.emplace_back(normal == "." ? std::filesystem::path() : normal,
-                        input.listed);
+    result.emplace_back(normal.native(), input.listed);
   }
   return result;
 }
@@ -303,12 +301,11 @@ std::vector<Input> relativize(const std::vector<Input>& inputs,
 // the directory output @a output: a hash of its path, so nested outputs and
 // any characters in their names need no care. Stable from one run to the
 // next, so each build of an output finds what the last one left.
-std::string directory_key(const std::filesystem::path& output) {
+std::string directory_key(Path output) {
   constexpr std::uint64_t k_offset = 0xcbf29ce484222325ULL;
   constexpr std::uint64_t k_prime = 0x100000001b3ULL;
   std::uint64_t hash = k_offset;
-  for (const char c :
-       FileSystemUtil::path_to_utf8(FileSystemUtil::path_key(output))) {
+  for (const char c : std::format("{}", FileSystemUtil::path_key(output))) {
     hash = (hash ^ static_cast<unsigned char>(c)) * k_prime;
   }
   return std::format("{:016x}", hash);
@@ -378,20 +375,18 @@ exec::task<BuildResult> detail::run_shell_command(
   // unavailable. The parser has already held the path to one inside the
   // working directory.
   if (command.action == Manifest::Action::Copy) {
-    const std::filesystem::path source =
-        FileSystemUtil::path_from_utf8(command.text);
+    const Path source = command.text;
+    const std::filesystem::path source_path =
+        working_directory / source.native();
     // The reader sees the output, so the source's own error - that it does
     // not exist, say - would read as being about the output. The source is
     // still its input, so creating or fixing it retries the copy: a tracer
     // records only the files that opened, so nothing else would.
-    if (const std::error_code error =
-            copy_into(working_directory / source, kept)) {
+    if (const std::error_code error = copy_into(source_path, kept)) {
       co_return std::unexpected(BuildFailure(
           make_error_code(BuildError::copy_source_unreadable), {source},
-          with_reason(
-              {}, "cannot copy [" + FileSystemUtil::path_to_utf8(source) +
-                      "]: " +
-                      explain(error, working_directory / source).message())));
+          with_reason({}, std::format("cannot copy [{}]: {}", source,
+                                      explain(error, source_path).message()))));
     }
     discard_kept.dismiss();
     co_return BuildOutput{.content = std::move(kept), .inputs = {source}};

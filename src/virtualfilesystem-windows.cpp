@@ -23,7 +23,6 @@
 #include <filesystem>
 #include <format>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -129,18 +128,12 @@ using NotifyBuffer = RecordBuffer<FSP_FSCTL_NOTIFY_INFO, MAX_PATH>;
 // WinFsp names paths from the volume root with backslashes and a leading
 // separator, which is how the root itself arrives as "\". A DirectoryTree
 // wants them relative to its own root, with the root as the empty path.
-std::filesystem::path to_tree_path(PWSTR name) {
+PathString to_tree_path(PWSTR name) {
   std::wstring_view view(name);
   if (!view.empty() && view.front() == L'\\') {
     view.remove_prefix(1);
   }
-  return {view};
-}
-
-// The reverse, for naming a path in a change notification.
-std::wstring to_volume_path(std::filesystem::path path) {
-  path.make_preferred();
-  return L"\\" + path.wstring();
+  return PathString(view);
 }
 
 // MSVC's file_clock already counts 100ns ticks from the Windows epoch, which
@@ -269,7 +262,7 @@ std::filesystem::path normalize_mountpoint(
 // "added".
 enum class ChangeKind : std::uint8_t { modified, added };
 
-using Changes = std::map<std::filesystem::path, ChangeKind>;
+using Changes = std::unordered_map<Path, ChangeKind>;
 
 // What @a diff asks to be announced: a path that came or went as added -
 // which of the two settled when it is announced, by whether it still exists -
@@ -278,10 +271,10 @@ using Changes = std::map<std::filesystem::path, ChangeKind>;
 // event.
 Changes to_changes(const DirectoryTreeDiff& diff) {
   Changes changes;
-  for (const std::filesystem::path& path : diff.changed_subtrees) {
+  for (const Path path : diff.changed_subtrees) {
     changes.emplace(path, ChangeKind::added);
   }
-  for (const std::filesystem::path& path : diff.changed_paths) {
+  for (const Path path : diff.changed_paths) {
     changes.emplace(path, ChangeKind::modified);
   }
   return changes;
@@ -571,7 +564,8 @@ class VirtualFileSystem::Impl {
   // What Open hands back to WinFsp and every later operation on that handle
   // hands us - one per handle, see UmFileContextIsUserContext2.
   struct OpenFile {
-    std::filesystem::path path;
+    // The dispatcher resolves this native request before asking for status.
+    PathString pending_name;
     Path key;
 
     // Set once an open to read the file completes, and what its reads - and
@@ -763,7 +757,7 @@ class VirtualFileSystem::Impl {
                 PVOID* file_context,
                 FSP_FSCTL_FILE_INFO* file_info) {
     auto handle = std::make_unique<OpenFile>();
-    handle->path = to_tree_path(name);
+    handle->pending_name = to_tree_path(name);
     handle->requester = requester();
     handle->create_options = create_options;
     *file_info = {.FileAttributes = assumed_attributes(name)};
@@ -783,8 +777,6 @@ class VirtualFileSystem::Impl {
       return STATUS_NOT_A_DIRECTORY;
     }
     if (!is_directory) {
-      // Only successful file opens add names to the mount's pool.
-      handle.key = m_pool.intern(handle.path);
       remember(handle.key);
       const std::lock_guard<std::mutex> lock(m_open_mutex);
       ++m_open_counts[handle.key];
@@ -862,12 +854,18 @@ class VirtualFileSystem::Impl {
     std::shared_ptr<PendingResponse> pending;
     NTSTATUS result = STATUS_PENDING;
     try {
+      const std::optional<Path> key = self->m_tree.lookup(
+          {}, std::exchange(handle->pending_name, {}), handle->requester);
+      if (!key) {
+        self->close(handle);
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+      }
+      handle->key = *key;
       pending = std::make_shared<PendingResponse>(*self, *response);
       pending->unopened = handle;
       // A stat is an open for attributes alone, which reaches the tree no
       // further than this, so a build depends on what it finds here.
-      StatusSender looked =
-          self->m_tree.status(handle->path, handle->requester);
+      StatusSender looked = self->m_tree.status(handle->key, handle->requester);
       SenderUtil::start_eagerly(
           std::move(looked), self->m_request_stop.get_token(),
           self->m_file_io.get_scheduler(), self->m_requests.get_token(),
@@ -958,7 +956,7 @@ class VirtualFileSystem::Impl {
                       OpenFile* handle) {
     NTSTATUS result = STATUS_PENDING;
     SenderUtil::start_eagerly(
-        m_tree.ls(handle->path, handle->requester), m_request_stop.get_token(),
+        m_tree.ls(handle->key, handle->requester), m_request_stop.get_token(),
         m_file_io.get_scheduler(), m_requests.get_token(),
         [pending, handle, &result](FileOutcome<std::vector<TreeEntry>> listing,
                                    bool at_once) noexcept {
@@ -979,7 +977,7 @@ class VirtualFileSystem::Impl {
                              OpenFile* handle,
                              std::uint32_t caller) {
     // Owned by the pending response until it replies, which is below.
-    const std::filesystem::path path = handle->path;
+    const Path path = handle->key;
     TraceAsyncScope trace;
     if (g_tracer) {
       trace.open(m_reader_lanes, calling_process(caller), path);
@@ -1054,7 +1052,7 @@ class VirtualFileSystem::Impl {
     // Outside m_open_mutex: this runs on a dispatcher thread, and the notifier
     // takes these two locks the other way round.
     if (last) {
-      release_deferred(handle.path);
+      release_deferred(handle.key);
     }
   }
 
@@ -1078,7 +1076,7 @@ class VirtualFileSystem::Impl {
     try {
       stdexec::spawn(
           stdexec::starts_on(m_file_io.get_scheduler(),
-                             finish_read(pending, handle->file, handle->path,
+                             finish_read(pending, handle->file, handle->key,
                                          buffer, offset, length)) |
               stdexec::upon_error([](std::exception_ptr) noexcept {}),
           m_requests.get_token());
@@ -1088,7 +1086,7 @@ class VirtualFileSystem::Impl {
   }
   exec::task<void> finish_read(std::shared_ptr<PendingResponse> pending,
                                std::shared_ptr<const OpenedFile> file,
-                               std::filesystem::path path,
+                               Path path,
                                PVOID buffer,
                                UINT64 offset,
                                ULONG length) {
@@ -1135,7 +1133,7 @@ class VirtualFileSystem::Impl {
     }
     // Nobody's look, so answered at once.
     const std::expected<EntryInfo, std::error_code> status =
-        DirectoryTreeUtil::status(m_tree, handle->path);
+        DirectoryTreeUtil::status(m_tree, handle->key);
     if (!status.has_value()) {
       return to_ntstatus(status.error());
     }
@@ -1163,7 +1161,7 @@ class VirtualFileSystem::Impl {
     try {
       pending = std::make_shared<PendingResponse>(*self, *response);
       SenderUtil::start_eagerly(
-          self->m_tree.status(handle->path, handle->requester),
+          self->m_tree.status(handle->key, handle->requester),
           self->m_request_stop.get_token(), self->m_file_io.get_scheduler(),
           self->m_requests.get_token(),
           [pending, &result](FileOutcome<EntryInfo> outcome,
@@ -1225,7 +1223,7 @@ class VirtualFileSystem::Impl {
     // opened it waited, if there was anything to wait for, in list_ahead(),
     // and depends on its entries since.
     const std::expected<std::vector<TreeEntry>, std::error_code> listing =
-        DirectoryTreeUtil::ls(m_tree, handle->path);
+        DirectoryTreeUtil::ls(m_tree, handle->key);
     return read_listing(handle, &listing, marker, buffer, length,
                         bytes_transferred);
   }
@@ -1266,11 +1264,11 @@ class VirtualFileSystem::Impl {
 
     // Windows expects the dot entries from every directory but the volume
     // root, where there is no parent to name. Nobody's looks, so at once.
-    if (!handle->path.empty()) {
+    if (!handle->key.empty()) {
       const std::expected<EntryInfo, std::error_code> self =
-          DirectoryTreeUtil::status(m_tree, handle->path);
+          DirectoryTreeUtil::status(m_tree, handle->key);
       const std::expected<EntryInfo, std::error_code> parent =
-          DirectoryTreeUtil::status(m_tree, handle->path.parent_path());
+          DirectoryTreeUtil::status(m_tree, handle->key.parent());
       if (self.has_value() && !add_dir_entry(handle, L".", *self, result)) {
         return;
       }
@@ -1282,14 +1280,14 @@ class VirtualFileSystem::Impl {
 
     for (const TreeEntry& entry : *entries) {
       // TreeEntry::name is the leaf name only.
-      if (!add_dir_entry(handle, entry.name.wstring(), entry.info, result)) {
+      if (!add_dir_entry(handle, entry.name.filename(), entry.info, result)) {
         return;
       }
     }
   }
 
   static bool add_dir_entry(OpenFile* handle,
-                            const std::wstring& name,
+                            PathName name,
                             const EntryInfo& status,
                             PNTSTATUS result) {
     if (name.size() > DirEntryBuffer::max_name_chars) {
@@ -1374,8 +1372,8 @@ class VirtualFileSystem::Impl {
           m_everything_dirty = false;
           m_pending.clear();
           const std::lock_guard<std::mutex> known_lock(m_known_mutex);
-          for (Path path : m_known) {
-            batch.emplace(path.native(), ChangeKind::modified);
+          for (const Path path : m_known) {
+            batch.emplace(path, ChangeKind::modified);
           }
         } else {
           batch = std::exchange(m_pending, {});
@@ -1428,10 +1426,9 @@ class VirtualFileSystem::Impl {
     }
   }
 
-  [[nodiscard]] bool is_open(const std::filesystem::path& path) {
+  [[nodiscard]] bool is_open(Path path) {
     const std::lock_guard<std::mutex> lock(m_open_mutex);
-    const auto key = m_pool.find(path);
-    return key && m_open_counts.contains(*key);
+    return m_open_counts.contains(path);
   }
 
   // Holds changes to files that are open until cleanup() lets them out.
@@ -1462,7 +1459,7 @@ class VirtualFileSystem::Impl {
   }
 
   // Requeues the change parked against @a path, if there is one.
-  void release_deferred(const std::filesystem::path& path) {
+  void release_deferred(Path path) {
     {
       const std::lock_guard<std::mutex> lock(m_notify_mutex);
       const auto it = m_deferred.find(path);
@@ -1482,23 +1479,22 @@ class VirtualFileSystem::Impl {
   // pushed anywhere, because FileInfoTimeout is 0 and Windows caches none of
   // it: a reader that comes back after this reaches the tree and gets whatever
   // is there now.
-  void notify(const std::filesystem::path& path, ChangeKind kind) {
-    const std::wstring name = to_volume_path(path);
+  void notify(Path key, ChangeKind kind) {
+    const PathString path = key.native();
+    const std::wstring name = L"\\" + path;
     if (name.size() > NotifyBuffer::max_name_chars) {
       return;
     }
 
     // Nobody's look, so told what is there now, never made to wait.
     const std::expected<EntryInfo, std::error_code> status =
-        DirectoryTreeUtil::status(m_tree, path);
+        DirectoryTreeUtil::status(m_tree, key);
     const bool present = status.has_value();
     if (!present) {
       // Gone from the tree. Forget it, so a path that comes back is re-learned
       // by the open that finds it.
       const std::lock_guard<std::mutex> lock(m_known_mutex);
-      if (const auto key = m_pool.find(path)) {
-        m_known.erase(*key);
-      }
+      m_known.erase(key);
     }
 
     struct Announcement {
@@ -1558,7 +1554,6 @@ class VirtualFileSystem::Impl {
 
   // Files something has opened through us, and so the candidate set for an
   // "everything changed" notification.
-  PathPool m_pool;
   std::mutex m_known_mutex;
   std::unordered_set<Path> m_known;
 

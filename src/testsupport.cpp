@@ -25,18 +25,16 @@ namespace makebelieve {
 
 ForwardingTree::ForwardingTree(const DirectoryTree& inner) : m_inner(inner) {}
 
-StatusSender ForwardingTree::status(const std::filesystem::path& path,
+StatusSender ForwardingTree::status(Path path,
                                     const OpenContext& context) const {
   return m_inner.status(path, context);
 }
 
-ListSender ForwardingTree::ls(const std::filesystem::path& path,
-                              const OpenContext& context) const {
+ListSender ForwardingTree::ls(Path path, const OpenContext& context) const {
   return m_inner.ls(path, context);
 }
 
-OpenSender ForwardingTree::open(const std::filesystem::path& path,
-                                const OpenContext& context) const {
+OpenSender ForwardingTree::open(Path path, const OpenContext& context) const {
   return m_inner.open(path, context);
 }
 
@@ -243,7 +241,7 @@ void HoldingTree::hold() {
   m_state->released = false;
 }
 
-bool HoldingTree::holds_look(const std::filesystem::path& path,
+bool HoldingTree::holds_look(Path path,
                              bool listing,
                              const OpenContext& context) const {
   if (!m_holds.looks_beneath.has_value() || context.requester_pid == 0) {
@@ -259,8 +257,7 @@ bool HoldingTree::holds_look(const std::filesystem::path& path,
          (listing && path == *m_holds.looks_beneath);
 }
 
-StatusSender HoldingTree::status(const std::filesystem::path& path,
-                                 const OpenContext& context) const {
+StatusSender HoldingTree::status(Path path, const OpenContext& context) const {
   // Asked only once let through, so it says what is there then: a sender is
   // started only once awaited.
   StatusSender looked = ForwardingTree::status(path, context);
@@ -270,8 +267,7 @@ StatusSender HoldingTree::status(const std::filesystem::path& path,
   return m_state->held_then(std::move(looked));
 }
 
-ListSender HoldingTree::ls(const std::filesystem::path& path,
-                           const OpenContext& context) const {
+ListSender HoldingTree::ls(Path path, const OpenContext& context) const {
   ListSender listed = ForwardingTree::ls(path, context);
   if (!holds_look(path, true, context)) {
     return listed;
@@ -279,8 +275,7 @@ ListSender HoldingTree::ls(const std::filesystem::path& path,
   return m_state->held_then(std::move(listed));
 }
 
-OpenSender HoldingTree::open(const std::filesystem::path& path,
-                             const OpenContext& context) const {
+OpenSender HoldingTree::open(Path path, const OpenContext& context) const {
   OpenSender opened = ForwardingTree::open(path, context);
   if (m_holds.reads && m_holds.reads(path)) {
     opened = TestSupportUtil::read_through(

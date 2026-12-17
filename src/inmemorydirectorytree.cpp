@@ -92,10 +92,9 @@ class InMemoryDirectoryTree::Impl {
 
   using Entries = std::unordered_map<Path, Node>;
 
-  std::unique_ptr<PathPool> m_pool = std::make_unique<PathPool>();
   Entries m_entries{{Path{}, Node{.value = Directory{}}}};
 
-  // Guards m_pool and m_entries, shared for readers and exclusive for
+  // Guards m_entries, shared for readers and exclusive for
   // mutators. A mutator releases it before notifying subscribers, so a
   // callback that reads back through the tree takes a fresh shared lock.
   mutable std::shared_mutex m_mutex;
@@ -108,78 +107,65 @@ class InMemoryDirectoryTree::Impl {
       m_subscribers;
 
  public:
-  void write_file(const std::filesystem::path& path, StoredFile file) {
-    const std::optional<std::filesystem::path> normalized =
-        DirectoryTreeUtil::normalize(path);
-    assert(normalized.has_value() && !normalized->empty() &&
-           "write_file() needs a path under the root");
+  void write_file(Path path, StoredFile file) {
+    assert(!path.empty() && "write_file() needs a path under the root");
 
     DirectoryTreeDiff diff;
     {
       const std::unique_lock lock(m_mutex);
-      const Path key = m_pool->intern(*normalized);
 
-      const auto it = m_entries.find(key);
+      const auto it = m_entries.find(path);
       assert((it == m_entries.end() ||
               !std::holds_alternative<Directory>(it->second.value)) &&
              "write_file() must not target an existing directory");
 
       if (it == m_entries.end()) {
-        diff.changed_listings = {normalized->parent_path()};
-        diff.changed_subtrees = {*normalized};
-        add_entry(key, Node{.value = std::move(file)});
+        diff.changed_listings = {path.parent()};
+        diff.changed_subtrees = {path};
+        add_entry(path, Node{.value = std::move(file)});
       } else {
-        diff.changed_paths = {*normalized};
+        diff.changed_paths = {path};
         it->second.value = std::move(file);
       }
     }
     notify_subscribers(diff);
   }
 
-  void make_directory(const std::filesystem::path& path,
-                      std::chrono::file_clock::time_point mtime) {
-    const std::optional<std::filesystem::path> normalized =
-        DirectoryTreeUtil::normalize(path);
-    assert(normalized.has_value() && !normalized->empty() &&
-           "make_directory() needs a path under the root");
+  void make_directory(Path path, std::chrono::file_clock::time_point mtime) {
+    assert(!path.empty() && "make_directory() needs a path under the root");
 
     DirectoryTreeDiff diff;
     {
       const std::unique_lock lock(m_mutex);
-      const Path key = m_pool->intern(*normalized);
-      assert(!m_entries.contains(key) &&
+      assert(!m_entries.contains(path) &&
              "make_directory() must not target an existing entry");
 
-      diff.changed_listings = {normalized->parent_path()};
-      diff.changed_subtrees = {*normalized};
-      add_entry(key,
+      diff.changed_listings = {path.parent()};
+      diff.changed_subtrees = {path};
+      add_entry(path,
                 Node{.value = Directory{.info = DirectoryInfo{.mtime = mtime},
                                         .children = {}}});
     }
     notify_subscribers(diff);
   }
 
-  void remove(const std::filesystem::path& path) {
-    const std::optional<std::filesystem::path> normalized =
-        DirectoryTreeUtil::normalize(path);
-    assert(normalized.has_value() && !normalized->empty() &&
-           "remove() must not target the root");
+  void remove(Path path) {
+    assert(!path.empty() && "remove() must not target the root");
 
     DirectoryTreeDiff diff;
     {
       const std::unique_lock lock(m_mutex);
-      const auto it = find_entry(*normalized);
+      const auto it = m_entries.find(path);
       assert(it != m_entries.cend() &&
              "remove() must target an existing entry");
 
       // Everything beneath it is named too, though its subtree stands for
       // it, as a mount announces each path that goes.
-      diff.changed_listings.insert(normalized->parent_path());
-      const Path key = it->first;
-      std::vector<Path> removed{key};
+      diff.changed_listings.insert(path.parent());
+      std::vector<Path> removed{path};
       for (std::size_t index = 0; index < removed.size(); ++index) {
         const Path current = removed[index];
-        diff.changed_subtrees.insert(current.native());
+        diff.changed_subtrees.insert(current);
         if (const auto* directory =
                 std::get_if<Directory>(&m_entries.at(current).value)) {
           removed.insert(removed.end(), directory->children.begin(),
@@ -188,7 +174,7 @@ class InMemoryDirectoryTree::Impl {
       }
 
       auto& siblings =
-          std::get<Directory>(m_entries.at(key.parent()).value).children;
+          std::get<Directory>(m_entries.at(path.parent()).value).children;
       const std::size_t index = it->second.child_index;
       const Path last = siblings.back();
       siblings[index] = last;
@@ -197,22 +183,15 @@ class InMemoryDirectoryTree::Impl {
       for (const Path current : removed) {
         m_entries.erase(current);
       }
-      compact_if_sparse();
     }
     notify_subscribers(diff);
   }
 
-  void set_mtime(const std::filesystem::path& path,
-                 std::chrono::file_clock::time_point mtime) {
-    const std::optional<std::filesystem::path> normalized =
-        DirectoryTreeUtil::normalize(path);
-    assert(normalized.has_value() && "set_mtime() must not escape the root");
-
+  void set_mtime(Path path, std::chrono::file_clock::time_point mtime) {
     DirectoryTreeDiff diff;
     {
       const std::unique_lock lock(m_mutex);
-      const std::optional<Path> key = m_pool->find(*normalized);
-      const auto it = key ? m_entries.find(*key) : m_entries.end();
+      const auto it = m_entries.find(path);
       assert(it != m_entries.end() &&
              "set_mtime() must target an existing entry");
       if (auto* dir = std::get_if<Directory>(&it->second.value)) {
@@ -228,22 +207,15 @@ class InMemoryDirectoryTree::Impl {
         }
       }
 
-      diff.changed_paths = {*normalized};
+      diff.changed_paths = {path};
     }
     notify_subscribers(diff);
   }
 
   [[nodiscard]] std::expected<EntryInfo, std::error_code> status(
-      const std::filesystem::path& path) const {
-    const std::optional<std::filesystem::path> normalized =
-        DirectoryTreeUtil::normalize(path);
-    if (!normalized.has_value()) {
-      return std::unexpected(
-          std::make_error_code(std::errc::no_such_file_or_directory));
-    }
-
+      Path path) const {
     const std::shared_lock lock(m_mutex);
-    const auto it = find_entry(*normalized);
+    const auto it = m_entries.find(path);
     if (it == m_entries.end()) {
       return std::unexpected(
           std::make_error_code(std::errc::no_such_file_or_directory));
@@ -252,16 +224,9 @@ class InMemoryDirectoryTree::Impl {
   }
 
   [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls(
-      const std::filesystem::path& path) const {
-    const std::optional<std::filesystem::path> normalized =
-        DirectoryTreeUtil::normalize(path);
-    if (!normalized.has_value()) {
-      return std::unexpected(
-          std::make_error_code(std::errc::no_such_file_or_directory));
-    }
-
+      Path path) const {
     const std::shared_lock lock(m_mutex);
-    const auto it = find_entry(*normalized);
+    const auto it = m_entries.find(path);
     const auto* directory = it == m_entries.end()
                                 ? nullptr
                                 : std::get_if<Directory>(&it->second.value);
@@ -273,24 +238,17 @@ class InMemoryDirectoryTree::Impl {
     std::vector<TreeEntry> entries;
     entries.reserve(directory->children.size());
     for (const Path child : directory->children) {
-      entries.push_back({.name = std::filesystem::path(child.filename()),
-                         .info = m_entries.at(child).entry_info()});
+      entries.push_back(
+          {.name = child.filename(), .info = m_entries.at(child).entry_info()});
     }
     return entries;
   }
 
   [[nodiscard]] std::expected<std::shared_ptr<const OpenedFile>,
                               std::error_code>
-  open_file(const std::filesystem::path& path) const {
-    const std::optional<std::filesystem::path> normalized =
-        DirectoryTreeUtil::normalize(path);
-    if (!normalized.has_value()) {
-      return std::unexpected(
-          std::make_error_code(std::errc::no_such_file_or_directory));
-    }
-
+  open_file(Path path) const {
     const std::shared_lock lock(m_mutex);
-    const auto it = find_entry(*normalized);
+    const auto it = m_entries.find(path);
     if (it == m_entries.end()) {
       return std::unexpected(
           std::make_error_code(std::errc::no_such_file_or_directory));
@@ -313,35 +271,6 @@ class InMemoryDirectoryTree::Impl {
   }
 
  private:
-  // No Path escapes the tree lock. Rebuild when most names have gone, so
-  // replacing large snapshots does not retain every historical filename.
-  // Keep some slack to avoid rebuilding small trees on every edit.
-  void compact_if_sparse() {
-    if (m_pool->size() <= 3 * m_entries.size() + 1024) {
-      return;
-    }
-    auto pool = std::make_unique<PathPool>();
-    Entries live;
-    live.reserve(m_entries.size());
-    for (const auto& [old, node] : m_entries) {
-      const Path key = pool->intern(old.native());
-      auto& copy = live.emplace(key, node).first->second;
-      if (auto* dir = std::get_if<Directory>(&copy.value)) {
-        for (Path& child : dir->children) {
-          child = pool->intern(child.native());
-        }
-      }
-    }
-    m_entries.swap(live);
-    m_pool.swap(pool);
-  }
-
-  [[nodiscard]] Entries::const_iterator find_entry(
-      const std::filesystem::path& normalized) const {
-    const std::optional<Path> key = m_pool->find(normalized);
-    return key ? m_entries.find(*key) : m_entries.end();
-  }
-
   void add_entry(Path key, Node node) {
     const auto parent = m_entries.find(key.parent());
     assert(parent != m_entries.end() &&
@@ -381,7 +310,7 @@ InMemoryDirectoryTree::InMemoryDirectoryTree()
 InMemoryDirectoryTree::~InMemoryDirectoryTree() = default;
 
 void InMemoryDirectoryTree::write_file(
-    const std::filesystem::path& path,
+    Path path,
     std::string_view content,
     std::chrono::file_clock::time_point mtime) {
   m_impl->write_file(
@@ -389,56 +318,55 @@ void InMemoryDirectoryTree::write_file(
 }
 
 void InMemoryDirectoryTree::write_file(
-    const std::filesystem::path& path,
+    Path path,
     std::shared_ptr<const OpenedFile> content,
     FileInfo info) {
   m_impl->write_file(path, StoredFile(std::move(content), info));
 }
 
 void InMemoryDirectoryTree::make_directory(
-    const std::filesystem::path& path,
+    Path path,
     std::chrono::file_clock::time_point mtime) {
   m_impl->make_directory(path, mtime);
 }
 
-void InMemoryDirectoryTree::remove(const std::filesystem::path& path) {
+void InMemoryDirectoryTree::remove(Path path) {
   m_impl->remove(path);
 }
 
 void InMemoryDirectoryTree::set_mtime(
-    const std::filesystem::path& path,
+    Path path,
     std::chrono::file_clock::time_point mtime) {
   m_impl->set_mtime(path, mtime);
 }
 
 std::expected<EntryInfo, std::error_code> InMemoryDirectoryTree::status_sync(
-    const std::filesystem::path& path,
+    Path path,
     const OpenContext& /*context*/) const {
   return m_impl->status(path);
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code>
-InMemoryDirectoryTree::ls_sync(const std::filesystem::path& path,
+InMemoryDirectoryTree::ls_sync(Path path,
                                const OpenContext& /*context*/) const {
   return m_impl->ls(path);
 }
 
-StatusSender InMemoryDirectoryTree::status(const std::filesystem::path& path,
+StatusSender InMemoryDirectoryTree::status(Path path,
                                            const OpenContext& context) const {
   return stdexec::just() | stdexec::then([this, path, context] {
            return status_sync(path, context);
          });
 }
 
-ListSender InMemoryDirectoryTree::ls(const std::filesystem::path& path,
+ListSender InMemoryDirectoryTree::ls(Path path,
                                      const OpenContext& context) const {
   return stdexec::just() | stdexec::then([this, path, context] {
            return ls_sync(path, context);
          });
 }
 
-OpenSender InMemoryDirectoryTree::open(const std::filesystem::path& path,
-                                       const OpenContext&) const {
+OpenSender InMemoryDirectoryTree::open(Path path, const OpenContext&) const {
   return stdexec::just() |
          stdexec::then([this, path] { return m_impl->open_file(path); });
 }

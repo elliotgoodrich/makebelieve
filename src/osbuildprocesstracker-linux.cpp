@@ -112,7 +112,7 @@ std::expected<std::uint32_t, std::error_code> process_of(std::uint32_t thread) {
 }
 
 struct Record {
-  std::filesystem::path output;
+  Path output;
   std::uint32_t pid;
   std::uint64_t start_time;
 };
@@ -136,8 +136,7 @@ OsBuildProcessTracker::OsBuildProcessTracker()
 OsBuildProcessTracker::~OsBuildProcessTracker() = default;
 
 std::expected<BuildProcessTracker::Token, std::error_code>
-OsBuildProcessTracker::add(const std::filesystem::path& output,
-                           const ProcessHandle& process) {
+OsBuildProcessTracker::add(Path output, const ProcessHandle& process) {
   // The process is parked before exec as our unreaped child, so its pid is
   // still its own while this reads it; the pidfd confirms it has not gone.
   const std::expected<Stat, std::error_code> stat = stat_of(process.pid);
@@ -148,11 +147,11 @@ OsBuildProcessTracker::add(const std::filesystem::path& output,
       ::syscall(SYS_pidfd_send_signal, process.pidfd, 0, nullptr, 0) != 0) {
     return std::unexpected(std::error_code(errno, std::system_category()));
   }
-  Record record{
+  const Record record{
       .output = output, .pid = process.pid, .start_time = stat->start_time};
   const std::lock_guard lock(m_impl->mutex);
   const Token token = ++m_impl->last_token;
-  m_impl->records.emplace(token, std::move(record));
+  m_impl->records.emplace(token, record);
   return token;
 }
 
@@ -161,8 +160,7 @@ void OsBuildProcessTracker::remove(Token token) noexcept {
   m_impl->records.erase(token);
 }
 
-std::optional<std::filesystem::path> OsBuildProcessTracker::find(
-    std::uint32_t requester_pid) {
+std::optional<Path> OsBuildProcessTracker::find(std::uint32_t requester_pid) {
   {
     const std::lock_guard lock(m_impl->mutex);
     if (m_impl->records.empty()) {

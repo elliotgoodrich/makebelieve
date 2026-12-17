@@ -3,7 +3,7 @@
 
 #include <gtest/gtest.h>
 
-#include <filesystem>
+#include <format>
 #include <ranges>
 #include <string>
 #include <utility>
@@ -25,19 +25,19 @@ PathMap<int> map_of(const Paths& keys) {
 Paths keys(const auto& range) {
   Paths out;
   for (const auto& [key, value] : range) {
-    out.push_back(key.generic_string());
+    out.push_back(std::format("{}", key));
   }
   return out;
 }
 
-Paths children(const PathMap<int>& map, const std::filesystem::path& path) {
+Paths children(const PathMap<int>& map, Path path) {
   return keys(map.children(path));
 }
 
 static_assert(std::ranges::forward_range<
-              decltype(std::declval<PathMap<int>&>().ancestors(""))>);
+              decltype(std::declval<PathMap<int>&>().ancestors(Path{}))>);
 static_assert(std::ranges::forward_range<
-              decltype(std::declval<PathMap<int>&>().children(""))>);
+              decltype(std::declval<PathMap<int>&>().children(Path{}))>);
 
 // Siblings whose names extend or sort around "a/b" stay out of its subtree,
 // however they compare as strings.
@@ -48,7 +48,7 @@ TEST(PathMapTest, ASubtreeIsThePathAndEverythingBeneathIt) {
   const PathMap<int> map = map_of(k_tree);
   EXPECT_EQ(keys(map.subtree("a/b")), (Paths{"a/b", "a/b/c", "a/b/d/e"}));
   EXPECT_EQ(keys(map.subtree("a/b/d")), (Paths{"a/b/d/e"}));
-  EXPECT_EQ(keys(map.subtree("")), keys(map));
+  EXPECT_EQ(keys(map.subtree(Path{})), keys(map));
   EXPECT_TRUE(map.subtree("a/z").empty());
 }
 
@@ -61,7 +61,7 @@ TEST(PathMapTest, ErasingASubtreeLeavesTheRest) {
 
 TEST(PathMapTest, ChildrenAreTheKeysOneElementDown) {
   const PathMap<int> map = map_of(k_tree);
-  EXPECT_EQ(children(map, ""), (Paths{"a", "b"}));
+  EXPECT_EQ(children(map, Path{}), (Paths{"a", "b"}));
   EXPECT_EQ(children(map, "a"), (Paths{"a/b", "a/b-x", "a/bc", "a/c"}));
   // "a/b/d" has no entry of its own, so is not a child; "a/b/d/e" is deeper.
   EXPECT_EQ(children(map, "a/b"), (Paths{"a/b/c"}));
@@ -75,7 +75,7 @@ TEST(PathMapTest, AncestorsAreThePathAndEachEntryAboveItNearestFirst) {
   // Paths with no entry are passed over, the path itself included.
   EXPECT_EQ(keys(map.ancestors("a/b/d/e/f")),
             (Paths{"a/b/d/e", "a/b", "a", ""}));
-  EXPECT_EQ(keys(map.ancestors("")), (Paths{""}));
+  EXPECT_EQ(keys(map.ancestors(Path{})), (Paths{""}));
   EXPECT_TRUE(map_of({"a/b"}).ancestors("a/c").empty());
 }
 

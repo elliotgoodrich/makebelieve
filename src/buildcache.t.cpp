@@ -70,7 +70,7 @@ class BuildCacheTest : public ::testing::Test {
     return count;
   }
 
-  static Command run(std::filesystem::path output, std::string text) {
+  static Command run(Path output, std::string text) {
     return Command{.output = std::move(output),
                    .action = Manifest::Action::Run,
                    .text = std::move(text)};
@@ -193,7 +193,7 @@ TEST_F(BuildCacheTest, KeepsEveryAction) {
 }
 
 TEST_F(BuildCacheTest, KeepsPathsThatAreNotAscii) {
-  const std::filesystem::path output(u8"café/日本.txt");
+  const Path output("café/日本.txt");
   BuildCache cache(directory);
   cache.store(run(output, "x"), "b", k_built,
               std::vector<BuildCache::Input>{{.path = output}});
@@ -230,9 +230,9 @@ TEST_F(BuildCacheTest, OutputsWithTheSameContentShareIt) {
   EXPECT_EQ(object_count(), 1U);
 
   // Content stays for as long as any record names it.
-  cache.forget(std::vector<std::filesystem::path>{"x"});
+  cache.forget(std::vector<Path>{"x"});
   EXPECT_EQ(read(cache, hash), "same");
-  cache.forget(std::vector<std::filesystem::path>{"y"});
+  cache.forget(std::vector<Path>{"y"});
   EXPECT_FALSE(read(cache, hash).has_value());
   EXPECT_EQ(object_count(), 0U);
 }
@@ -244,7 +244,7 @@ TEST_F(BuildCacheTest, ForgetDropsOnlyTheOutputsNamed) {
   cache.store(run("y", "c"), "y", k_built,
               std::vector<BuildCache::Input>{{.path = "a"}});
 
-  cache.forget(std::vector<std::filesystem::path>{"x", "never-stored"});
+  cache.forget(std::vector<Path>{"x", "never-stored"});
 
   const std::vector<BuildCache::Record> records = cache.records();
   ASSERT_EQ(records.size(), 1U);
@@ -404,7 +404,7 @@ TEST_F(BuildCacheTest, OpenContentReadsOnOnceItIsDropped) {
   ASSERT_TRUE(opened.has_value()) << opened.error().message();
 
   cache.store(run("y", "c"), "kept", k_built, {});
-  cache.forget(std::vector<std::filesystem::path>{"x", "y"});
+  cache.forget(std::vector<Path>{"x", "y"});
   EXPECT_EQ(object_count(), 0U);
   EXPECT_EQ(read_all(**opened), "kept");
 
@@ -450,12 +450,12 @@ TEST_F(BuildCacheTest, KeepsEverythingInADirectoryOutput) {
   EXPECT_EQ(records[0].hash, "");
   EXPECT_EQ(records[0].mtime, k_built);
   EXPECT_EQ(records[0].inputs.size(), 1U);
-  std::vector<std::filesystem::path> paths;
+  std::vector<Path> paths;
   for (const BuildCache::Entry& entry : records[0].entries) {
     paths.push_back(entry.path);
   }
-  EXPECT_EQ(paths, (std::vector<std::filesystem::path>{
-                       "a-b.js", "a.js", "empty", "lib", "lib/b.js"}));
+  EXPECT_EQ(paths,
+            (std::vector<Path>{"a-b.js", "a.js", "empty", "lib", "lib/b.js"}));
   EXPECT_EQ(records[0].entries[3], (BuildCache::Entry{.path = "lib"}));
   EXPECT_EQ(records[0].entries[4],
             (BuildCache::Entry{.path = "lib/b.js",
@@ -484,7 +484,7 @@ TEST_F(BuildCacheTest, ADirectoryOutputDropsOnlyContentNoLongerHeld) {
   cache.collect_garbage();
   EXPECT_EQ(object_count(), 3U);
 
-  cache.forget(std::vector<std::filesystem::path>{"dist"});
+  cache.forget(std::vector<Path>{"dist"});
   EXPECT_EQ(object_count(), 1U);
   EXPECT_EQ(read(cache, BuildCache::hash("shared")), "shared");
   ASSERT_EQ(cache.records().size(), 1U);

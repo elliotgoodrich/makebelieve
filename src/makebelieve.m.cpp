@@ -432,22 +432,22 @@ std::optional<BuildOptions> parse_build(std::span<char* const> args) {
 // Reports, unless @a stop is stopped, that @a path, relative to the mount,
 // could not be copied, for @a error. Best-effort, as it runs on the threads
 // copying.
-void report_uncopied(const std::filesystem::path& path,
+void report_uncopied(Path path,
                      const std::error_code& error,
                      const std::stop_token& stop) {
   if (stop.stop_requested()) {
     return;
   }
   try {
-    std::println(stderr, "makebelieve: could not copy @/{}: {}",
-                 FileSystemUtil::path_to_utf8(path), error.message());
+    std::println(stderr, "makebelieve: could not copy @/{}: {}", path,
+                 error.message());
   } catch (...) {  // NOLINT(bugprone-empty-catch)
   }
 }
 
 // Something beneath the mount to copy, relative to it.
 struct CopyWork {
-  std::filesystem::path path;
+  Path path;
   // Listed, its directory made and what is inside it copied, rather than
   // copied as a file.
   bool directory = false;
@@ -460,14 +460,14 @@ struct CopyWork {
 // on an output - such as a directory output - waits here.
 std::size_t list_directory(const std::filesystem::path& from,
                            const std::filesystem::path& to,
-                           const std::filesystem::path& relative,
+                           Path relative,
                            std::vector<CopyWork>& found,
                            const std::stop_token& stop) {
   // Listed in full before anything inside is looked at, so the directory is
   // not held open meanwhile.
   std::vector<std::filesystem::directory_entry> entries;
   std::error_code error;
-  for (std::filesystem::directory_iterator it(from / relative, error);
+  for (std::filesystem::directory_iterator it(from / relative.native(), error);
        !error && it != std::filesystem::directory_iterator();
        it.increment(error)) {
     entries.push_back(*it);
@@ -479,12 +479,13 @@ std::size_t list_directory(const std::filesystem::path& from,
 
   std::size_t failures = 0;
   for (const std::filesystem::directory_entry& entry : entries) {
-    std::filesystem::path path = relative / entry.path().filename();
+    const Path path = relative / entry.path().filename();
     if (!entry.is_directory(error) && !error) {
-      found.push_back({.path = std::move(path), .directory = false});
+      found.push_back({.path = path, .directory = false});
     } else if (!error &&
-               (std::filesystem::create_directory(to / path, error), !error)) {
-      found.push_back({.path = std::move(path), .directory = true});
+               (std::filesystem::create_directory(to / path.native(), error),
+                !error)) {
+      found.push_back({.path = path, .directory = true});
     } else {
       report_uncopied(path, error, stop);
       ++failures;
@@ -560,7 +561,7 @@ std::size_t copy_outputs(const std::filesystem::path& from,
         while (changed.wait(lock, stop,
                             [&] { return !pending.empty() || busy == 0; }) &&
                !pending.empty() && !stop.stop_requested()) {
-          const CopyWork work = std::move(pending.front());
+          const CopyWork work = pending.front();
           pending.pop_front();
           ++busy;
           lock.unlock();
@@ -568,18 +569,18 @@ std::size_t copy_outputs(const std::filesystem::path& from,
           std::vector<CopyWork> found;
           if (work.directory) {
             failures += list_directory(from, to, work.path, found, stop);
-          } else if (const std::error_code error =
-                         copy_once(from / work.path, to / work.path)) {
+          } else if (const std::error_code error = copy_once(
+                         from / work.path.native(), to / work.path.native())) {
             report_uncopied(work.path, error, stop);
             ++failures;
           }
 
           lock.lock();
-          for (CopyWork& more : found) {
+          for (const CopyWork& more : found) {
             if (more.directory) {
-              pending.push_front(std::move(more));
+              pending.push_front(more);
             } else {
-              pending.push_back(std::move(more));
+              pending.push_back(more);
             }
           }
           --busy;

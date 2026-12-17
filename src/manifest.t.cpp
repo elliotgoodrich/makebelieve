@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "manifest.hpp"
 
-#include "filesystemutil.hpp"
-
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -16,6 +14,7 @@
 #include <vector>
 
 namespace {
+using makebelieve::Path;
 
 using Action = makebelieve::Manifest::Action;
 
@@ -62,16 +61,13 @@ TEST(ManifestPaths, PortableCopyPathsPreserveFilenameCharacters) {
   ASSERT_EQ(manifest.rules().size(), 2U);
   const auto& first = manifest.rules()[0];
   const auto& second = manifest.rules()[1];
-  EXPECT_EQ(makebelieve::FileSystemUtil::path_to_utf8(first.output),
-            "out/dir/file");
+  EXPECT_EQ(first.output, Path("out/dir/file"));
   EXPECT_EQ(first.command, "data/dir/file");
 #ifdef _WIN32
-  EXPECT_EQ(makebelieve::FileSystemUtil::path_to_utf8(second.output),
-            "out/dir/other");
+  EXPECT_EQ(second.output, Path("out/dir/other"));
   EXPECT_EQ(second.command, "data/dir/other");
 #else
-  EXPECT_EQ(makebelieve::FileSystemUtil::path_to_utf8(second.output),
-            "out\\dir/other");
+  EXPECT_EQ(second.output, Path("out\\dir/other"));
   EXPECT_EQ(second.command, "data\\dir/other");
 #endif
 }
@@ -84,14 +80,13 @@ TEST(ManifestUnicode, ParsesCopyAndGeneratedImportPaths) {
       "    %cwd = sources/\xe6\x9d\xb1/\n");
   ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
   ASSERT_EQ(manifest.rules().size(), 2U);
-  EXPECT_EQ(manifest.rules()[0].output,
-            std::filesystem::path(u"caf\u00e9.txt"));
+  EXPECT_EQ(manifest.rules()[0].output, Path("caf\u00e9.txt"));
   EXPECT_EQ(manifest.rules()[0].command, "sources/\xe6\x9d\xb1.txt");
   ASSERT_EQ(manifest.imports().size(), 1U);
   const auto& import = manifest.imports().front();
-  EXPECT_EQ(import.prefix, std::filesystem::path(u"caf\u00e9"));
-  EXPECT_EQ(import.path, std::filesystem::path(u"@/\U0001f30d.makebelieve"));
-  EXPECT_EQ(import.directory, std::filesystem::path(u"sources/\u6771"));
+  EXPECT_EQ(import.prefix, Path("caf\u00e9"));
+  EXPECT_EQ(import.path, Path("@/\U0001f30d.makebelieve"));
+  EXPECT_EQ(import.directory, Path("sources/\u6771"));
 }
 
 TEST(ManifestUnicode, CarriesNativePathsThroughPatternInstantiation) {
@@ -101,13 +96,13 @@ TEST(ManifestUnicode, CarriesNativePathsThroughPatternInstantiation) {
   ASSERT_EQ(manifest.rules().size(), 1U);
   const auto& rule = manifest.rules().front();
   ASSERT_TRUE(rule.is_pattern());
-  EXPECT_EQ(rule.pattern->directory, std::filesystem::path(u"\u6771"));
+  EXPECT_EQ(rule.pattern->directory, Path("\u6771"));
   const auto matched = makebelieve::Manifest::instantiate(
       rule, "\xe6\x9d\xb1/\xf0\x9f\x8c\x8d.cpp");
   if (!matched.has_value()) {
     FAIL() << "Expected the Unicode source to match the pattern";
   }
-  EXPECT_EQ(matched->output, std::filesystem::path(u"caf\u00e9/\U0001f30d.o"));
+  EXPECT_EQ(matched->output, Path("caf\u00e9/\U0001f30d.o"));
   EXPECT_EQ(matched->command,
             "cc -c \xe6\x9d\xb1/\xf0\x9f\x8c\x8d.cpp -o %out");
 }
@@ -129,7 +124,8 @@ TEST_P(ManifestParse, YieldsExpectedRules) {
 
   ASSERT_EQ(manifest.rules().size(), c.expected.size());
   for (std::size_t i = 0; i < c.expected.size(); ++i) {
-    EXPECT_EQ(manifest.rules()[i].output, c.expected[i].output);
+    EXPECT_EQ(std::format("{}", manifest.rules()[i].output),
+              c.expected[i].output);
     EXPECT_EQ(manifest.rules()[i].action, c.expected[i].action);
     EXPECT_EQ(manifest.rules()[i].command, c.expected[i].command);
     const makebelieve::Manifest::Pattern* pattern =
@@ -675,7 +671,7 @@ Made made(std::string_view manifest, std::string_view path) {
     return {};
   }
   EXPECT_FALSE(rule->is_pattern());
-  return {rule->output.generic_string(), rule->command};
+  return {std::format("{}", rule->output), rule->command};
 }
 
 // A pattern rule stands for one simple rule per matching path, with what each
@@ -691,12 +687,12 @@ TEST(ManifestInstantiate, SubstitutesEachCapture) {
   EXPECT_EQ(rule.text,
             "@/out/lib$name.o = run cc -c src/*{name}.cpp -MF $name.d -o "
             "%out");
-  EXPECT_EQ(rule.pattern->directory, std::filesystem::path("src"));
+  EXPECT_EQ(rule.pattern->directory, Path("src"));
   EXPECT_FALSE(rule.pattern->recursive);
 
   const auto matched = makebelieve::Manifest::instantiate(rule, "src/main.cpp");
   ASSERT_TRUE(matched.has_value());
-  EXPECT_EQ(matched->output, std::filesystem::path("out") / "libmain.o");
+  EXPECT_EQ(matched->output, Path("out") / "libmain.o");
   EXPECT_EQ(matched->action, Action::Run);
   EXPECT_EQ(matched->command, "cc -c src/main.cpp -MF main.d -o %out");
   EXPECT_FALSE(matched->is_pattern());
@@ -763,8 +759,7 @@ TEST(ManifestInstantiate, TakesADirectoryAndAFileName) {
   for (const std::string_view manifest : {split, whole}) {
     const makebelieve::Manifest parsed = makebelieve::Manifest::parse(manifest);
     ASSERT_EQ(parsed.rules().size(), 1U);
-    EXPECT_EQ(parsed.rules()[0].pattern->directory,
-              std::filesystem::path("content"));
+    EXPECT_EQ(parsed.rules()[0].pattern->directory, Path("content"));
     EXPECT_TRUE(parsed.rules()[0].pattern->recursive);
   }
 }
@@ -837,27 +832,27 @@ TEST(ManifestImported, ResolvesPathsFromItsPrefixAndDirectory) {
   ASSERT_EQ(manifest.rules().size(), 4U);
 
   const auto& run = manifest.rules()[0];
-  EXPECT_EQ(run.output, std::filesystem::path("blog/index.html"));
+  EXPECT_EQ(run.output, Path("blog/index.html"));
   EXPECT_EQ(run.command, "pandoc index.md -o %out");
-  EXPECT_EQ(run.directory, std::filesystem::path("posts"));
+  EXPECT_EQ(run.directory, Path("posts"));
   EXPECT_EQ(run.text, "@/index.html = run pandoc index.md -o %out");
 
   const auto& copy = manifest.rules()[1];
-  EXPECT_EQ(copy.output, std::filesystem::path("blog/notes.md"));
+  EXPECT_EQ(copy.output, Path("blog/notes.md"));
   EXPECT_EQ(copy.command, "posts/notes.md");
-  EXPECT_EQ(copy.directory, std::filesystem::path());
+  EXPECT_EQ(copy.directory, Path());
 
   EXPECT_EQ(manifest.rules()[2].command, "@/blog/index.html");
 
   const auto& pattern = manifest.rules()[3];
   ASSERT_TRUE(pattern.is_pattern());
-  EXPECT_EQ(pattern.pattern->directory, std::filesystem::path("posts"));
+  EXPECT_EQ(pattern.pattern->directory, Path("posts"));
   const auto matched =
       makebelieve::Manifest::instantiate(pattern, "posts/hello.txt");
   ASSERT_TRUE(matched.has_value());
-  EXPECT_EQ(matched->output, std::filesystem::path("blog/hello.txt"));
+  EXPECT_EQ(matched->output, Path("blog/hello.txt"));
   EXPECT_EQ(matched->command, "cat hello.txt");
-  EXPECT_EQ(matched->directory, std::filesystem::path("posts"));
+  EXPECT_EQ(matched->directory, Path("posts"));
 }
 
 // A manifest generated at `@/gen/`, imported under `@/blog/`.
@@ -878,18 +873,18 @@ TEST(ManifestImported, WorksInADirectoryOfOutputs) {
       generated_context());
   ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
   ASSERT_EQ(manifest.rules().size(), 3U);
-  EXPECT_EQ(manifest.rules()[0].directory, std::filesystem::path("@/gen"));
+  EXPECT_EQ(manifest.rules()[0].directory, Path("@/gen"));
   EXPECT_EQ(manifest.rules()[1].command, "@/gen/notes.md");
 
   const auto& pattern = manifest.rules()[2];
   ASSERT_TRUE(pattern.is_pattern());
   EXPECT_TRUE(pattern.pattern->over_outputs);
-  EXPECT_EQ(pattern.pattern->directory, std::filesystem::path("gen"));
+  EXPECT_EQ(pattern.pattern->directory, Path("gen"));
   const auto matched = makebelieve::Manifest::instantiate(pattern, "gen/a.txt");
   ASSERT_TRUE(matched.has_value());
-  EXPECT_EQ(matched->output, std::filesystem::path("blog/a.txt"));
+  EXPECT_EQ(matched->output, Path("blog/a.txt"));
   EXPECT_EQ(matched->command, "cat a.txt");
-  EXPECT_EQ(matched->directory, std::filesystem::path("@/gen"));
+  EXPECT_EQ(matched->directory, Path("@/gen"));
 }
 
 // The variables an import sets expand on the lines of the outputs, and in
@@ -937,6 +932,7 @@ TEST(ManifestImported, RejectsWhatItsImportRulesOut) {
 
   const std::vector<std::pair<std::string_view, std::string_view>> cases = {
       {"@/../escape.txt = run echo > %out\n", "is outside `@/blog/`"},
+      {"@/../blogger/file = run echo > %out\n", "is outside `@/blog/`"},
       {"@/$css.txt = copy *{css}.txt\n", "which the import of its manifest"},
       {"!cc = run gcc %in -o %out\n", "manifest importing this one"},
       {"@/o.txt = run echo > %out\n    %cwd = sub\n", "only an import sets"},
@@ -956,7 +952,7 @@ TEST(ManifestImported, RejectsWhatItsImportRulesOut) {
   ASSERT_TRUE(using_one.errors().empty()) << using_one.errors()[0].message;
   ASSERT_EQ(using_one.rules().size(), 1U);
   EXPECT_EQ(using_one.rules()[0].command, "cc a.c -o %out");
-  EXPECT_EQ(using_one.rules()[0].output, std::filesystem::path("blog/a.o"));
+  EXPECT_EQ(using_one.rules()[0].output, Path("blog/a.o"));
 }
 
 // An import names the directory of outputs the imported file's `@/` stands
@@ -975,17 +971,17 @@ TEST(ManifestImport, CollectsEachImport) {
   ASSERT_EQ(manifest.imports().size(), 3U);
 
   const auto& root = manifest.imports()[0];
-  EXPECT_EQ(root.prefix, std::filesystem::path());
-  EXPECT_EQ(root.path, std::filesystem::path("extra.makebelieve"));
+  EXPECT_EQ(root.prefix, Path());
+  EXPECT_EQ(root.path, Path("extra.makebelieve"));
   EXPECT_FALSE(root.directory.has_value());
   EXPECT_TRUE(root.variables.empty());
   EXPECT_EQ(root.line, 2U);
   ASSERT_NE(root.rules, nullptr);
 
   const auto& blog = manifest.imports()[1];
-  EXPECT_EQ(blog.prefix, std::filesystem::path("blog"));
-  EXPECT_EQ(blog.path, std::filesystem::path("blog/build.makebelieve"));
-  EXPECT_EQ(blog.directory, std::filesystem::path("posts"));
+  EXPECT_EQ(blog.prefix, Path("blog"));
+  EXPECT_EQ(blog.path, Path("blog/build.makebelieve"));
+  EXPECT_EQ(blog.directory, Path("posts"));
   ASSERT_EQ(blog.variables.size(), 1U);
   EXPECT_EQ(blog.variables.at("css").value, "@/style.css");
   EXPECT_EQ(blog.variables.at("css").line, 4U);
@@ -994,15 +990,14 @@ TEST(ManifestImport, CollectsEachImport) {
 
   const auto& posts = manifest.imports()[2];
   ASSERT_TRUE(posts.is_pattern());
-  EXPECT_EQ(posts.pattern->directory, std::filesystem::path("posts"));
+  EXPECT_EQ(posts.pattern->directory, Path("posts"));
   EXPECT_FALSE(posts.pattern->recursive);
   const auto matched =
       makebelieve::Manifest::instantiate(posts, "posts/2026-11-26.makebelieve");
   ASSERT_TRUE(matched.has_value());
   EXPECT_FALSE(matched->is_pattern());
-  EXPECT_EQ(matched->prefix, std::filesystem::path("2026-11-26"));
-  EXPECT_EQ(matched->path,
-            std::filesystem::path("posts/2026-11-26.makebelieve"));
+  EXPECT_EQ(matched->prefix, Path("2026-11-26"));
+  EXPECT_EQ(matched->path, Path("posts/2026-11-26.makebelieve"));
   ASSERT_EQ(matched->variables.size(), 1U);
   EXPECT_EQ(matched->variables.at("name").value, "2026-11-26");
   EXPECT_TRUE(matched->variables.at("name").captured);
@@ -1021,9 +1016,9 @@ TEST(ManifestImport, NestsInsideItsOwnImport) {
   ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
   ASSERT_EQ(manifest.imports().size(), 1U);
   const auto& drafts = manifest.imports()[0];
-  EXPECT_EQ(drafts.prefix, std::filesystem::path("blog/drafts"));
-  EXPECT_EQ(drafts.path, std::filesystem::path("posts/drafts.makebelieve"));
-  EXPECT_EQ(drafts.directory, std::filesystem::path("drafts"));
+  EXPECT_EQ(drafts.prefix, Path("blog/drafts"));
+  EXPECT_EQ(drafts.path, Path("posts/drafts.makebelieve"));
+  EXPECT_EQ(drafts.directory, Path("drafts"));
   EXPECT_EQ(drafts.variables.at("css").value, "@/style.css");
   EXPECT_EQ(manifest.used_variables(),
             (std::set<std::string, std::less<>>{"css"}));
@@ -1038,20 +1033,18 @@ TEST(ManifestImport, ImportsAnOutput) {
       "    %cwd = drafts\n");
   ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
   ASSERT_EQ(manifest.imports().size(), 2U);
-  EXPECT_EQ(manifest.imports()[0].prefix, std::filesystem::path("blog"));
-  EXPECT_EQ(manifest.imports()[0].path,
-            std::filesystem::path("@/gen/blog.makebelieve"));
+  EXPECT_EQ(manifest.imports()[0].prefix, Path("blog"));
+  EXPECT_EQ(manifest.imports()[0].path, Path("@/gen/blog.makebelieve"));
   EXPECT_FALSE(manifest.imports()[0].directory.has_value());
-  EXPECT_EQ(manifest.imports()[1].directory, std::filesystem::path("drafts"));
+  EXPECT_EQ(manifest.imports()[1].directory, Path("drafts"));
 
   // From a generated manifest, a relative path is beside it, among outputs.
   const makebelieve::Manifest nested = makebelieve::Manifest::parse(
       "@/more/ = import more.makebelieve\n", generated_context());
   ASSERT_TRUE(nested.errors().empty()) << nested.errors()[0].message;
   ASSERT_EQ(nested.imports().size(), 1U);
-  EXPECT_EQ(nested.imports()[0].prefix, std::filesystem::path("blog/more"));
-  EXPECT_EQ(nested.imports()[0].path,
-            std::filesystem::path("@/gen/more.makebelieve"));
+  EXPECT_EQ(nested.imports()[0].prefix, Path("blog/more"));
+  EXPECT_EQ(nested.imports()[0].path, Path("@/gen/more.makebelieve"));
 }
 
 TEST(ManifestImport, RejectsMalformedImports) {
@@ -1090,11 +1083,11 @@ TEST(ManifestLink, ChecksCopiesAcrossFiles) {
   const std::vector<makebelieve::Manifest::Error> errors =
       makebelieve::Manifest::link(rules);
   ASSERT_EQ(errors.size(), 1U);
-  EXPECT_EQ(errors[0].file, std::filesystem::path("blog.makebelieve"));
+  EXPECT_EQ(errors[0].file, Path("blog.makebelieve"));
   EXPECT_EQ(errors[0].line, 2U);
   EXPECT_TRUE(errors[0].message.contains("which is not declared"));
   ASSERT_EQ(rules.size(), 2U);
-  EXPECT_EQ(rules[1].output, std::filesystem::path("blog/style.css"));
+  EXPECT_EQ(rules[1].output, Path("blog/style.css"));
   EXPECT_EQ(rules[1].command, "@/style.css");
 }
 
@@ -1104,7 +1097,7 @@ TEST(ManifestParse, ReadsADirectoryOutput) {
       "@/lib/dist/** = run tsc --outDir %out\n@/a.txt = run echo > %out\n");
   ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
   ASSERT_EQ(manifest.rules().size(), 2U);
-  EXPECT_EQ(manifest.rules()[0].output, std::filesystem::path("lib/dist"));
+  EXPECT_EQ(manifest.rules()[0].output, Path("lib/dist"));
   EXPECT_EQ(manifest.rules()[0].command, "tsc --outDir %out");
   EXPECT_TRUE(manifest.rules()[0].directory_output);
   EXPECT_FALSE(manifest.rules()[1].directory_output);

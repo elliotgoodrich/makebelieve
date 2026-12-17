@@ -2,6 +2,7 @@
 #pragma once
 
 #include "directorytree.hpp"
+#include "path.hpp"
 
 #include <chrono>
 #include <cstddef>
@@ -33,6 +34,9 @@ class InMemoryDirectoryTree : public DirectoryTree {
   // some include directives in the header.
   class Impl;
   std::unique_ptr<Impl> m_impl;
+  [[nodiscard]] bool needs_lookup(Path, const OpenContext&) const override {
+    return false;
+  }
 
  public:
   /// Creates a tree containing just an empty root directory.
@@ -48,7 +52,7 @@ class InMemoryDirectoryTree : public DirectoryTree {
   /// Creates or overwrites the file at @a path with @a content.
   /// @pre The parent directory of @a path exists.
   /// @pre @a path does not already name a directory.
-  void write_file(const std::filesystem::path& path,
+  void write_file(Path path,
                   std::string_view content,
                   std::chrono::file_clock::time_point mtime =
                       std::chrono::file_clock::now());
@@ -60,14 +64,14 @@ class InMemoryDirectoryTree : public DirectoryTree {
   /// @pre The parent directory of @a path exists.
   /// @pre @a path does not already name a directory.
   /// @pre @a content reads @a info's size of bytes, the same every time.
-  void write_file(const std::filesystem::path& path,
+  void write_file(Path path,
                   std::shared_ptr<const OpenedFile> content,
                   FileInfo info);
 
   /// Creates an empty directory at @a path.
   /// @pre The parent directory of @a path exists.
   /// @pre No entry already exists at @a path.
-  void make_directory(const std::filesystem::path& path,
+  void make_directory(Path path,
                       std::chrono::file_clock::time_point mtime =
                           std::chrono::file_clock::now());
 
@@ -75,33 +79,31 @@ class InMemoryDirectoryTree : public DirectoryTree {
   /// together with everything beneath it.
   /// @pre An entry exists at @a path.
   /// @pre @a path is not the root.
-  void remove(const std::filesystem::path& path);
+  void remove(Path path);
 
   /// Updates the mtime of the file or directory at @a path (the root,
   /// included) without touching its content or children.
   /// @pre @a path is the root, or an entry exists at @a path.
-  void set_mtime(const std::filesystem::path& path,
-                 std::chrono::file_clock::time_point mtime);
+  void set_mtime(Path path, std::chrono::file_clock::time_point mtime);
 
   [[nodiscard]] std::expected<EntryInfo, std::error_code> status_sync(
-      const std::filesystem::path& path,
+      Path path,
       const OpenContext& context = {}) const;
 
   [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls_sync(
-      const std::filesystem::path& path,
+      Path path,
       const OpenContext& context = {}) const;
 
   /// status_sync(), as a sender, which completes as soon as it starts.
-  [[nodiscard]] StatusSender status(
-      const std::filesystem::path& path,
-      const OpenContext& context = {}) const override;
+  [[nodiscard]] StatusSender status(Path path, const OpenContext& context = {})
+      const override;
 
   /// ls_sync(), as a sender, which completes as soon as it starts.
-  [[nodiscard]] ListSender ls(const std::filesystem::path& path,
+  [[nodiscard]] ListSender ls(Path path,
                               const OpenContext& context = {}) const override;
 
   /// Shares the immutable bytes and metadata held by the file at @a path.
-  [[nodiscard]] OpenSender open(const std::filesystem::path& path,
+  [[nodiscard]] OpenSender open(Path path,
                                 const OpenContext& context = {}) const override;
 
   [[nodiscard]] Subscription subscribe_to_changes(
