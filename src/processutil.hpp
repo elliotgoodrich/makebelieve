@@ -50,15 +50,15 @@ struct ProcessUtil {
     std::string standard_error;
 
     /// Absolute paths, under @a working_directory, that the command (or
-    /// anything it started) looked at, as Input describes, sorted and each
-    /// once: each file it read or got the attributes of, each directory it
+    /// anything it started) looked at, as ProcessInput describes, sorted and
+    /// each once: each file it read or got the attributes of, each directory it
     /// got the attributes of - passing through it on the way to something
     /// beneath it included - or listed, and each path it looked for and found
     /// nothing at. Tracing is required, so this is complete: a run whose
     /// lookups could not all be recorded fails rather than reporting fewer of
     /// them, and an empty list means the command really looked at nothing
     /// under @a working_directory.
-    std::vector<Input> inputs;
+    std::vector<ProcessInput> inputs;
 
     /// The status the command exited with - on Linux, 128 plus the signal
     /// that ended it, if one did, as a shell reports it. What a nonzero
@@ -112,12 +112,12 @@ struct ProcessUtil {
                                 std::filesystem::path working_directory,
                                 std::string command,
                                 BuildProcessTracker& tracker,
-                                std::filesystem::path output,
+                                Path output,
                                 stdexec::inplace_stop_token stop,
                                 CaptureOptions options = {}) {
     return stdexec::write_env(
         run_task(io, std::move(working_directory), std::move(command), tracker,
-                 std::move(output), stop, std::move(options)),
+                 output, stop, std::move(options)),
         stdexec::prop{stdexec::get_stop_token, stdexec::never_stop_token{}});
   }
 
@@ -126,7 +126,7 @@ struct ProcessUtil {
                                      std::filesystem::path working_directory,
                                      std::string command,
                                      BuildProcessTracker& tracker,
-                                     std::filesystem::path output,
+                                     Path output,
                                      stdexec::inplace_stop_token stop,
                                      CaptureOptions options);
 };

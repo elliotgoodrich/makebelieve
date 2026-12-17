@@ -26,7 +26,7 @@ using namespace makebelieve;
 using namespace std::chrono_literals;
 
 // The output the command is added to the tracker as building.
-const std::filesystem::path k_output = "out/built.txt";
+const Path k_output = "out/built.txt";
 
 // Forwards to an OsBuildProcessTracker, remembering the pid of the last
 // process added.
@@ -37,7 +37,7 @@ struct Forwarding final : BuildProcessTracker {
   explicit Forwarding(OsBuildProcessTracker& target) : tracker(&target) {}
 
   std::expected<Token, std::error_code> add(
-      const std::filesystem::path& output,
+      Path output,
       const ProcessHandle& process) override {
     pid = process.pid;
     return tracker->add(output, process);
@@ -45,8 +45,7 @@ struct Forwarding final : BuildProcessTracker {
 
   void remove(Token token) noexcept override { tracker->remove(token); }
 
-  std::optional<std::filesystem::path> find(
-      std::uint32_t requester_pid) override {
+  std::optional<Path> find(std::uint32_t requester_pid) override {
     return tracker->find(requester_pid);
   }
 };
@@ -65,7 +64,7 @@ TEST(OsBuildProcessTracker, FindsACommandsBuildOnlyWhileItIsTracked) {
   });
 
   // Found while it runs.
-  std::optional<std::filesystem::path> found;
+  std::optional<Path> found;
   const auto deadline = std::chrono::steady_clock::now() + 10s;
   while (!found.has_value() && std::chrono::steady_clock::now() < deadline) {
     if (const std::uint32_t pid = forwarding.pid; pid != 0) {

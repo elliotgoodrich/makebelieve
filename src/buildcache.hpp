@@ -3,6 +3,7 @@
 
 #include "commandrunner.hpp"
 #include "directorytree.hpp"
+#include "path.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -70,7 +71,7 @@ class BuildCache {
     /// A source path, relative to the source tree's root, or `@/` and the
     /// path of an output or a directory of them (`@` alone for the root of
     /// the outputs).
-    std::filesystem::path path;
+    Path path;
 
     Kind kind = Kind::file;
 
@@ -90,7 +91,7 @@ class BuildCache {
   /// A file or directory in a directory output, as its last build left it.
   struct Entry {
     /// Its path within the output.
-    std::filesystem::path path;
+    Path path;
 
     /// For a file: the hash of its content, which @link open opens. Empty
     /// for a directory.
@@ -216,7 +217,7 @@ class BuildCache {
 
   /// Drops the records of @a outputs, and the content only they held. Outputs
   /// with no record are skipped. Throws `std::system_error` if it cannot.
-  void forget(std::span<const std::filesystem::path> outputs);
+  void forget(std::span<const Path> outputs);
 
   /// Deletes every content file that no record names, such as one a crash
   /// left behind. Best-effort: a file that cannot be deleted stays.

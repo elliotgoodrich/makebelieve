@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "path.hpp"
+
 #include "commandrunner.hpp"
 #include "directorytree.hpp"
 
@@ -30,12 +32,11 @@ class ForwardingTree : public DirectoryTree {
   /// @pre @a inner outlives this tree.
   explicit ForwardingTree(const DirectoryTree& inner);
 
-  [[nodiscard]] StatusSender status(
-      const std::filesystem::path& path,
-      const OpenContext& context = {}) const override;
-  [[nodiscard]] ListSender ls(const std::filesystem::path& path,
+  [[nodiscard]] StatusSender status(Path path, const OpenContext& context = {})
+      const override;
+  [[nodiscard]] ListSender ls(Path path,
                               const OpenContext& context = {}) const override;
-  [[nodiscard]] OpenSender open(const std::filesystem::path& path,
+  [[nodiscard]] OpenSender open(Path path,
                                 const OpenContext& context = {}) const override;
   [[nodiscard]] Subscription subscribe_to_changes(
       const std::function<void(const DirectoryTreeDiff&)>& callback)
@@ -74,14 +75,14 @@ class HoldingTree : public ForwardingTree {
   /// What waits.
   struct Holds {
     /// Opens of the paths this matches.
-    std::function<bool(const std::filesystem::path&)> opens;
+    std::function<bool(Path)> opens;
 
     /// Reads of files opened at the paths this matches.
-    std::function<bool(const std::filesystem::path&)> reads;
+    std::function<bool(Path)> reads;
 
     /// Lookups beneath this directory and listings of it or beneath it, for
     /// a requester: a look on nobody's behalf never waits.
-    std::optional<std::filesystem::path> looks_beneath;
+    std::optional<Path> looks_beneath;
   };
 
   /// @pre @a inner outlives this tree.
@@ -105,12 +106,11 @@ class HoldingTree : public ForwardingTree {
   /// Holds what it is told to again, after release().
   void hold();
 
-  [[nodiscard]] StatusSender status(
-      const std::filesystem::path& path,
-      const OpenContext& context = {}) const override;
-  [[nodiscard]] ListSender ls(const std::filesystem::path& path,
+  [[nodiscard]] StatusSender status(Path path, const OpenContext& context = {})
+      const override;
+  [[nodiscard]] ListSender ls(Path path,
                               const OpenContext& context = {}) const override;
-  [[nodiscard]] OpenSender open(const std::filesystem::path& path,
+  [[nodiscard]] OpenSender open(Path path,
                                 const OpenContext& context = {}) const override;
 
  private:
@@ -118,7 +118,7 @@ class HoldingTree : public ForwardingTree {
   Holds m_holds;
   std::unique_ptr<State> m_state;
 
-  [[nodiscard]] bool holds_look(const std::filesystem::path& path,
+  [[nodiscard]] bool holds_look(Path path,
                                 bool listing,
                                 const OpenContext& context) const;
 };

@@ -71,12 +71,12 @@ std::vector<std::string> split(std::string_view text, std::string_view by) {
 // OsBuildProcessTracker does by real ones. Adding can be made to fail.
 class FakeBuildProcessTracker final : public BuildProcessTracker {
   std::mutex m_mutex;
-  std::map<std::uint32_t, std::filesystem::path> m_outputs;
+  std::map<std::uint32_t, Path> m_outputs;
   bool m_fail_next = false;
 
  public:
   std::expected<Token, std::error_code> add(
-      const std::filesystem::path& output,
+      Path output,
       const ProcessHandle& process) override {
     const std::lock_guard lock(m_mutex);
     if (std::exchange(m_fail_next, false)) {
@@ -92,13 +92,11 @@ class FakeBuildProcessTracker final : public BuildProcessTracker {
     m_outputs.erase(static_cast<std::uint32_t>(token));
   }
 
-  std::optional<std::filesystem::path> find(
-      std::uint32_t requester_pid) override {
+  std::optional<Path> find(std::uint32_t requester_pid) override {
     const std::lock_guard lock(m_mutex);
     const auto it = m_outputs.find(requester_pid);
-    return it == m_outputs.end()
-               ? std::nullopt
-               : std::optional<std::filesystem::path>(it->second);
+    return it == m_outputs.end() ? std::nullopt
+                                 : std::optional<Path>(it->second);
   }
 
   void fail_next() {
@@ -184,7 +182,7 @@ class FakeCommands {
     std::string output;
     // What the command builds, as the tree handed it over: what it is added
     // to the tracker under, as ShellRunner adds a real command.
-    std::filesystem::path built;
+    Path built;
     std::uint32_t pid;
     int active_threads = 0;
     bool stopped = false;
@@ -332,11 +330,11 @@ class FakeCommands {
 
     Operation(Receiver receiver,
               FakeCommands& commands,
-              std::filesystem::path built,
+              Path built,
               std::string script)
         : m_receiver(std::move(receiver)),
           m_run{.commands = &commands,
-                .output = built.generic_string(),
+                .output = std::format("{}", built),
                 .built = std::move(built),
                 .pid = ++commands.m_last_pid},
           m_script(std::move(script)) {}
@@ -371,7 +369,7 @@ class FakeCommands {
         ex::completion_signatures<ex::set_value_t(BuildResult)>;
 
     FakeCommands* commands;
-    std::filesystem::path built;
+    Path built;
     std::string script;
 
     template <class Receiver>

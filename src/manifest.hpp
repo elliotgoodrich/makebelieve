@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "path.hpp"
+
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -93,7 +95,7 @@ class Manifest {
     /// files it matches are in or beneath, and whether they may be beneath
     /// it - a `**` capture, or a `/` after a capture - so finding them lists
     /// every directory beneath it.
-    std::filesystem::path directory;
+    Path directory;
     bool recursive = false;
 
     /// The output path and the command, or for `Copy` the path, to fill in.
@@ -118,7 +120,7 @@ class Manifest {
   struct Rule {
     /// The output; for a pattern rule, its path with each capture spelled
     /// `${name}`.
-    std::filesystem::path output;
+    Path output;
     Action action;
 
     /// The command to run for `Run` and `Capture`, taken verbatim; for `Copy`,
@@ -141,12 +143,12 @@ class Manifest {
     /// root manifest's directory: the `%cwd` of the file declaring it. Empty
     /// for the root itself, and for every other action, whose paths are
     /// already relative to the root.
-    std::filesystem::path directory;
+    Path directory;
 
     /// The manifest file that declared the rule, relative to the root
     /// manifest's directory. Left empty by @link parse, for whoever read the
     /// file to fill in.
-    std::filesystem::path file;
+    Path file;
 
     /// Whether the output is a directory whose contents the command writes,
     /// written `@/<output>/** = run <command>`: `%out` is a directory, and
@@ -167,11 +169,11 @@ class Manifest {
   struct Context {
     /// The directory of outputs every `@/` in the file stands for, relative
     /// to the root's `@/`: empty for the root manifest.
-    std::filesystem::path prefix;
+    Path prefix;
 
     /// The file's working directory, relative to the root manifest's: what
     /// its source paths are relative to, and where its commands run.
-    std::filesystem::path directory;
+    Path directory;
 
     /// The variables its import sets, which its outputs' own lines expand.
     std::map<std::string, std::string, std::less<>> variables;
@@ -187,16 +189,16 @@ class Manifest {
     /// Where the imported file's outputs go, relative to `@/`, without a
     /// trailing `/`: empty for `@/` itself. For a pattern, each capture is
     /// spelled `${name}`.
-    std::filesystem::path prefix;
+    Path prefix;
 
     /// The file to import, relative to the root manifest's directory. For a
     /// pattern, each capture is spelled `${name}`.
-    std::filesystem::path path;
+    Path path;
 
     /// The imported file's working directory, relative to the root
     /// manifest's, as its `%cwd` set it - or nullopt to use the directory
     /// the file is in.
-    std::optional<std::filesystem::path> directory;
+    std::optional<Path> directory;
 
     /// A variable the import sets for the file it imports.
     struct Variable {
@@ -229,7 +231,7 @@ class Manifest {
   struct Error {
     std::size_t line;
     std::string message;
-    std::filesystem::path file;
+    Path file;
   };
 
   /// Parses @a text into a `Manifest`. Blank lines and `#` comments are

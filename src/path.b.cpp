@@ -9,8 +9,8 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <fstream>
+#include <ranges>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -25,7 +25,6 @@
 
 namespace {
 using namespace makebelieve;
-using FileName = std::filesystem::path;
 
 long long resident() {
 #ifdef _WIN32
@@ -64,7 +63,7 @@ void dependencies(benchmark::State& state) {
                         std::to_string(i) + ".hpp");
   }
   std::string manifest;
-  std::vector<FileName> names;
+  std::vector<Path> names;
   for (std::size_t i = 0; i < k_outputs; ++i) {
     const auto name =
         "debug/compiler/objects/source-" + std::to_string(i) + ".o";
@@ -79,7 +78,7 @@ void dependencies(benchmark::State& state) {
   const auto before = resident();
   std::size_t bytes = 0;
   while (state.KeepRunningBatch(k_outputs)) {
-    for (const auto& name : names) {
+    for (const Path name : names) {
       bytes += DirectoryTreeUtil::wait_read(
                    DirectoryTreeUtil::read_whole(tree, name))
                    .value()
@@ -100,9 +99,9 @@ constexpr std::size_t k_files = k_groups * k_width;
 
 // Construct the request set outside both timing and memory measurements.
 struct Requests {
-  FileName base{u8"generated/東京/compiler/debug/objects"};
-  std::vector<FileName> dirs;
-  std::vector<FileName> files;
+  Path base{"generated/東京/compiler/debug/objects"};
+  std::vector<Path> dirs;
+  std::vector<Path> files;
 
   Requests() {
     for (std::size_t i = 0; i < k_groups; ++i) {
@@ -114,15 +113,17 @@ struct Requests {
   }
 
   void populate(InMemoryDirectoryTree& tree) const {
-    FileName at;
-    for (const auto& part : base) {
-      at /= part;
-      tree.make_directory(at);
+    std::vector<Path> parents;
+    for (Path at = base; !at.empty(); at = at.parent()) {
+      parents.push_back(at);
     }
-    for (const auto& dir : dirs) {
+    for (const Path parent : std::views::reverse(parents)) {
+      tree.make_directory(parent);
+    }
+    for (const Path dir : dirs) {
       tree.make_directory(dir);
     }
-    for (const auto& file : files) {
+    for (const Path file : files) {
       tree.write_file(file, "x");
     }
   }
@@ -179,7 +180,7 @@ void remove_subtrees(benchmark::State& state) {
   InMemoryDirectoryTree tree;
   requests.populate(tree);
   while (state.KeepRunningBatch(k_groups)) {
-    for (const auto& dir : requests.dirs) {
+    for (const Path dir : requests.dirs) {
       tree.remove(dir);
     }
   }

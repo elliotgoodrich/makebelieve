@@ -67,27 +67,29 @@ constexpr std::string_view k_placeholder_content(&k_null_byte, 1);
 // Creates every missing directory on the way to @a output's parent inside
 // @a tree, so write_file()'s precondition that the parent exists holds even
 // for a nested output like `@/out/foo.o`.
-void ensure_parent_directories(InMemoryDirectoryTree& tree,
-                               const std::filesystem::path& output) {
-  std::filesystem::path directory;
-  for (const std::filesystem::path& part : output.parent_path()) {
-    directory /= part;
-    if (!tree.status_sync(directory).has_value()) {
-      tree.make_directory(directory);
+void ensure_parent_directories(InMemoryDirectoryTree& tree, Path output) {
+  std::vector<Path> missing;
+  for (Path parent = output.parent(); !parent.empty();
+       parent = parent.parent()) {
+    if (tree.status_sync(parent).has_value()) {
+      break;
     }
+    missing.push_back(parent);
+  }
+  for (const Path parent : std::views::reverse(missing)) {
+    tree.make_directory(parent);
   }
 }
 
 // Removes @a output from @a tree along with any directories that removing it
 // leaves empty, undoing ensure_parent_directories().
-void remove_with_empty_parents(InMemoryDirectoryTree& tree,
-                               const std::filesystem::path& output) {
+void remove_with_empty_parents(InMemoryDirectoryTree& tree, Path output) {
   if (!tree.status_sync(output).has_value()) {
     return;
   }
   tree.remove(output);
-  for (std::filesystem::path directory = output.parent_path();
-       !directory.empty(); directory = directory.parent_path()) {
+  for (Path directory = output.parent(); !directory.empty();
+       directory = directory.parent()) {
     const auto children = tree.ls_sync(directory);
     if (!children.has_value() || !children->empty()) {
       return;
@@ -233,11 +235,15 @@ class LayoutLock {
   LayoutLock& operator=(LayoutLock&&) = delete;
 };
 
+Path output_root() {
+  static const Path root = "@";
+  return root;
+}
+
 // @a output as an input of the builds that read it, kept apart from source
 // files by its `@/`.
-std::filesystem::path as_input(const std::filesystem::path& output) {
-  return output.empty() ? std::filesystem::path("@")
-                        : std::filesystem::path("@") / output;
+Path as_input(Path output) {
+  return output_root() / output;
 }
 
 // Whether @a error says there is nothing at a path: neither it nor, perhaps,
@@ -254,9 +260,8 @@ std::string trace_snapshot() {
 }
 
 // Appends @a output as a manifest names it, `@/` and all.
-void append_output(std::string& report, const std::filesystem::path& output) {
-  report += k_generated_prefix;
-  report += FileSystemUtil::path_to_utf8(output);
+void append_output(std::string& report, Path output) {
+  std::format_to(std::back_inserter(report), "@/{}", output);
 }
 
 // Appends @a command as its manifest line spells it after the `=`.
@@ -312,13 +317,13 @@ struct Claim {
 
   // The manifest file declaring the rule, its line there, and the rule as it
   // spells it.
-  std::filesystem::path file;
+  Path file;
   std::size_t line = 0;
   std::string rule;
 
   // The source file - or `@/` and the output - a pattern matched to claim
   // the path. Empty for a simple rule.
-  std::filesystem::path matched;
+  Path matched;
 
   [[nodiscard]] friend bool operator==(const Claim&, const Claim&) = default;
 };
@@ -326,11 +331,11 @@ struct Claim {
 // What a manifest's rules declare, given the files their patterns match.
 struct Expansion {
   // Each path exactly one rule claims, mapped to the command that builds it.
-  std::map<std::filesystem::path, Command> commands;
+  std::map<Path, Command> commands;
 
   // Each path more than one rule claims, mapped to every claim on it in line
   // order. Nothing builds it, and opening it fails.
-  std::map<std::filesystem::path, std::vector<Claim>> conflicts;
+  std::map<Path, std::vector<Claim>> conflicts;
 };
 
 // Calls @a visit with the path of each file beneath @a directory of
@@ -338,24 +343,22 @@ struct Expansion {
 // @a source's root. A directory that is missing or cannot be listed holds
 // nothing.
 void for_each_file(const DirectoryTree& source,
-                   const std::filesystem::path& directory,
+                   Path directory,
                    bool recursive,
-                   std::invocable<const std::filesystem::path&> auto&& visit) {
-  std::vector<std::filesystem::path> pending = {directory};
+                   std::invocable<Path> auto&& visit) {
+  std::vector<Path> pending{directory};
   while (!pending.empty()) {
-    const std::filesystem::path listed = std::move(pending.back());
+    const Path listed = pending.back();
     pending.pop_back();
     const auto entries = DirectoryTreeUtil::ls(source, listed);
     if (!entries.has_value()) {
       continue;
     }
     for (const TreeEntry& entry : *entries) {
-      std::filesystem::path path =
-          listed.empty() ? entry.name : listed / entry.name;
       if (std::holds_alternative<FileInfo>(entry.info)) {
-        visit(path);
+        visit(listed / entry.name);
       } else if (recursive) {
-        pending.push_back(std::move(path));
+        pending.push_back(listed / entry.name);
       }
     }
   }
@@ -371,13 +374,13 @@ class PatternDirectories {
  public:
   // Adds the directory a pattern matches in, listing every directory beneath
   // it if @a recursive.
-  void add(const std::filesystem::path& directory, bool recursive) {
-    std::filesystem::path key = FileSystemUtil::path_key(directory);
+  void add(Path directory, bool recursive) {
+    Path key = FileSystemUtil::path_key(directory);
     bool& lists_beneath = m_directories[key];
     lists_beneath = lists_beneath || recursive;
     // Each directory held has its ancestors held already.
     while (!key.empty()) {
-      key = key.parent_path();
+      key = key.parent();
       if (m_directories.contains(key)) {
         break;
       }
@@ -389,26 +392,22 @@ class PatternDirectories {
   // any directory beneath one a pattern lists recursively, or one of them
   // coming or going, alone or beneath something that did.
   [[nodiscard]] bool changed_by(const DirectoryTreeDiff& diff) const {
-    const auto key = [](const std::filesystem::path& path) {
-      return FileSystemUtil::path_key(path.lexically_normal());
-    };
-    const auto beneath_recursive = [&](const std::filesystem::path& at) {
+    const auto key = [](Path path) { return FileSystemUtil::path_key(path); };
+    const auto beneath_recursive = [&](Path at) {
       return std::ranges::any_of(
           m_directories.ancestors(at),
           [](const auto& entry) { return entry.second; });
     };
     return std::ranges::any_of(diff.changed_listings,
-                               [&](const std::filesystem::path& path) {
-                                 const std::filesystem::path k = key(path);
+                               [&](Path path) {
+                                 const Path k = key(path);
                                  return m_directories.contains(k) ||
                                         beneath_recursive(k);
                                }) ||
-           std::ranges::any_of(diff.changed_subtrees,
-                               [&](const std::filesystem::path& path) {
-                                 const std::filesystem::path k = key(path);
-                                 return !m_directories.subtree(k).empty() ||
-                                        beneath_recursive(k);
-                               });
+           std::ranges::any_of(diff.changed_subtrees, [&](Path path) {
+             const Path k = key(path);
+             return !m_directories.subtree(k).empty() || beneath_recursive(k);
+           });
   }
 };
 
@@ -419,7 +418,7 @@ struct LoadedManifest {
   std::expected<std::vector<Manifest::Rule>, std::string> rules;
 
   // Every manifest file read, or looked for and missing.
-  std::vector<std::filesystem::path> files;
+  std::vector<Path> files;
 
   // The directories whose entries decide which files a pattern import
   // matches.
@@ -428,14 +427,14 @@ struct LoadedManifest {
   // Each import of an output - a generated manifest - with the directory of
   // outputs it gives that manifest, whose lookups wait for it.
   struct Generated {
-    std::filesystem::path prefix;
-    std::filesystem::path output;
+    Path prefix;
+    Path output;
   };
   std::vector<Generated> generated;
 
   // The text of each generated manifest whose rules were taken: the one just
   // built, or the last good one.
-  std::map<std::filesystem::path, std::string> generated_texts;
+  std::unordered_map<Path, std::string> generated_texts;
 
   // Why a generated manifest's latest text was passed over for its last good
   // one, or for nothing, one problem per line - which, unlike a problem
@@ -445,8 +444,7 @@ struct LoadedManifest {
 
 // The text of the generated manifest @a output as built, if it is up to date
 // and built without failing.
-using GeneratedReader =
-    std::function<std::optional<std::string>(const std::filesystem::path&)>;
+using GeneratedReader = std::function<std::optional<std::string>(Path)>;
 
 // Reads the manifest in @a source and, as its imports say, the files it
 // imports, and theirs - a generated manifest's text as @a read_generated
@@ -455,7 +453,7 @@ using GeneratedReader =
 LoadedManifest load_manifest(
     const DirectoryTree& source,
     const GeneratedReader& read_generated = {},
-    const std::map<std::filesystem::path, std::string>& last_good = {}) {
+    const std::unordered_map<Path, std::string>& last_good = {}) {
   LoadedManifest loaded;
   std::vector<Manifest::Rule> rules;
   std::vector<std::string> problems;
@@ -474,12 +472,10 @@ LoadedManifest load_manifest(
   // loads what it imports in turn. Returns the variables it used, or nullopt
   // if it could not be read.
   // NOLINTNEXTLINE(misc-no-recursion): as deep as imports go, which end
-  const auto load = [&](const auto& self, const std::filesystem::path& file,
+  const auto load = [&](const auto& self, Path file,
                         const Manifest::Context& context,
-                        std::vector<std::filesystem::path>& chain,
-                        const std::string* given)
+                        std::vector<Path>& chain, const std::string* given)
       -> std::optional<std::set<std::string, std::less<>>> {
-    const std::string name = FileSystemUtil::path_to_utf8(file);
     std::expected<std::string, std::error_code> text;
     if (given != nullptr) {
       text = *given;
@@ -493,13 +489,13 @@ LoadedManifest load_manifest(
           text.error() == std::errc::no_such_file_or_directory) {
         return std::set<std::string, std::less<>>();
       }
-      problem(std::format("{}: {}", name, text.error().message()));
+      problem(std::format("{}: {}", file, text.error().message()));
       return std::nullopt;
     }
 
     const Manifest parsed = Manifest::parse(*text, context);
     for (const Manifest::Error& error : parsed.errors()) {
-      problem(std::format("{}:{}: {}", name, error.line, error.message));
+      problem(std::format("{}:{}: {}", file, error.line, error.message));
     }
     for (const Manifest::Rule& rule : parsed.rules()) {
       Manifest::Rule& kept = rules.emplace_back(rule);
@@ -515,29 +511,27 @@ LoadedManifest load_manifest(
                                import.pattern->recursive);
         for_each_file(
             source, import.pattern->directory, import.pattern->recursive,
-            [&](const std::filesystem::path& path) {
+            [&](Path path) {
               if (std::optional<Manifest::Import> matched =
-                      Manifest::instantiate(
-                          import, FileSystemUtil::path_to_utf8(path))) {
+                      Manifest::instantiate(import, std::format("{}", path))) {
                 imports.push_back(std::move(*matched));
               }
             });
       }
       for (const Manifest::Import& one : imports) {
-        if (std::ranges::any_of(chain, [&](const std::filesystem::path& in) {
+        if (std::ranges::any_of(chain, [&](Path in) {
               return FileSystemUtil::path_key(in) ==
                      FileSystemUtil::path_key(one.path);
             })) {
           problem(
               std::format("{}:{}: `{}` imports `{}`, which imports it in "
                           "turn, so its outputs would never end",
-                          name, one.line, one.text,
-                          FileSystemUtil::path_to_utf8(one.path)));
+                          file, one.line, one.text, one.path));
           continue;
         }
         Manifest::Context imported{
             .prefix = one.prefix,
-            .directory = one.directory.value_or(one.path.parent_path()),
+            .directory = one.directory.value_or(one.path.parent()),
             .variables = {},
             .rules = one.rules};
         for (const auto& [variable, set] : one.variables) {
@@ -545,16 +539,13 @@ LoadedManifest load_manifest(
         }
         chain.push_back(one.path);
         std::optional<std::set<std::string, std::less<>>> used;
-        const std::string imported_name =
-            FileSystemUtil::path_to_utf8(one.path);
-        if (!imported_name.starts_with("@/")) {
+        if (one.path == output_root() || !one.path.is_within(output_root())) {
           used = self(self, one.path, imported, chain, nullptr);
         } else {
           // Its text as just built, else as last loaded - each taken only if
           // it, and everything it imports, loads without a problem, which
           // is otherwise reported as one of its own.
-          const std::filesystem::path output =
-              FileSystemUtil::path_from_utf8(imported_name.substr(2));
+          const Path output = one.path.relative_to(output_root());
           loaded.generated.push_back(LoadedManifest::Generated{
               .prefix = one.prefix, .output = output});
           std::vector<std::string> candidates;
@@ -602,8 +593,7 @@ LoadedManifest load_manifest(
         for (const auto& [variable, set] : one.variables) {
           if (!set.captured && !used->contains(variable)) {
             problem(std::format("{}:{}: `{}` sets `${}`, which `{}` never uses",
-                                name, set.line, one.text, variable,
-                                FileSystemUtil::path_to_utf8(one.path)));
+                                file, set.line, one.text, variable, one.path));
           }
         }
       }
@@ -611,8 +601,7 @@ LoadedManifest load_manifest(
     return parsed.used_variables();
   };
 
-  std::vector<std::filesystem::path> chain = {
-      std::filesystem::path(k_manifest_name)};
+  std::vector<Path> chain = {k_manifest_name};
   load(load, chain.front(), Manifest::Context{}, chain, nullptr);
   for (const std::string& text : generated_problems) {
     if (!loaded.generated_problems.empty()) {
@@ -622,8 +611,7 @@ LoadedManifest load_manifest(
   }
 
   for (const Manifest::Error& error : Manifest::link(rules)) {
-    problem(std::format("{}:{}: {}", FileSystemUtil::path_to_utf8(error.file),
-                        error.line, error.message));
+    problem(std::format("{}:{}: {}", error.file, error.line, error.message));
   }
   if (problems.empty()) {
     loaded.rules = std::move(rules);
@@ -647,10 +635,9 @@ LoadedManifest load_manifest(
 // other path's one claim declares it.
 Expansion expand_rules(const DirectoryTree& source,
                        const std::vector<Manifest::Rule>& rules) {
-  std::map<std::filesystem::path, std::vector<Claim>> claims;
+  std::unordered_map<Path, std::vector<Claim>> claims;
   const auto claim = [&](const Manifest::Rule& rule,
-                         const Manifest::Rule& simple,
-                         std::filesystem::path matched) {
+                         const Manifest::Rule& simple, Path matched) {
     claims[simple.output].push_back(
         Claim{.command = Command{.output = simple.output,
                                  .action = simple.action,
@@ -660,7 +647,7 @@ Expansion expand_rules(const DirectoryTree& source,
               .file = rule.file,
               .line = rule.line,
               .rule = rule.text,
-              .matched = std::move(matched)});
+              .matched = matched});
   };
   for (const Manifest::Rule& rule : rules) {
     if (!rule.is_pattern()) {
@@ -670,21 +657,21 @@ Expansion expand_rules(const DirectoryTree& source,
     if (rule.pattern->over_outputs) {
       continue;  // below, once there are outputs to match
     }
-    for_each_file(source, rule.pattern->directory, rule.pattern->recursive,
-                  [&](const std::filesystem::path& path) {
-                    if (const std::optional<Manifest::Rule> matched =
-                            Manifest::instantiate(
-                                rule, FileSystemUtil::path_to_utf8(path))) {
-                      claim(rule, *matched, path);
-                    }
-                  });
+    for_each_file(
+        source, rule.pattern->directory, rule.pattern->recursive,
+        [&](Path path) {
+          if (const std::optional<Manifest::Rule> matched =
+                  Manifest::instantiate(rule, std::format("{}", path))) {
+            claim(rule, *matched, path);
+          }
+        });
   }
 
   // A pattern over outputs matches every path claimed so far, which may be
   // what lets another match, so go round until nothing is added - matching
   // each path once per rule. The manifest rejects patterns that could feed
   // themselves, so this ends.
-  std::set<std::pair<std::size_t, std::filesystem::path>> tried;
+  std::set<std::pair<std::size_t, Path>> tried;
   for (bool added = true; added;) {
     added = false;
     for (std::size_t index = 0; index < rules.size(); ++index) {
@@ -692,7 +679,7 @@ Expansion expand_rules(const DirectoryTree& source,
       if (!rule.is_pattern() || !rule.pattern->over_outputs) {
         continue;
       }
-      std::vector<std::pair<Manifest::Rule, std::filesystem::path>> matches;
+      std::vector<std::pair<Manifest::Rule, Path>> matches;
       for (const auto& [output, others] : claims) {
         if (!tried.emplace(index, output).second) {
           continue;
@@ -704,13 +691,13 @@ Expansion expand_rules(const DirectoryTree& source,
             })) {
           continue;
         }
-        if (std::optional<Manifest::Rule> matched = Manifest::instantiate(
-                rule, FileSystemUtil::path_to_utf8(output))) {
+        if (std::optional<Manifest::Rule> matched =
+                Manifest::instantiate(rule, std::format("{}", output))) {
           matches.emplace_back(std::move(*matched), output);
         }
       }
       for (const auto& [matched, output] : matches) {
-        claim(rule, matched, std::filesystem::path("@") / output);
+        claim(rule, matched, as_input(output));
         added = true;
       }
     }
@@ -719,10 +706,10 @@ Expansion expand_rules(const DirectoryTree& source,
   // A path claimed with something claimed inside it is a directory, and each
   // claim on it, which would make it a file, conflicts with every claim
   // inside it.
-  std::set<std::filesystem::path> directories;
+  std::unordered_set<Path> directories;
   for (const auto& [output, others] : claims) {
-    for (std::filesystem::path parent = output.parent_path(); !parent.empty();
-         parent = parent.parent_path()) {
+    for (Path parent = output.parent(); !parent.empty();
+         parent = parent.parent()) {
       if (claims.contains(parent)) {
         directories.insert(parent);
       }
@@ -735,8 +722,8 @@ Expansion expand_rules(const DirectoryTree& source,
       continue;
     }
     std::vector<Claim> all = own;
-    for (std::filesystem::path parent = output.parent_path(); !parent.empty();
-         parent = parent.parent_path()) {
+    for (Path parent = output.parent(); !parent.empty();
+         parent = parent.parent()) {
       if (directories.contains(parent)) {
         const std::vector<Claim>& above = claims.at(parent);
         all.insert(all.end(), above.begin(), above.end());
@@ -787,9 +774,6 @@ class BuildDirectoryTree::Impl {
   // runner or a subscriber reading back through us cannot deadlock on it.
   std::mutex m_mutex;
 
-  // Names used by the dependency index and by builds recording their reads.
-  PathPool m_dependency_paths;
-
   // The rules of the manifest as last accepted, and every directory whose list
   // of children decides which files their patterns match. Touched only by the
   // constructor and the source-change callback, so unguarded.
@@ -800,22 +784,22 @@ class BuildDirectoryTree::Impl {
   // the directories deciding which files its pattern imports match, as
   // load_manifest() found them: a change to any is a change to the manifest.
   // Touched only as m_rules is.
-  std::vector<std::filesystem::path> m_manifest_files;
+  std::vector<Path> m_manifest_files;
   PatternDirectories m_import_directories;
 
   // Every declared output mapped to the command that (re)builds it, following
   // the manifest and the files its patterns match as they change.
-  std::map<std::filesystem::path, Command> m_commands;
+  std::map<Path, Command> m_commands;
 
   // Every path more than one rule claims right now, as expand_rules() found
   // it: not in m_commands, never built, shown with its placeholder, and
   // failing whatever opens it.
-  std::map<std::filesystem::path, std::vector<Claim>> m_conflicts;
+  std::map<Path, std::vector<Claim>> m_conflicts;
 
   // Outputs that need (re)building: every output but a `status` output, which
   // nobody builds, starts stale; a successful build clears it, an input change
   // marks it stale again.
-  std::set<std::filesystem::path> m_stale;
+  std::unordered_set<Path> m_stale;
 
   struct ActiveBuild {
     // The command as it was when claimed, even if its rule changes mid-build.
@@ -831,7 +815,7 @@ class BuildDirectoryTree::Impl {
 
   // Builds from claim to completion, in path order for status reports. An
   // output both active and stale changed after its build was claimed.
-  std::map<std::filesystem::path, ActiveBuild> m_active_builds;
+  std::map<Path, ActiveBuild> m_active_builds;
 
   // Each output's build attempts, as the coordinator knows them: the one
   // under way or last run, and the next, created by an open that arrived
@@ -857,21 +841,20 @@ class BuildDirectoryTree::Impl {
     // them.
     unsigned waiters = 0;
   };
-  std::map<std::filesystem::path, Attempts> m_attempts;
+  std::unordered_map<Path, Attempts> m_attempts;
 
   // The builds under way, or finished since, that looked up each output
   // through the mount while it was unbuilt, out of date or building: they saw
   // what it was before, and so go out of date once it is built. A build that
   // goes on to open the output waits for it to be up to date, and so is
   // dropped.
-  std::map<std::filesystem::path, std::set<std::filesystem::path>>
-      m_saw_out_of_date;
+  std::unordered_map<Path, std::unordered_set<Path>> m_saw_out_of_date;
 
   // Outputs opened at least once - or, with BuildMode::all, every output but a
   // report, as soon as it is declared - which an input change rebuilds unasked
   // unless m_mode is BuildMode::requested or BuildMode::once; see
   // rebuilds_unasked().
-  std::set<std::filesystem::path> m_materialized;
+  std::unordered_set<Path> m_materialized;
 
   // Which outputs are built unasked, though BuildMode::all acts as
   // BuildMode::predicted until m_started; see builds_everything().
@@ -887,7 +870,7 @@ class BuildDirectoryTree::Impl {
   // When each output was first built, since it was last opened, by a build
   // nobody waited on - with BuildMode::predicted, the start of the time it
   // has to be read in to go on being rebuilt unasked. Opening it erases it.
-  std::map<std::filesystem::path, std::chrono::steady_clock::time_point>
+  std::unordered_map<Path, std::chrono::steady_clock::time_point>
       m_unread_since;
 
   // The id of the last build started, which ties the arrow drawn from the open
@@ -903,7 +886,7 @@ class BuildDirectoryTree::Impl {
 
   // The row each build under way is being recorded on, so its end lands on the
   // same row its beginning did.
-  std::unordered_map<std::filesystem::path, TraceLane> m_busy_lanes;
+  std::unordered_map<Path, TraceLane> m_busy_lanes;
 
   // The inputs each built output last read. Kept so a rebuild can refresh
   // m_dependents when an output's set of inputs changes.
@@ -913,17 +896,17 @@ class BuildDirectoryTree::Impl {
   // mapped to the outputs that read it, and whether each listed it, matched
   // against a change to find what to rebuild. Ordered, so that everything
   // beneath a path is a run starting at it.
-  using Readers = std::map<Path, bool>;
-  std::map<Path, Readers> m_dependents;
+  using Readers = std::unordered_map<Path, bool>;
+  PathMap<Readers> m_dependents;
 
   // How many times each output has gone stale through invalidate(), or had
   // its rule removed: a build started at one count describes the output only
   // while the count stands.
-  std::map<std::filesystem::path, std::uint64_t> m_invalidations;
+  std::unordered_map<Path, std::uint64_t> m_invalidations;
 
   // The hash of each output's content as served, kept while there is a cache,
   // so a build that reads the output can record what it read.
-  std::map<std::filesystem::path, std::string> m_hashes;
+  std::unordered_map<Path, std::string> m_hashes;
 
   // Where builds are kept across runs; may be null.
   BuildCache* m_cache;
@@ -952,21 +935,21 @@ class BuildDirectoryTree::Impl {
     Command command;
     std::error_code error;
     std::string standard_error;
-    std::optional<std::filesystem::path> failed_input;
+    std::optional<Path> failed_input;
     bool copies_failed_input = false;
   };
 
   // Every output whose last build failed, until one succeeds or its rule goes.
-  std::map<std::filesystem::path, Failure> m_failures;
+  std::map<Path, Failure> m_failures;
 
   // With BuildMode::once, the outputs in m_failures whose inputs and rule
   // have not changed since that build started, which an open fails as
   // rather than building again. Cleared by invalidate(), which every such
   // change goes through, and with m_failures.
-  std::set<std::filesystem::path> m_standing_failures;
+  std::unordered_set<Path> m_standing_failures;
 
   // Every declared `status` output, kept in step with m_commands.
-  std::vector<std::filesystem::path> m_status_outputs;
+  std::vector<Path> m_status_outputs;
 
   // How many times what a `status` output shows may have changed, and the
   // count that the `status` outputs show: behind it, they are out of date.
@@ -993,8 +976,8 @@ class BuildDirectoryTree::Impl {
   // made them. Guarded by m_holds_mutex, which is its own concern and never
   // held with another lock.
   struct Hold {
-    std::filesystem::path directory;
-    std::filesystem::path output;
+    Path directory;
+    Path output;
 
     // Whether a look at the directory itself waits too, as it may not be
     // there until the output is.
@@ -1006,17 +989,15 @@ class BuildDirectoryTree::Impl {
   // The text of each generated manifest whose rules are in use, which a later
   // load falls back on if what it is built as next cannot be. Touched only
   // with the gate held.
-  std::map<std::filesystem::path, std::string> m_generated_texts;
+  std::unordered_map<Path, std::string> m_generated_texts;
 
   // The hold each import of a generated manifest puts on lookups in its
   // directory of outputs, by that directory and the manifest. Touched only
   // with the gate held.
-  std::map<std::pair<std::filesystem::path, std::filesystem::path>,
-           Subscription>
-      m_generated_holds;
+  std::map<std::pair<Path, Path>, Subscription> m_generated_holds;
 
   // Every output imported as a manifest. Guarded by m_mutex.
-  std::set<std::filesystem::path> m_generated_outputs;
+  std::unordered_set<Path> m_generated_outputs;
 
   // One file of a directory output as its last build left it: when the
   // command last wrote it, and its size, as it was in the directory the
@@ -1041,23 +1022,23 @@ class BuildDirectoryTree::Impl {
   // directory, by its path within the output - and when it was taken, which
   // is when each file it copied is served as written.
   struct Snapshot {
-    std::map<std::filesystem::path, SnapshotFile> files;
-    std::set<std::filesystem::path> directories;
+    std::unordered_map<Path, SnapshotFile> files;
+    std::set<Path> directories;
     std::chrono::file_clock::time_point taken;
   };
 
   // What each directory output serves, once built. Guarded by m_mutex.
-  std::map<std::filesystem::path, Snapshot> m_snapshots;
+  std::unordered_map<Path, Snapshot> m_snapshots;
 
   // What each directory output held when it was last built in an earlier
   // run, whose record no longer held, so nothing is served from it yet: what
   // its next build compares against in place of what is served, and drops
   // once that is published. Guarded by m_mutex.
-  std::map<std::filesystem::path, Snapshot> m_baselines;
+  std::unordered_map<Path, Snapshot> m_baselines;
 
   // The hold each directory output puts on looks inside it, so nothing is
   // seen there until it is built. Touched only with the gate held.
-  std::map<std::filesystem::path, Subscription> m_directory_holds;
+  std::unordered_map<Path, Subscription> m_directory_holds;
 
   // Whether the manifest is to be reloaded once whoever holds the gate is
   // done: a generated manifest was built while it was held.
@@ -1143,7 +1124,7 @@ class BuildDirectoryTree::Impl {
       try {
         // A generated manifest restored brings rules whose outputs may be
         // restored in turn - and so on, each manifest once.
-        std::set<std::filesystem::path> imported;
+        std::unordered_set<Path> imported;
         restore_from_cache(false);
         while (restored_generated(imported)) {
           reload_manifest();
@@ -1175,25 +1156,40 @@ class BuildDirectoryTree::Impl {
   Impl& operator=(Impl&&) = delete;
 
   [[nodiscard]] std::expected<EntryInfo, std::error_code> status_sync(
-      const std::filesystem::path& path,
+      Path path,
       const OpenContext& context) {
     record_look(path, context, false);
     return m_structure.status_sync(path);
   }
 
   [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls_sync(
-      const std::filesystem::path& path,
+      Path path,
       const OpenContext& context) {
     record_look(path, context, true);
     return m_structure.ls_sync(path);
   }
 
+  bool needs_lookup(Path prefix, const OpenContext& context) {
+    if (context.requester_pid == 0) {
+      return false;
+    }
+    // A held lookup may become a hit. A build also depends on its misses.
+    {
+      const std::lock_guard lock(m_holds_mutex);
+      if (std::ranges::any_of(m_holds, [prefix](const Hold& hold) {
+            return prefix.is_within(hold.directory);
+          })) {
+        return true;
+      }
+    }
+    return m_coordinator->resolve(context.requester_pid).has_value();
+  }
+
   // status_sync() once the holds @a path lies beneath let a look through, as
   // BuildDirectoryTreeTestUtil::hold_lookups() describes - at once for nobody's
   // look.
-  [[nodiscard]] StatusSender status(const std::filesystem::path& path,
-                                    const OpenContext& context) {
-    std::vector<std::filesystem::path> outputs;
+  [[nodiscard]] StatusSender status(Path path, const OpenContext& context) {
+    std::vector<Path> outputs;
     if (context.requester_pid != 0) {
       outputs = held_outputs(path, false);
     }
@@ -1210,9 +1206,8 @@ class BuildDirectoryTree::Impl {
   }
 
   // As status(), for ls_sync().
-  [[nodiscard]] ListSender ls(const std::filesystem::path& path,
-                              const OpenContext& context) {
-    std::vector<std::filesystem::path> outputs;
+  [[nodiscard]] ListSender ls(Path path, const OpenContext& context) {
+    std::vector<Path> outputs;
     if (context.requester_pid != 0) {
       outputs = held_outputs(path, true);
     }
@@ -1226,10 +1221,8 @@ class BuildDirectoryTree::Impl {
                                             stdexec::inline_scheduler{}});
   }
 
-  exec::task<std::expected<EntryInfo, std::error_code>> status_after(
-      std::vector<std::filesystem::path> outputs,
-      std::filesystem::path path,
-      OpenContext context) {
+  exec::task<std::expected<EntryInfo, std::error_code>>
+  status_after(std::vector<Path> outputs, Path path, OpenContext context) {
     if (const std::expected<void, std::error_code> held =
             co_await wait_for_holds(std::move(outputs), context);
         !held.has_value()) {
@@ -1238,10 +1231,8 @@ class BuildDirectoryTree::Impl {
     co_return status_sync(path, context);
   }
 
-  exec::task<std::expected<std::vector<TreeEntry>, std::error_code>> ls_after(
-      std::vector<std::filesystem::path> outputs,
-      std::filesystem::path path,
-      OpenContext context) {
+  exec::task<std::expected<std::vector<TreeEntry>, std::error_code>>
+  ls_after(std::vector<Path> outputs, Path path, OpenContext context) {
     if (const std::expected<void, std::error_code> held =
             co_await wait_for_holds(std::move(outputs), context);
         !held.has_value()) {
@@ -1254,9 +1245,7 @@ class BuildDirectoryTree::Impl {
   // looked up - or, if @a listed, listed - @a path through the mount. A
   // request from anything else, such as a command outside any build,
   // records nothing.
-  void record_look(const std::filesystem::path& path,
-                   const OpenContext& context,
-                   bool listed) {
+  void record_look(Path output, const OpenContext& context, bool listed) {
     if (context.requester_pid == 0) {
       return;
     }
@@ -1268,13 +1257,9 @@ class BuildDirectoryTree::Impl {
       }
     }
     // Unlocked: it may read /proc.
-    const std::optional<std::filesystem::path> reader =
+    const std::optional<Path> reader =
         m_coordinator->resolve(context.requester_pid);
     if (!reader.has_value()) {
-      return;
-    }
-    const std::filesystem::path output = path.lexically_normal();
-    if (output.has_root_path()) {
       return;
     }
     const std::lock_guard lock(m_mutex);
@@ -1282,8 +1267,7 @@ class BuildDirectoryTree::Impl {
     if (active == m_active_builds.end()) {
       return;
     }
-    bool& was_listed =
-        active->second.reads[m_dependency_paths.intern(as_input(output))];
+    bool& was_listed = active->second.reads[as_input(output)];
     was_listed = was_listed || listed;
     // What it saw of an output that is not yet what it will be.
     if (output != *reader && m_commands.contains(output) &&
@@ -1343,25 +1327,22 @@ class BuildDirectoryTree::Impl {
   // output is idle - and returns that build's error, if it failed. An open by
   // one of our builds' commands is recorded as that build's read, waiting or
   // not.
-  [[nodiscard]] exec::task<std::error_code> build_now(
-      std::filesystem::path path,
-      OpenContext context) {
-    const std::filesystem::path output = path.lexically_normal();
-    std::optional<std::filesystem::path> requester;
+  [[nodiscard]] exec::task<std::error_code> build_now(Path output,
+                                                      OpenContext context) {
+    std::optional<Path> requester;
     if (context.requester_pid != 0 &&
         (is_declared(output) || read_inside_directory_output(output))) {
       // Unlocked: it may read /proc.
       requester = m_coordinator->resolve(context.requester_pid);
     }
-    co_return co_await build_as(output, std::move(requester),
-                                context.trace_lane);
+    co_return co_await build_as(output, requester, context.trace_lane);
   }
 
   // As build_now, for a request already found to come from the build of
   // @a requester, or from none.
   [[nodiscard]] exec::task<std::error_code> build_as(
-      std::filesystem::path output,
-      std::optional<std::filesystem::path> requester,
+      Path output,
+      std::optional<Path> requester,
       std::optional<TraceLane> lane) {
     if (read_inside_directory_output(output)) {
       // Brought up to date by the hold on it, so all that is left is to
@@ -1378,12 +1359,12 @@ class BuildDirectoryTree::Impl {
     if (is_conflicting(output)) {
       co_return std::make_error_code(std::errc::io_error);
     }
-    co_return co_await wait_up_to_date(output, std::move(requester), lane);
+    co_return co_await wait_up_to_date(output, requester, lane);
   }
 
   // Counts one wait fewer on a build of @a output, as bring_up_to_date()
   // says.
-  void stop_waiting(const std::filesystem::path& output) {
+  void stop_waiting(Path output) {
     const std::lock_guard lock(m_mutex);
     // Its rule may have left the manifest, and come back, meanwhile.
     if (const auto attempts = m_attempts.find(output);
@@ -1398,8 +1379,8 @@ class BuildDirectoryTree::Impl {
   // on to the build that replaced it.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   [[nodiscard]] exec::task<std::error_code> wait_up_to_date(
-      std::filesystem::path output,
-      std::optional<std::filesystem::path> requester,
+      Path output,
+      std::optional<Path> requester,
       std::optional<TraceLane> lane) {
     // Counted once for every build waited on in turn, so it is never seen
     // waiting on nothing between them; and uncounted however this ends -
@@ -1430,17 +1411,15 @@ class BuildDirectoryTree::Impl {
   // Makes looks beneath @a directory wait for @a output, as
   // BuildDirectoryTreeTestUtil::hold_lookups() describes - and, if
   // @a itself, a look at @a directory too.
-  [[nodiscard]] Subscription hold_lookups(
-      const std::filesystem::path& directory,
-      const std::filesystem::path& output,
-      bool itself = false) {
+  [[nodiscard]] Subscription hold_lookups(Path directory,
+                                          Path output,
+                                          bool itself = false) {
     std::list<Hold>::iterator ours;
     {
       const std::lock_guard lock(m_holds_mutex);
-      ours = m_holds.insert(m_holds.end(),
-                            Hold{.directory = directory_key(directory),
-                                 .output = directory_key(output),
-                                 .itself = itself});
+      ours = m_holds.insert(
+          m_holds.end(),
+          Hold{.directory = directory, .output = output, .itself = itself});
     }
     return Subscription([this, ours] {
       const std::lock_guard lock(m_holds_mutex);
@@ -1449,7 +1428,7 @@ class BuildDirectoryTree::Impl {
   }
 
   exec::task<std::expected<std::shared_ptr<const OpenedFile>, std::error_code>>
-  open(std::filesystem::path path, OpenContext context) {
+  open(Path path, OpenContext context) {
     if (const auto stop = co_await stdexec::get_stop_token();
         stop.stop_requested()) {
       co_return std::unexpected(
@@ -1457,7 +1436,7 @@ class BuildDirectoryTree::Impl {
     }
     // Beneath a hold, the file may not be there - or not be what it will be -
     // until its output is.
-    if (std::vector<std::filesystem::path> outputs = held_outputs(path, false);
+    if (std::vector<Path> outputs = held_outputs(path, false);
         !outputs.empty()) {
       if (const std::expected<void, std::error_code> held =
               co_await wait_for_holds(std::move(outputs), context);
@@ -1470,14 +1449,14 @@ class BuildDirectoryTree::Impl {
     }
     // Its build may have succeeded just as the path became a conflict, which
     // left only the placeholder in place.
-    if (is_conflicting(path.lexically_normal())) {
+    if (is_conflicting(path)) {
       co_return std::unexpected(std::make_error_code(std::errc::io_error));
     }
     co_return co_await m_structure.open(path);
   }
 
   void start() {
-    std::vector<std::filesystem::path> outputs;
+    std::vector<Path> outputs;
     {
       const std::lock_guard lock(m_mutex);
       if (std::exchange(m_started, true) || m_mode != BuildMode::all) {
@@ -1492,7 +1471,7 @@ class BuildDirectoryTree::Impl {
     }
     // Unlocked: a build that completes inline calls finish_build from inside.
     // Nothing traced asked for these, so no arrow leads to them.
-    for (const std::filesystem::path& output : outputs) {
+    for (const Path output : outputs) {
       start_build(output, std::nullopt);
     }
   }
@@ -1534,12 +1513,11 @@ class BuildDirectoryTree::Impl {
           {
             // Callers hold at most m_layout_mutex, which comes first.
             const std::lock_guard lock(m_mutex);
-            std::erase_if(filtered.changed_paths,
-                          [&](const std::filesystem::path& path) {
-                            const auto it = m_commands.find(path);
-                            return it != m_commands.end() &&
-                                   Manifest::is_report(it->second.action);
-                          });
+            std::erase_if(filtered.changed_paths, [&](Path path) {
+              const auto it = m_commands.find(path);
+              return it != m_commands.end() &&
+                     Manifest::is_report(it->second.action);
+            });
           }
           // Outside m_mutex, so the callback may read back through us.
           if (!filtered.empty()) {
@@ -1550,7 +1528,7 @@ class BuildDirectoryTree::Impl {
 
   // Tells every subscriber that @a outputs, all `status` outputs, changed.
   // @pre No lock of the tree's is held.
-  void tell_of(std::vector<std::filesystem::path> outputs) {
+  void tell_of(std::vector<Path>&& outputs) {
     if (outputs.empty()) {
       return;
     }
@@ -1560,8 +1538,8 @@ class BuildDirectoryTree::Impl {
       callbacks.assign(m_subscribers.begin(), m_subscribers.end());
     }
     DirectoryTreeDiff diff;
-    for (std::filesystem::path& output : outputs) {
-      diff.changed_paths.insert(std::move(output));
+    for (const Path output : outputs) {
+      diff.changed_paths.insert(output);
     }
     for (const auto& callback : callbacks) {
       callback(diff);
@@ -1593,7 +1571,7 @@ class BuildDirectoryTree::Impl {
   // which reads on whatever becomes of it; @a copied, for a copy of an
   // output; or else its bytes, held in memory. Fails as the build does if that
   // file cannot be opened, or hashed for the cache.
-  [[nodiscard]] Outcome ingest(const std::filesystem::path& output,
+  [[nodiscard]] Outcome ingest(Path output,
                                BuildResult result,
                                std::shared_ptr<const OpenedFile> copied) {
     if (!result.has_value()) {
@@ -1654,8 +1632,7 @@ class BuildDirectoryTree::Impl {
   // file it names, but not followed into a directory. Fails if @a root cannot
   // be walked, or a file in it copied.
   [[nodiscard]] std::expected<Snapshot, std::error_code> take_snapshot(
-      // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): as named above
-      const std::filesystem::path& output,
+      Path output,
       const std::filesystem::path& root) {
     Snapshot previous;
     {
@@ -1670,10 +1647,15 @@ class BuildDirectoryTree::Impl {
     const auto now = std::chrono::file_clock::now();
     Snapshot snapshot{.files = {}, .directories = {}, .taken = now};
     std::error_code error;
+    Path parent = output;
     for (std::filesystem::recursive_directory_iterator it(root, error), end;
          !error && it != end; it.increment(error)) {
       const std::filesystem::directory_entry& entry = *it;
-      std::filesystem::path path = entry.path().lexically_relative(root);
+      const std::size_t depth(it.depth());
+      while (parent.depth() > output.depth() + depth) {
+        parent = parent.parent();
+      }
+      const Path path = parent / entry.path().filename();
       std::filesystem::file_type type = entry.symlink_status(error).type();
       if (!error && type == std::filesystem::file_type::symlink) {
         type = entry.status(error).type();
@@ -1685,7 +1667,8 @@ class BuildDirectoryTree::Impl {
         break;
       }
       if (type == std::filesystem::file_type::directory) {
-        snapshot.directories.insert(std::move(path));
+        snapshot.directories.insert(path);
+        parent = path;
         continue;
       }
       if (type != std::filesystem::file_type::regular) {
@@ -1706,7 +1689,7 @@ class BuildDirectoryTree::Impl {
           ((kept->second.written == written && !kept->second.racy) ||
            same_content(entry.path(), *kept->second.file))) {
         SnapshotFile& reused =
-            snapshot.files.emplace(std::move(path), kept->second).first->second;
+            snapshot.files.emplace(path, kept->second).first->second;
         reused.written = written;
         reused.racy = racy;
         continue;
@@ -1730,7 +1713,7 @@ class BuildDirectoryTree::Impl {
         hash = std::move(*hashed);
       }
       snapshot.files.emplace(
-          std::move(path),
+          path,
           SnapshotFile{.written = written,
                        .written_size = size,
                        .file = std::move(*copy),
@@ -1803,7 +1786,7 @@ class BuildDirectoryTree::Impl {
   // A build claimed under m_mutex, for launch_build to start once it is
   // released.
   struct Launch {
-    std::filesystem::path output;
+    Path output;
     BuildCoordinator::AttemptPtr attempt;
     Command command;
     std::uint64_t build_id = 0;
@@ -1824,7 +1807,7 @@ class BuildDirectoryTree::Impl {
   // calls stop_waiting().
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   std::expected<BuildCoordinator::AttemptPtr, std::error_code> bring_up_to_date(
-      const std::filesystem::path& output,
+      Path output,
       std::optional<TraceLane> origin,
       bool& counted) {
     BuildCoordinator::AttemptPtr target;
@@ -1901,7 +1884,7 @@ class BuildDirectoryTree::Impl {
   // sets @a copied to the version of @a source it copied - shared, not read.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   exec::task<BuildResult> copy_output(
-      std::filesystem::path source,
+      Path source,
       BuildCoordinator::AttemptPtr self,
       std::optional<TraceLane> lane,
       std::shared_ptr<std::shared_ptr<const OpenedFile>> copied) {
@@ -1925,52 +1908,29 @@ class BuildDirectoryTree::Impl {
     co_return BuildOutput{.inputs = {as_input(source)}};
   }
 
-  // @a path as a hold keys it: normalized, without a trailing separator.
-  [[nodiscard]] static std::filesystem::path directory_key(
-      const std::filesystem::path& path) {
-    std::filesystem::path key =
-        DirectoryTreeUtil::normalize(path).value_or(path.lexically_normal());
-    if (!key.has_filename() && key.has_relative_path()) {
-      key = key.parent_path();
-    }
-    return key;
-  }
-
   // The outputs of the holds that a look at @a path - or, if @a listing, a
   // listing of it - lies beneath, outermost first, leaving out each that is
   // up to date, and so nothing to wait for.
-  [[nodiscard]] std::vector<std::filesystem::path> held_outputs(
-      const std::filesystem::path& path,
-      bool listing) {
-    std::vector<std::pair<std::size_t, std::filesystem::path>> held;
+  [[nodiscard]] std::vector<Path> held_outputs(Path path, bool listing) {
+    std::vector<std::pair<std::size_t, Path>> held;
     {
       const std::lock_guard lock(m_holds_mutex);
       if (m_holds.empty()) {
         return {};
       }
-    }
-    const std::optional<std::filesystem::path> normal =
-        DirectoryTreeUtil::normalize(path);
-    if (!normal.has_value()) {
-      return {};
-    }
-    {
-      const std::lock_guard lock(m_holds_mutex);
       for (const Hold& hold : m_holds) {
-        if (DirectoryTreeUtil::is_within(*normal, hold.directory) ||
-            ((listing || hold.itself) && *normal == hold.directory)) {
-          held.emplace_back(
-              std::distance(hold.directory.begin(), hold.directory.end()),
-              hold.output);
+        if (DirectoryTreeUtil::is_within(path, hold.directory) ||
+            ((listing || hold.itself) && path == hold.directory)) {
+          held.emplace_back(hold.directory.depth(), hold.output);
         }
       }
     }
     std::ranges::stable_sort(held, {}, &decltype(held)::value_type::first);
-    std::vector<std::filesystem::path> outputs;
+    std::vector<Path> outputs;
     const std::lock_guard lock(m_mutex);
     for (auto& [depth, output] : held) {
       if (awaits_build(output) && !passed_over_locked(output)) {
-        outputs.push_back(std::move(output));
+        outputs.push_back(output);
       }
     }
     return outputs;
@@ -1980,7 +1940,7 @@ class BuildDirectoryTree::Impl {
   // is there: it is claimed by more than one rule, or built by a command and
   // stale or building.
   // @pre m_mutex is held.
-  [[nodiscard]] bool awaits_build(const std::filesystem::path& output) const {
+  [[nodiscard]] bool awaits_build(Path output) const {
     if (m_conflicts.contains(output)) {
       return true;
     }
@@ -1994,14 +1954,14 @@ class BuildDirectoryTree::Impl {
   // @a context would, and fails as the first that fails does - except for the
   // output whose own build asks, which would only be waiting on itself.
   exec::task<std::expected<void, std::error_code>> wait_for_holds(
-      std::vector<std::filesystem::path> outputs,
+      std::vector<Path> outputs,
       OpenContext context) {
-    std::optional<std::filesystem::path> requester;
+    std::optional<Path> requester;
     if (context.requester_pid != 0) {
       // Unlocked: it may read /proc.
       requester = m_coordinator->resolve(context.requester_pid);
     }
-    for (const std::filesystem::path& output : outputs) {
+    for (const Path output : outputs) {
       if (requester == output) {
         continue;
       }
@@ -2019,8 +1979,7 @@ class BuildDirectoryTree::Impl {
   // Whether @a output is a generated manifest whose last build failed, and is
   // not being built again: its last good rules stand in for it, so a lookup
   // waits for nothing. @pre m_mutex is held.
-  [[nodiscard]] bool passed_over_locked(
-      const std::filesystem::path& output) const {
+  [[nodiscard]] bool passed_over_locked(Path output) const {
     return m_generated_outputs.contains(output) &&
            m_failures.contains(output) && !m_active_builds.contains(output);
   }
@@ -2040,8 +1999,7 @@ class BuildDirectoryTree::Impl {
   // with BuildMode::predicted, a build of it nobody waited on has gone unread
   // for m_unread_timeout.
   // @pre m_mutex is held.
-  [[nodiscard]] bool rebuilds_unasked(
-      const std::filesystem::path& output) const {
+  [[nodiscard]] bool rebuilds_unasked(Path output) const {
     if (m_generated_outputs.contains(output)) {
       return true;
     }
@@ -2053,8 +2011,7 @@ class BuildDirectoryTree::Impl {
   // has gone unread for m_unread_timeout - so whoever watches it was told it
   // changed when that build was published, and has not read it since.
   // @pre m_mutex is held.
-  [[nodiscard]] bool unread_too_long(
-      const std::filesystem::path& output) const {
+  [[nodiscard]] bool unread_too_long(Path output) const {
     if (m_mode != BuildMode::predicted) {
       return false;
     }
@@ -2064,14 +2021,14 @@ class BuildDirectoryTree::Impl {
   }
 
   // As passed_over_locked(), taking m_mutex.
-  [[nodiscard]] bool passed_over(const std::filesystem::path& output) {
+  [[nodiscard]] bool passed_over(Path output) {
     const std::lock_guard lock(m_mutex);
     return passed_over_locked(output);
   }
 
   // Whether @a output is a path the manifest declares, whether one rule
   // claims it or more than one.
-  [[nodiscard]] bool is_declared(const std::filesystem::path& output) {
+  [[nodiscard]] bool is_declared(Path output) {
     const std::lock_guard lock(m_mutex);
     return m_commands.contains(output) || m_conflicts.contains(output);
   }
@@ -2079,11 +2036,10 @@ class BuildDirectoryTree::Impl {
   // Whether @a path lies inside a directory output - so not the output
   // itself - and if so, counts its being opened as an open of that output,
   // whose readers read it still: rebuilt unasked, and not left unread.
-  [[nodiscard]] bool read_inside_directory_output(
-      const std::filesystem::path& path) {
+  [[nodiscard]] bool read_inside_directory_output(Path path) {
     const std::lock_guard lock(m_mutex);
-    for (std::filesystem::path parent = path.parent_path(); !parent.empty();
-         parent = parent.parent_path()) {
+    for (Path parent = path.parent(); !parent.empty();
+         parent = parent.parent()) {
       if (const auto command = m_commands.find(parent);
           command != m_commands.end() && command->second.directory_output) {
         m_materialized.insert(parent);
@@ -2095,7 +2051,7 @@ class BuildDirectoryTree::Impl {
   }
 
   // Whether more than one rule claims @a output.
-  [[nodiscard]] bool is_conflicting(const std::filesystem::path& output) {
+  [[nodiscard]] bool is_conflicting(Path output) {
     const std::lock_guard lock(m_mutex);
     return m_conflicts.contains(output);
   }
@@ -2103,20 +2059,18 @@ class BuildDirectoryTree::Impl {
   // Whether opening @a output fails for now: its last build failed, or more
   // than one rule claims it.
   // @pre m_mutex is held.
-  [[nodiscard]] bool is_failing(const std::filesystem::path& output) const {
+  [[nodiscard]] bool is_failing(Path output) const {
     return m_failures.contains(output) || m_conflicts.contains(output);
   }
 
   // Records that the build of @a reader opened @a output, if that build is one
   // of ours under way.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): named by the comment
-  void record_read(const std::filesystem::path& reader,
-                   const std::filesystem::path& output) {
+  void record_read(Path reader, Path output) {
     const std::lock_guard lock(m_mutex);
     if (const auto active = m_active_builds.find(reader);
         active != m_active_builds.end()) {
-      active->second.reads.try_emplace(
-          m_dependency_paths.intern(as_input(output)), false);
+      active->second.reads.try_emplace(as_input(output), false);
     }
     // It reads the output once up to date, whatever it saw before.
     if (const auto saw = m_saw_out_of_date.find(output);
@@ -2128,7 +2082,7 @@ class BuildDirectoryTree::Impl {
   // Marks @a output as building - as the attempt an open is already waiting
   // on, if one is - and returns what launch_build needs to start it.
   // @pre m_mutex is held; @a output is declared, stale and idle.
-  Launch claim_build(const std::filesystem::path& output) {
+  Launch claim_build(Path output) {
     Attempts& attempts = m_attempts[output];
     BuildCoordinator::AttemptPtr attempt =
         attempts.next != nullptr ? std::exchange(attempts.next, nullptr)
@@ -2153,11 +2107,11 @@ class BuildDirectoryTree::Impl {
   // Starts @a output's build if it is declared, stale and idle, traced as
   // asked for by @a origin's span.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
-  void start_build(const std::filesystem::path& output,
-                   std::optional<TraceLane> origin) {
+  void start_build(Path output, std::optional<TraceLane> origin) {
     std::optional<Launch> launch;
     {
       const std::lock_guard lock(m_mutex);
+
       if (!m_stale.contains(output) || m_active_builds.contains(output) ||
           !m_commands.contains(output)) {
         return;
@@ -2174,7 +2128,7 @@ class BuildDirectoryTree::Impl {
   // cannot run away.
   // NOLINTNEXTLINE(misc-no-recursion)
   void launch_build(Launch launch) {
-    const std::filesystem::path output = launch.output;
+    const Path output = launch.output;
     const std::uint64_t build_id = launch.build_id;
     // As it ran, which the runner takes, for whatever its failure is put down
     // to.
@@ -2228,9 +2182,8 @@ class BuildDirectoryTree::Impl {
       BuildSender work =
           copies_output
               ? BuildSender(stdexec::write_env(
-                    copy_output(FileSystemUtil::path_from_utf8(
-                                    std::string_view(launch.command.text)
-                                        .substr(k_generated_prefix.size())),
+                    copy_output(std::string_view(launch.command.text)
+                                    .substr(k_generated_prefix.size()),
                                 launch.attempt, lane, copied),
                     stdexec::prop{stdexec::get_start_scheduler,
                                   stdexec::inline_scheduler{}}))
@@ -2285,7 +2238,7 @@ class BuildDirectoryTree::Impl {
 
   // Takes a row for @a output's build.
   // @pre There is a tracer.
-  TraceLane take_lane(const std::filesystem::path& output) {
+  TraceLane take_lane(Path output) {
     const TraceLane lane = m_build_lanes.take(*g_tracer, ProcessInfo::self());
     const std::lock_guard lock(m_lane_mutex);
     m_busy_lanes.insert_or_assign(output, lane);
@@ -2293,8 +2246,7 @@ class BuildDirectoryTree::Impl {
   }
 
   // The row @a output's build is being recorded on, if it has one.
-  [[nodiscard]] std::optional<TraceLane> lane_of(
-      const std::filesystem::path& output) {
+  [[nodiscard]] std::optional<TraceLane> lane_of(Path output) {
     const std::lock_guard lock(m_lane_mutex);
     const auto it = m_busy_lanes.find(output);
     return it == m_busy_lanes.end() ? std::optional<TraceLane>()
@@ -2303,7 +2255,7 @@ class BuildDirectoryTree::Impl {
 
   // Hands @a output's row back for the next build to take. Called once its
   // span has been closed, so no other build can start one on that row first.
-  void free_lane(const std::filesystem::path& output) {
+  void free_lane(Path output) {
     std::optional<TraceLane> lane;
     {
       const std::lock_guard lock(m_lane_mutex);
@@ -2322,7 +2274,7 @@ class BuildDirectoryTree::Impl {
   // left out of the trace. One abandoned records nothing, and those waiting
   // on it go on to the build started to replace it.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
-  void finish_build(const std::filesystem::path& output,
+  void finish_build(Path output,
                     const Command& ran,
                     const BuildCoordinator::AttemptPtr& attempt,
                     std::uint64_t build_id,
@@ -2352,7 +2304,7 @@ class BuildDirectoryTree::Impl {
     std::optional<Keep> keep;
     // What saw the output before this build, and is out of date once it is
     // in place.
-    std::vector<std::filesystem::path> saw_before;
+    std::vector<Path> saw_before;
     if (result.has_value()) {
       const LayoutLock layout(m_layout_mutex, this);
       bool declared = false;
@@ -2553,8 +2505,7 @@ class BuildDirectoryTree::Impl {
   // it made, and each file written that is new or not the copy it was.
   // Whatever is left alone is not touched, so its subscribers hear only of
   // what changed. @pre m_layout_mutex is held, and not m_mutex.
-  void publish_snapshot(const std::filesystem::path& output,
-                        const Snapshot& snapshot) {
+  void publish_snapshot(Path output, const Snapshot& snapshot) {
     Snapshot previous;
     {
       const std::lock_guard lock(m_mutex);
@@ -2562,6 +2513,7 @@ class BuildDirectoryTree::Impl {
       previous = std::exchange(served, snapshot);
       m_baselines.erase(output);
     }
+
     if (!m_structure.status_sync(output).has_value()) {
       ensure_parent_directories(m_structure, output);
       m_structure.make_directory(output);
@@ -2569,21 +2521,20 @@ class BuildDirectoryTree::Impl {
     // Deepest first, so a directory is emptied before it goes.
     for (const auto& [path, file] : previous.files) {
       if (!snapshot.files.contains(path) &&
-          m_structure.status_sync(output / path).has_value()) {
-        m_structure.remove(output / path);
+          m_structure.status_sync(path).has_value()) {
+        m_structure.remove(path);
       }
     }
-    for (const std::filesystem::path& path :
-         std::views::reverse(previous.directories)) {
+    for (const Path path : std::views::reverse(previous.directories)) {
       if (!snapshot.directories.contains(path) &&
-          m_structure.status_sync(output / path).has_value()) {
-        m_structure.remove(output / path);
+          m_structure.status_sync(path).has_value()) {
+        m_structure.remove(path);
       }
     }
     // Parents first, as a set orders them.
-    for (const std::filesystem::path& path : snapshot.directories) {
-      if (!m_structure.status_sync(output / path).has_value()) {
-        m_structure.make_directory(output / path);
+    for (const Path path : snapshot.directories) {
+      if (!m_structure.status_sync(path).has_value()) {
+        m_structure.make_directory(path);
       }
     }
     for (const auto& [path, file] : snapshot.files) {
@@ -2591,7 +2542,7 @@ class BuildDirectoryTree::Impl {
           before != previous.files.end() && before->second.file == file.file) {
         continue;
       }
-      m_structure.write_file(output / path, file.file, file.served);
+      m_structure.write_file(path, file.file, file.served);
     }
   }
 
@@ -2601,7 +2552,7 @@ class BuildDirectoryTree::Impl {
   // output gets the line alone, naming it, while a command's line names it as
   // well, beside its own reason.
   static void append_failure(std::string& report,
-                             const std::filesystem::path& output,
+                             Path output,
                              const Failure& failure,
                              bool input_failing) {
     append_output(report, output);
@@ -2630,21 +2581,20 @@ class BuildDirectoryTree::Impl {
   // `build.makebelieve:LINE: <rule>`, then what a pattern matched and, for a
   // rule that would make a directory of @a output a file, which.
   static void append_conflict(std::string& report,
-                              const std::filesystem::path& output,
+                              Path output,
                               const std::vector<Claim>& claims) {
     append_output(report, output);
     report += " is claimed by more than one rule:\n";
     for (const Claim& claim : claims) {
       report +=
-          std::format("    {}:{}: {}", FileSystemUtil::path_to_utf8(claim.file),
-                      claim.line, claim.rule);
+          std::format("    {}:{}: {}", claim.file, claim.line, claim.rule);
       const bool matched = !claim.matched.empty();
       const bool above = claim.command.output != output;
       if (matched || above) {
         report += " (";
         if (matched) {
           report += "matching ";
-          report += FileSystemUtil::path_to_utf8(claim.matched);
+          report += std::format("{}", claim.matched);
         }
         if (above) {
           report += matched ? "; it makes " : "it makes ";
@@ -2666,7 +2616,7 @@ class BuildDirectoryTree::Impl {
   // output whose rule went, or for a build stopped before it could finish,
   // which says nothing of the output.
   // @pre m_mutex is held, and the inputs of a failure hold what it read.
-  std::string record_outcome(const std::filesystem::path& output,
+  std::string record_outcome(Path output,
                              const Command& ran,
                              const Outcome& result) {
     const auto command = m_commands.find(output);
@@ -2690,13 +2640,11 @@ class BuildDirectoryTree::Impl {
                     .copies_failed_input = false};
     // A copy of an output copies that output; otherwise, every output it read
     // is among its inputs, those it opened through us added already.
-    const std::optional<std::filesystem::path> copied =
-        ran.action == Manifest::Action::Copy
-            ? output_named_by(FileSystemUtil::path_from_utf8(ran.text))
-            : std::nullopt;
+    const std::optional<Path> copied = ran.action == Manifest::Action::Copy
+                                           ? output_named_by(ran.text)
+                                           : std::nullopt;
     for (const Input& input : result.error().inputs) {
-      if (const std::optional<std::filesystem::path> named =
-              output_named_by(input.path);
+      if (const std::optional<Path> named = output_named_by(input.path);
           named.has_value() && *named != output && is_failing(*named)) {
         failure.failed_input = named;
         failure.copies_failed_input = named == copied;
@@ -2757,7 +2705,7 @@ class BuildDirectoryTree::Impl {
       if (const std::function<void()> hook = take_before_status_write()) {
         hook();
       }
-      std::vector<std::filesystem::path> written;
+      std::vector<Path> written;
       {
         const LayoutLock layout(m_layout_mutex, this);
         written = write_status();
@@ -2783,7 +2731,7 @@ class BuildDirectoryTree::Impl {
   // this tree's lock is held, so the subscriber never waits on it, and the
   // next read brings it up to date. One told of a change to a `status`
   // output holds no lock, so is served as any other.
-  bool read_status(const std::filesystem::path& output) {
+  bool read_status(Path output) {
     const auto is_status = [&] {
       const auto command = m_commands.find(output);
       return command != m_commands.end() &&
@@ -2819,8 +2767,8 @@ class BuildDirectoryTree::Impl {
   // does not announce - leaving be one that already holds it, and returns
   // those it wrote.
   // @pre m_layout_mutex is held.
-  [[nodiscard]] std::vector<std::filesystem::path> write_status() {
-    std::vector<std::filesystem::path> outputs;
+  [[nodiscard]] std::vector<Path> write_status() {
+    std::vector<Path> outputs;
     std::string report;
     {
       const std::lock_guard lock(m_mutex);
@@ -2831,7 +2779,7 @@ class BuildDirectoryTree::Impl {
       }
       report = status_report_locked();
     }
-    for (const std::filesystem::path& output : m_status_outputs) {
+    for (const Path output : m_status_outputs) {
       if (const std::expected<std::string, std::error_code> current =
               DirectoryTreeUtil::wait_read(
                   DirectoryTreeUtil::read_whole(m_structure, output));
@@ -2845,7 +2793,7 @@ class BuildDirectoryTree::Impl {
     note_status_hash(report);
     // Outside m_mutex, as write_file notifies m_structure's subscribers.
     const auto now = std::chrono::file_clock::now();
-    for (const std::filesystem::path& output : outputs) {
+    for (const Path output : outputs) {
       m_structure.write_file(output, report, now);
     }
     return outputs;
@@ -2859,7 +2807,7 @@ class BuildDirectoryTree::Impl {
     }
     const std::string hash = BuildCache::hash(report);
     const std::lock_guard lock(m_mutex);
-    for (const std::filesystem::path& output : m_status_outputs) {
+    for (const Path output : m_status_outputs) {
       m_hashes.insert_or_assign(output, hash);
     }
   }
@@ -2867,7 +2815,7 @@ class BuildDirectoryTree::Impl {
   // The stamp of @a input, a path with nothing at it, or a directory listing
   // @a entries - or nothing if those could not be had.
   static std::optional<BuildCache::Input> stamp_listing_or_missing(
-      const std::filesystem::path& input,
+      Path input,
       const std::expected<std::vector<TreeEntry>, std::error_code>& entries) {
     if (entries.has_value()) {
       return BuildCache::Input{.path = input,
@@ -2882,7 +2830,7 @@ class BuildDirectoryTree::Impl {
   }
 
   // The stamp of a directory at @a input that was only looked at.
-  static BuildCache::Input stamp_directory(const std::filesystem::path& input) {
+  static BuildCache::Input stamp_directory(Path input) {
     return BuildCache::Input{.path = input,
                              .kind = BuildCache::Input::Kind::directory};
   }
@@ -2897,7 +2845,7 @@ class BuildDirectoryTree::Impl {
   // @a listed, or else that a directory is there; or that nothing is there -
   // or nothing if it cannot be had.
   [[nodiscard]] std::optional<BuildCache::Input> stamp_source(
-      const std::filesystem::path& path,
+      Path path,
       bool listed) const {
     const std::expected<EntryInfo, std::error_code> info =
         DirectoryTreeUtil::status(m_source, path);
@@ -2920,11 +2868,9 @@ class BuildDirectoryTree::Impl {
   // directory is there; that nothing is there; or, given @a hash - the hash
   // of the output's content, if it has one - a file. Nothing if it is a file
   // with no hash, or if it cannot be had.
-  [[nodiscard]] std::optional<BuildCache::Input> stamp_output(
-      const std::filesystem::path& input,
-      const std::string* hash,
-      bool listed) const {
-    const std::optional<std::filesystem::path> output = output_named_by(input);
+  [[nodiscard]] std::optional<BuildCache::Input>
+  stamp_output(Path input, const std::string* hash, bool listed) const {
+    const std::optional<Path> output = output_named_by(input);
     if (!output.has_value()) {
       return std::nullopt;
     }
@@ -2948,33 +2894,25 @@ class BuildDirectoryTree::Impl {
   // The output @a input names, if it names one - or a directory of them -
   // rather than a source path: `@` for the root of the outputs, or `@/` and
   // the path.
-  static std::optional<std::filesystem::path> output_named_by(
-      const std::filesystem::path& input) {
-    const std::string text = FileSystemUtil::path_to_utf8(input);
-    if (text == "@") {
-      return std::filesystem::path();
-    }
-    if (!text.starts_with(k_generated_prefix)) {
+  static std::optional<Path> output_named_by(Path input) {
+    if (!input.is_within(output_root())) {
       return std::nullopt;
     }
-    return FileSystemUtil::path_from_utf8(
-        text.substr(k_generated_prefix.size()));
+    return input.relative_to(output_root());
   }
 
   // The hash of what is served at the output path @a path - an output, or a
   // file in a directory output - or null if it has none.
   // @pre m_mutex is held.
-  [[nodiscard]] const std::string* served_hash(
-      const std::filesystem::path& path) const {
+  [[nodiscard]] const std::string* served_hash(Path path) const {
     if (const auto hash = m_hashes.find(path); hash != m_hashes.end()) {
       return &hash->second;
     }
-    for (std::filesystem::path output = path.parent_path(); !output.empty();
-         output = output.parent_path()) {
+    for (Path output = path.parent(); !output.empty();
+         output = output.parent()) {
       if (const auto snapshot = m_snapshots.find(output);
           snapshot != m_snapshots.end()) {
-        const auto file =
-            snapshot->second.files.find(path.lexically_relative(output));
+        const auto file = snapshot->second.files.find(path);
         return file == snapshot->second.files.end() || file->second.hash.empty()
                    ? nullptr
                    : &file->second.hash;
@@ -2986,12 +2924,9 @@ class BuildDirectoryTree::Impl {
   // Whether nothing has invalidated @a output since the build @a keep describes
   // started.
   // @pre m_mutex is held.
-  [[nodiscard]] bool is_current(const std::filesystem::path& output,
-                                const Keep& keep) const {
-    const auto invalidations = m_invalidations.find(output);
-    return (invalidations == m_invalidations.end()
-                ? 0
-                : invalidations->second) == keep.invalidations_at_start;
+  [[nodiscard]] bool is_current(Path output, const Keep& keep) const {
+    // claim_build creates the counter and removing a rule increments it.
+    return m_invalidations.find(output)->second == keep.invalidations_at_start;
   }
 
   // Keeps @a output's build, @a built, in the cache - handing it the file the
@@ -3000,12 +2935,10 @@ class BuildDirectoryTree::Impl {
   // output's record itself, and may since have been followed by a newer build
   // whose record this must not touch. If an input it read cannot be stamped,
   // the output is left with no record.
-  void keep_in_cache(const std::filesystem::path& output,
-                     Built& built,
-                     const Keep& keep) {
+  void keep_in_cache(Path output, Built& built, const Keep& keep) {
     std::vector<BuildCache::Input> stamps;
     // The hash of each output it read that has one, as served.
-    std::map<std::filesystem::path, std::string> hashes;
+    std::unordered_map<Path, std::string> hashes;
     bool keepable = true;
     {
       const std::lock_guard lock(m_mutex);
@@ -3013,8 +2946,7 @@ class BuildDirectoryTree::Impl {
         return;
       }
       for (const Input& input : keep.inputs) {
-        if (const std::optional<std::filesystem::path> read =
-                output_named_by(input.path)) {
+        if (const std::optional<Path> read = output_named_by(input.path)) {
           if (const std::string* const hash = served_hash(*read)) {
             hashes.emplace(input.path, *hash);
           }
@@ -3057,13 +2989,14 @@ class BuildDirectoryTree::Impl {
       if (keepable && built.snapshot.has_value()) {
         std::vector<BuildCache::Entry> entries;
         std::vector<const OpenedFile*> contents;
-        for (const std::filesystem::path& path : built.snapshot->directories) {
-          entries.push_back(BuildCache::Entry{.path = path});
+        for (const Path path : built.snapshot->directories) {
+          entries.push_back(
+              BuildCache::Entry{.path = path.relative_to(output)});
           contents.push_back(nullptr);
         }
         for (const auto& [path, file] : built.snapshot->files) {
           entries.push_back(BuildCache::Entry{
-              .path = path,
+              .path = path.relative_to(output),
               .hash = file.hash,
               .mtime = file.served.mtime,
               .written = file.written,
@@ -3088,7 +3021,7 @@ class BuildDirectoryTree::Impl {
   }
 
   // Drops the cache's records of @a outputs.
-  void forget_in_cache(const std::vector<std::filesystem::path>& outputs) {
+  void forget_in_cache(const std::vector<Path>& outputs) {
     if (m_cache == nullptr || outputs.empty()) {
       return;
     }
@@ -3104,34 +3037,32 @@ class BuildDirectoryTree::Impl {
   // What restore_from_cache works out as it goes.
   struct Restoring {
     // Every record, by the output it is of.
-    std::map<std::filesystem::path, const BuildCache::Record*> records;
+    std::unordered_map<Path, const BuildCache::Record*> records;
     // The rules in force.
-    std::map<std::filesystem::path, Command> commands;
+    std::unordered_map<Path, Command> commands;
     // Whether each output's record holds, worked out once each.
     enum class Check : std::uint8_t { checking, holds, stale };
-    std::map<std::filesystem::path, Check> checked;
+    std::unordered_map<Path, Check> checked;
     // The content of every output whose record holds, opened, and its size -
     // or, for a directory output, what it holds.
-    std::map<std::filesystem::path,
-             std::pair<std::shared_ptr<const OpenedFile>, std::size_t>>
+    std::unordered_map<
+        Path,
+        std::pair<std::shared_ptr<const OpenedFile>, std::size_t>>
         contents;
-    std::map<std::filesystem::path, Snapshot> snapshots;
+    std::unordered_map<Path, Snapshot> snapshots;
   };
 
   // The directory output in @a restoring that @a path - an output path - is,
   // or lies within, and the path within it (empty for itself), if there is
   // one.
-  static std::optional<std::pair<std::filesystem::path, std::filesystem::path>>
-  within_directory_output(const std::filesystem::path& path,
-                          const Restoring& restoring) {
-    for (std::filesystem::path output = path; !output.empty();
-         output = output.parent_path()) {
+  std::optional<Path> within_directory_output(
+      Path path,
+      const Restoring& restoring) const {
+    for (Path output = path; !output.empty(); output = output.parent()) {
       if (const auto command = restoring.commands.find(output);
           command != restoring.commands.end() &&
           command->second.directory_output) {
-        return std::pair(output, output == path
-                                     ? std::filesystem::path()
-                                     : path.lexically_relative(output));
+        return output;
       }
     }
     return std::nullopt;
@@ -3139,17 +3070,17 @@ class BuildDirectoryTree::Impl {
 
   // What stamp_output would take of @a input once @a snapshot is served as
   // the directory output it lies within, at @a relative in it.
-  static BuildCache::Input stamp_in_snapshot(
-      const BuildCache::Input& input,
-      const Snapshot& snapshot,
-      const std::filesystem::path& relative) {
-    if (const auto file = snapshot.files.find(relative);
+  BuildCache::Input stamp_in_snapshot(const BuildCache::Input& input,
+                                      const Snapshot& snapshot,
+                                      Path directory,
+                                      Path path_read) const {
+    if (const auto file = snapshot.files.find(path_read);
         file != snapshot.files.end()) {
       return BuildCache::Input{.path = input.path,
                                .kind = BuildCache::Input::Kind::output,
                                .hash = file->second.hash};
     }
-    if (!relative.empty() && !snapshot.directories.contains(relative)) {
+    if (path_read != directory && !snapshot.directories.contains(path_read)) {
       return BuildCache::Input{.path = input.path,
                                .kind = BuildCache::Input::Kind::missing};
     }
@@ -3157,14 +3088,14 @@ class BuildDirectoryTree::Impl {
       return stamp_directory(input.path);
     }
     std::vector<TreeEntry> entries;
-    for (const std::filesystem::path& path : snapshot.directories) {
-      if (path.parent_path() == relative) {
+    for (const Path path : snapshot.directories) {
+      if (path.parent() == path_read) {
         entries.push_back(
             TreeEntry{.name = path.filename(), .info = DirectoryInfo{}});
       }
     }
     for (const auto& [path, file] : snapshot.files) {
-      if (path.parent_path() == relative) {
+      if (path.parent() == path_read) {
         entries.push_back(
             TreeEntry{.name = path.filename(), .info = FileInfo{}});
       }
@@ -3177,11 +3108,13 @@ class BuildDirectoryTree::Impl {
   // What the directory output @a record is of held when it was built, its
   // content opened from the cache - or nothing if any of that is missing.
   [[nodiscard]] std::optional<Snapshot> restored_snapshot(
-      const BuildCache::Record& record) const {
+      Path output,
+      const BuildCache::Record& record) {
     Snapshot snapshot{.files = {}, .directories = {}, .taken = record.mtime};
     for (const BuildCache::Entry& entry : record.entries) {
+      const Path path = output / entry.path;
       if (entry.hash.empty()) {
-        snapshot.directories.insert(entry.path);
+        snapshot.directories.insert(path);
         continue;
       }
       std::expected<std::shared_ptr<const OpenedFile>, std::error_code> file =
@@ -3194,7 +3127,7 @@ class BuildDirectoryTree::Impl {
         return std::nullopt;
       }
       snapshot.files.emplace(
-          entry.path,
+          path,
           SnapshotFile{
               .written = entry.written,
               .written_size = static_cast<std::uintmax_t>(entry.written_size),
@@ -3212,8 +3145,7 @@ class BuildDirectoryTree::Impl {
   // holds too with the content it read, and its own content is intact. An
   // output on a cycle finds its own record does not.
   // NOLINTNEXTLINE(misc-no-recursion): through what it read; `checked` ends it
-  bool record_holds(const std::filesystem::path& output,
-                    Restoring& restoring) const {
+  bool record_holds(Path output, Restoring& restoring) {
     using Check = Restoring::Check;
     if (const auto it = restoring.checked.find(output);
         it != restoring.checked.end()) {
@@ -3229,8 +3161,7 @@ class BuildDirectoryTree::Impl {
   // Works out, once, what record_holds says of @a output, keeping its
   // content in @a restoring if so.
   // NOLINTNEXTLINE(misc-no-recursion): see record_holds
-  bool check_record(const std::filesystem::path& output,
-                    Restoring& restoring) const {
+  bool check_record(Path output, Restoring& restoring) {
     const auto record = restoring.records.find(output);
     const auto command = restoring.commands.find(output);
     if (record == restoring.records.end() ||
@@ -3240,15 +3171,14 @@ class BuildDirectoryTree::Impl {
       return false;
     }
     for (const BuildCache::Input& input : record->second->inputs) {
-      if (const std::optional<std::filesystem::path> read =
-              output_named_by(input.path)) {
+      if (const std::optional<Path> read = output_named_by(input.path)) {
         // Whatever is in a directory output is as it was, once that holds -
         // as nothing is served in it yet, its record says what will be.
         if (const auto within = within_directory_output(*read, restoring)) {
-          const auto& [directory, relative] = *within;
+          const Path directory = *within;
           if (!record_holds(directory, restoring) ||
               stamp_in_snapshot(input, restoring.snapshots.at(directory),
-                                relative) != input) {
+                                directory, *read) != input) {
             return false;
           }
           continue;
@@ -3269,7 +3199,8 @@ class BuildDirectoryTree::Impl {
       }
     }
     if (command->second.directory_output) {
-      std::optional<Snapshot> snapshot = restored_snapshot(*record->second);
+      std::optional<Snapshot> snapshot =
+          restored_snapshot(output, *record->second);
       if (!snapshot.has_value()) {
         return false;
       }
@@ -3300,9 +3231,9 @@ class BuildDirectoryTree::Impl {
   // name, are dropped: what is opened here reads on regardless.
   void keep_baselines(const std::vector<BuildCache::Record>& records,
                       const Restoring& restoring) {
-    std::map<std::filesystem::path, Snapshot> baselines;
+    std::unordered_map<Path, Snapshot> baselines;
     for (const BuildCache::Record& record : records) {
-      const std::filesystem::path& output = record.command.output;
+      const Path output = record.command.output;
       const auto command = restoring.commands.find(output);
       if (!record.command.directory_output ||
           restoring.snapshots.contains(output) ||
@@ -3310,7 +3241,8 @@ class BuildDirectoryTree::Impl {
           !command->second.directory_output) {
         continue;
       }
-      if (std::optional<Snapshot> snapshot = restored_snapshot(record)) {
+      if (std::optional<Snapshot> snapshot =
+              restored_snapshot(output, record)) {
         baselines.emplace(output, std::move(*snapshot));
       }
     }
@@ -3335,14 +3267,14 @@ class BuildDirectoryTree::Impl {
     }
     {
       const std::lock_guard lock(m_mutex);
-      restoring.commands = m_commands;
+      restoring.commands.insert(m_commands.begin(), m_commands.end());
     }
 
-    std::vector<std::filesystem::path> dropped;
+    std::vector<Path> dropped;
     {
       const LayoutLock layout(m_layout_mutex, this);
       for (const BuildCache::Record& record : records) {
-        const std::filesystem::path& output = record.command.output;
+        const Path output = record.command.output;
         if (!record_holds(output, restoring)) {
           if (final) {
             dropped.push_back(output);
@@ -3387,14 +3319,14 @@ class BuildDirectoryTree::Impl {
 
   // Whether a generated manifest not in @a imported can now be read, adding
   // each such one to it.
-  bool restored_generated(std::set<std::filesystem::path>& imported) {
-    std::set<std::filesystem::path> outputs;
+  bool restored_generated(std::unordered_set<Path>& imported) {
+    std::unordered_set<Path> outputs;
     {
       const std::lock_guard lock(m_mutex);
       outputs = m_generated_outputs;
     }
     bool any = false;
-    for (const std::filesystem::path& output : outputs) {
+    for (const Path output : outputs) {
       if (!imported.contains(output) && read_generated(output).has_value()) {
         imported.insert(output);
         any = true;
@@ -3403,23 +3335,15 @@ class BuildDirectoryTree::Impl {
     return any;
   }
 
-  // Refreshes the reverse index for @a output to @a inputs: drops the output
-  // from its previous inputs' dependent sets and adds it to the new ones.
+  // Refreshes the reverse index for @a reader with its new inputs.
   // @pre m_mutex is held.
-  void update_dependents(const std::filesystem::path& output,
-                         const std::vector<Input>& inputs) {
-    const std::optional<Path> reader =
-        inputs.empty() ? m_dependency_paths.find(output)
-                       : std::optional(m_dependency_paths.intern(output));
-    if (!reader.has_value()) {
-      return;
-    }
-    const auto previous = m_dependencies.find(*reader);
+  void update_dependents(Path reader, const std::vector<Input>& inputs) {
+    const auto previous = m_dependencies.find(reader);
     if (previous != m_dependencies.end()) {
       for (const Path key : previous->second) {
         const auto it = m_dependents.find(key);
         if (it != m_dependents.end()) {
-          it->second.erase(*reader);
+          it->second.erase(reader);
           if (it->second.empty()) {
             m_dependents.erase(it);
           }
@@ -3430,13 +3354,9 @@ class BuildDirectoryTree::Impl {
     std::vector<Path> keys;
     keys.reserve(inputs.size());
     for (const Input& input : inputs) {
-      if (input.path.has_root_path()) {
-        continue;
-      }
-      const Path key =
-          m_dependency_paths.intern(FileSystemUtil::path_key(input.path));
+      const Path key = FileSystemUtil::path_key(input.path);
       auto [read, inserted] =
-          m_dependents[key].try_emplace(*reader, input.listed);
+          m_dependents[key].try_emplace(reader, input.listed);
       if (inserted) {
         keys.push_back(key);
       } else {
@@ -3444,7 +3364,7 @@ class BuildDirectoryTree::Impl {
       }
     }
     if (!keys.empty()) {
-      m_dependencies.emplace(*reader, std::move(keys));
+      m_dependencies.emplace(reader, std::move(keys));
     }
   }
 
@@ -3452,36 +3372,27 @@ class BuildDirectoryTree::Impl {
   // entries alone, if @a entries_only, as a change to them leaves the rest
   // of what is there alone - so only one that listed it - or else on
   // anything about it. @pre m_mutex is held.
-  void add_dependents(std::vector<std::filesystem::path>& into,
-                      const std::filesystem::path& path,
+  void add_dependents(std::vector<Path>& into,
+                      Path path,
                       bool entries_only) const {
-    const auto key = m_dependency_paths.find(FileSystemUtil::path_key(path));
-    if (!key.has_value()) {
-      return;
-    }
-    if (const auto readers = m_dependents.find(*key);
+    const Path key = FileSystemUtil::path_key(path);
+    if (const auto readers = m_dependents.find(key);
         readers != m_dependents.end()) {
       for (const auto& [reader, listed] : readers->second) {
         if (listed || !entries_only) {
-          into.push_back(reader.native());
+          into.push_back(reader);
         }
       }
     }
   }
 
-  // Adds readers of @a path or anything beneath it. The pool also contains
-  // ancestors of indexed inputs, so a miss excludes the whole subtree.
+  // Adds readers of @a path or anything beneath it.
   // @pre m_mutex is held.
-  void add_subtree_dependents(std::vector<std::filesystem::path>& into,
-                              const std::filesystem::path& path) const {
-    const auto key = m_dependency_paths.find(FileSystemUtil::path_key(path));
-    if (!key.has_value()) {
-      return;
-    }
-    for (auto it = m_dependents.lower_bound(*key);
-         it != m_dependents.end() && it->first.is_within(*key); ++it) {
-      for (const auto& [reader, listed] : it->second) {
-        into.push_back(reader.native());
+  void add_subtree_dependents(std::vector<Path>& into, Path path) const {
+    const Path key = FileSystemUtil::path_key(path);
+    for (const auto& [input, readers] : m_dependents.subtree(key)) {
+      for (const auto& [reader, listed] : readers) {
+        into.push_back(reader);
       }
     }
   }
@@ -3489,15 +3400,15 @@ class BuildDirectoryTree::Impl {
   // Adds to @a into every output that depends on something @a diff changes,
   // whose paths are as inputs name them: source paths, or `@/` and an output.
   // @pre m_mutex is held.
-  void add_affected(std::vector<std::filesystem::path>& into,
+  void add_affected(std::vector<Path>& into,
                     const DirectoryTreeDiff& diff) const {
-    for (const std::filesystem::path& path : diff.changed_paths) {
+    for (const Path path : diff.changed_paths) {
       add_dependents(into, path, false);
     }
-    for (const std::filesystem::path& path : diff.changed_listings) {
+    for (const Path path : diff.changed_listings) {
       add_dependents(into, path, true);
     }
-    for (const std::filesystem::path& path : diff.changed_subtrees) {
+    for (const Path path : diff.changed_subtrees) {
       add_subtree_dependents(into, path);
     }
   }
@@ -3514,12 +3425,11 @@ class BuildDirectoryTree::Impl {
   // looked up or listed through us, which tracing does not see - whether it
   // built or failed. @pre m_mutex is held, and the build's reads are still
   // in m_active_builds.
-  void add_reads(const std::filesystem::path& output,
-                 std::vector<Input>& inputs) const {
+  void add_reads(Path output, std::vector<Input>& inputs) const {
     if (const auto active = m_active_builds.find(output);
         active != m_active_builds.end()) {
       for (const auto& [path, listed] : active->second.reads) {
-        inputs.emplace_back(path.native(), listed);
+        inputs.emplace_back(path, listed);
       }
       merge_inputs(inputs);
     }
@@ -3530,10 +3440,7 @@ class BuildDirectoryTree::Impl {
   // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void reload_manifest() {
     accept_manifest(load_manifest(
-        m_source,
-        [this](const std::filesystem::path& output) {
-          return read_generated(output);
-        },
+        m_source, [this](Path output) { return read_generated(output); },
         m_generated_texts));
   }
 
@@ -3545,7 +3452,7 @@ class BuildDirectoryTree::Impl {
     auto rules = std::move(loaded.rules);
     const std::vector<LoadedManifest::Generated> generated =
         std::move(loaded.generated);
-    std::map<std::filesystem::path, std::string> texts =
+    std::unordered_map<Path, std::string> texts =
         std::move(loaded.generated_texts);
     const std::string passed_over = std::move(loaded.generated_problems);
     watch_manifest(std::move(loaded));
@@ -3578,10 +3485,8 @@ class BuildDirectoryTree::Impl {
   // rebuilt as soon as anything it reads changes, so its rules follow.
   // @pre The gate is held.
   void hold_generated(const std::vector<LoadedManifest::Generated>& generated) {
-    std::map<std::pair<std::filesystem::path, std::filesystem::path>,
-             Subscription>
-        holds;
-    std::set<std::filesystem::path> outputs;
+    std::map<std::pair<Path, Path>, Subscription> holds;
+    std::unordered_set<Path> outputs;
     for (const LoadedManifest::Generated& one : generated) {
       outputs.insert(one.output);
       std::pair key(one.prefix, one.output);
@@ -3602,8 +3507,7 @@ class BuildDirectoryTree::Impl {
 
   // The text of the generated manifest @a output, if it is up to date and its
   // last build succeeded.
-  [[nodiscard]] std::optional<std::string> read_generated(
-      const std::filesystem::path& output) {
+  [[nodiscard]] std::optional<std::string> read_generated(Path output) {
     {
       const std::lock_guard lock(m_mutex);
       if (!m_commands.contains(output) || m_stale.contains(output) ||
@@ -3626,7 +3530,7 @@ class BuildDirectoryTree::Impl {
   // on this thread, and comes back to this - but then with the gate held, so
   // it only asks for a reload once the reload under way is done, and ends.
   // NOLINTNEXTLINE(misc-no-recursion): as above
-  void reload_after_build(const std::filesystem::path& output) {
+  void reload_after_build(Path output) {
     {
       const std::lock_guard lock(m_mutex);
       if (!m_generated_outputs.contains(output)) {
@@ -3666,9 +3570,7 @@ class BuildDirectoryTree::Impl {
   // a pattern import matches.
   [[nodiscard]] bool changes_manifest(const DirectoryTreeDiff& diff) const {
     return std::ranges::any_of(m_manifest_files,
-                               [&](const std::filesystem::path& file) {
-                                 return diff.changes(file);
-                               }) ||
+                               [&](Path file) { return diff.changes(file); }) ||
            m_import_directories.changed_by(diff);
   }
 
@@ -3697,33 +3599,32 @@ class BuildDirectoryTree::Impl {
   // once only one rule claims it.
   // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void apply_rules(Expansion expansion) {
-    const std::map<std::filesystem::path, Command>& commands =
-        expansion.commands;
-    std::vector<std::filesystem::path> removed;
-    std::vector<std::filesystem::path> added;
-    std::vector<std::filesystem::path> changed;
+    const std::map<Path, Command>& commands = expansion.commands;
+    std::vector<Path> removed;
+    std::vector<Path> added;
+    std::vector<Path> changed;
     // Paths that more than one rule claims now, but did not before; and those
     // that more than one did, but none does now.
-    std::vector<std::filesystem::path> now_conflicting;
-    std::vector<std::filesystem::path> unclaimed;
+    std::vector<Path> now_conflicting;
+    std::vector<Path> unclaimed;
     // Each conflict that is new, or claimed by different rules than before,
     // as append_conflict() gives it, for the failure handler.
     std::vector<std::string> conflict_reports;
     // Outputs that were not `status` outputs before, but are now.
-    std::vector<std::filesystem::path> now_status;
+    std::vector<Path> now_status;
     // Directories of outputs that may come or go with the outputs that do,
     // mapped to whether each was there before; then only those that did.
-    std::map<std::filesystem::path, bool> directories;
+    std::unordered_map<Path, bool> directories;
     // What a `status` output that is new shows from the start.
     std::string report;
     // Outputs that were a file but are now a directory, or the other way
     // about: removed, and added again as what they are now.
-    std::vector<std::filesystem::path> reshaped;
+    std::vector<Path> reshaped;
 
     // Before the directory outputs they hold appear, so nothing looks inside
     // one before its hold is in place; and each of those that went is let go
     // once it has.
-    std::map<std::filesystem::path, Subscription> released;
+    std::unordered_map<Path, Subscription> released;
     for (const auto& [output, command] : commands) {
       if (command.directory_output && !m_directory_holds.contains(output)) {
         m_directory_holds.emplace(output, hold_lookups(output, output));
@@ -3785,7 +3686,7 @@ class BuildDirectoryTree::Impl {
             }
           }
         }
-        for (const std::filesystem::path& output : removed) {
+        for (const Path output : removed) {
           m_stale.erase(output);
           m_materialized.erase(output);
           m_unread_since.erase(output);
@@ -3803,7 +3704,7 @@ class BuildDirectoryTree::Impl {
           update_dependents(output, {});
         }
         // Unbuilt as what it is now.
-        for (const std::filesystem::path& output : reshaped) {
+        for (const Path output : reshaped) {
           m_stale.insert(output);
           if (builds_everything()) {
             m_materialized.insert(output);
@@ -3837,18 +3738,18 @@ class BuildDirectoryTree::Impl {
           report = status_report_locked();
           if (m_cache != nullptr) {
             const std::string hash = BuildCache::hash(report);
-            for (const std::filesystem::path& output : m_status_outputs) {
+            for (const Path output : m_status_outputs) {
               m_hashes.insert_or_assign(output, hash);
             }
           }
         }
       }
 
-      for (const std::vector<std::filesystem::path>* outputs :
+      for (const std::vector<Path>* outputs :
            {&removed, &added, &now_conflicting, &unclaimed}) {
-        for (const std::filesystem::path& output : *outputs) {
-          for (std::filesystem::path directory = output.parent_path();
-               !directory.empty(); directory = directory.parent_path()) {
+        for (const Path output : *outputs) {
+          for (Path directory = output.parent(); !directory.empty();
+               directory = directory.parent()) {
             directories.try_emplace(
                 directory, m_structure.status_sync(directory).has_value());
           }
@@ -3859,15 +3760,15 @@ class BuildDirectoryTree::Impl {
       // only removed outputs occupied. A `status` output holds what it shows
       // from the start, never a placeholder. A conflict keeps its place, but
       // not what it was built as.
-      for (const std::filesystem::path& output : removed) {
+      for (const Path output : removed) {
         if (!m_conflicts.contains(output)) {
           remove_with_empty_parents(m_structure, output);
         }
       }
-      for (const std::filesystem::path& output : unclaimed) {
+      for (const Path output : unclaimed) {
         remove_with_empty_parents(m_structure, output);
       }
-      for (const std::filesystem::path& output : added) {
+      for (const Path output : added) {
         ensure_parent_directories(m_structure, output);
         // A directory output is an empty directory until it is built - and
         // looks inside it wait for that.
@@ -3881,11 +3782,11 @@ class BuildDirectoryTree::Impl {
                                            ? std::string_view(report)
                                            : k_placeholder_content);
       }
-      for (const std::filesystem::path& output : now_conflicting) {
+      for (const Path output : now_conflicting) {
         ensure_parent_directories(m_structure, output);
         m_structure.write_file(output, k_placeholder_content);
       }
-      for (const std::filesystem::path& output : now_status) {
+      for (const Path output : now_status) {
         if (!std::ranges::contains(added, output)) {
           m_structure.write_file(output, report);
         }
@@ -3902,15 +3803,15 @@ class BuildDirectoryTree::Impl {
     // went, or listed the directory such a one came or went in.
     {
       DirectoryTreeDiff outputs_changed;
-      const auto came_or_went = [&](const std::filesystem::path& path) {
+      const auto came_or_went = [&](Path path) {
         outputs_changed.changed_subtrees.insert(as_input(path));
-        outputs_changed.changed_listings.insert(as_input(path.parent_path()));
+        outputs_changed.changed_listings.insert(as_input(path.parent()));
       };
-      for (const std::vector<std::filesystem::path>* outputs :
+      for (const std::vector<Path>* outputs :
            {&removed, &added, &now_conflicting, &unclaimed}) {
         std::ranges::for_each(*outputs, came_or_went);
       }
-      for (const std::filesystem::path& output : now_status) {
+      for (const Path output : now_status) {
         outputs_changed.changed_paths.insert(as_input(output));
       }
       for (const auto& [directory, existed] : directories) {
@@ -3923,7 +3824,7 @@ class BuildDirectoryTree::Impl {
     forget_in_cache(removed);
 
     // One that was there before, and holds the report now, changed.
-    std::erase_if(now_status, [&](const std::filesystem::path& output) {
+    std::erase_if(now_status, [&](Path output) {
       return std::ranges::contains(added, output);
     });
     tell_of(std::move(now_status));
@@ -3957,7 +3858,7 @@ class BuildDirectoryTree::Impl {
       apply_rules(expand_rules(m_source, m_rules));
     }
 
-    std::vector<std::filesystem::path> affected;
+    std::vector<Path> affected;
     {
       const std::lock_guard lock(m_mutex);
       if (diff.everything_dirty) {
@@ -3979,7 +3880,7 @@ class BuildDirectoryTree::Impl {
   // and is rebuilt as any build gone stale is. Returns whether it is
   // abandoned, as one already abandoned is.
   // @pre m_mutex is held, and @a output is in flight.
-  bool abandon_locked(const std::filesystem::path& output,
+  bool abandon_locked(Path output,
                       std::vector<BuildCoordinator::AttemptPtr>& stopping) {
     Attempts& attempts = m_attempts[output];
     if (attempts.abandoned) {
@@ -4001,28 +3902,28 @@ class BuildDirectoryTree::Impl {
   // subscribers it changed - and anything looking at it, by its mtime - as
   // rewriting a file would, though its content waits for its next build.
   // @pre No lock of the tree's is held, as subscribers are told here.
-  void touch(const std::vector<std::filesystem::path>& outputs) {
+  void touch(const std::vector<Path>& outputs) {
     if (outputs.empty()) {
       return;
     }
     const auto now = std::chrono::file_clock::now();
     const LayoutLock layout(m_layout_mutex, this);
     // A directory output's readers read the files in it.
-    std::vector<std::filesystem::path> paths;
+    std::vector<Path> paths;
     {
       const std::lock_guard lock(m_mutex);
-      for (const std::filesystem::path& output : outputs) {
+      for (const Path output : outputs) {
         const auto snapshot = m_snapshots.find(output);
         if (snapshot == m_snapshots.end()) {
           paths.push_back(output);
           continue;
         }
         for (const auto& [path, file] : snapshot->second.files) {
-          paths.push_back(output / path);
+          paths.push_back(path);
         }
       }
     }
-    for (const std::filesystem::path& path : paths) {
+    for (const Path path : paths) {
       if (m_structure.status_sync(path).has_value()) {
         m_structure.set_mtime(path, now);
       }
@@ -4038,16 +3939,16 @@ class BuildDirectoryTree::Impl {
   // or its build was abandoned, so whatever waited goes on to the next.
   // @pre No lock of the tree's is held, as subscribers are told here.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
-  void invalidate(std::vector<std::filesystem::path> outputs) {
-    std::vector<std::filesystem::path> unasked;
-    std::vector<std::filesystem::path> touched;
+  void invalidate(std::vector<Path> outputs) {
+    std::vector<Path> unasked;
+    std::vector<Path> touched;
     std::vector<BuildCoordinator::AttemptPtr> abandoned;
     // Outputs that read each other must not loop.
-    std::set<std::filesystem::path> seen;
+    std::unordered_set<Path> seen;
     {
       const std::lock_guard lock(m_mutex);
       while (!outputs.empty()) {
-        const std::filesystem::path output = std::move(outputs.back());
+        const Path output = outputs.back();
         outputs.pop_back();
         const auto command = m_commands.find(output);
         if (command == m_commands.end() || !seen.insert(output).second ||
@@ -4093,7 +3994,7 @@ class BuildDirectoryTree::Impl {
     // rebuilds' arrows leave.
     const std::optional<TraceLane> origin =
         g_tracer != nullptr ? std::optional(g_tracer->here()) : std::nullopt;
-    for (const std::filesystem::path& output : unasked) {
+    for (const Path output : unasked) {
       start_build(output, origin);
     }
   }
@@ -4146,32 +4047,35 @@ void BuildDirectoryTreeTestUtil::before_next_publish(
   g_before_publish = std::move(hook);
 }
 
-StatusSender BuildDirectoryTree::status(const std::filesystem::path& path,
+bool BuildDirectoryTree::needs_lookup(Path prefix,
+                                      const OpenContext& context) const {
+  return m_impl->needs_lookup(prefix, context);
+}
+
+StatusSender BuildDirectoryTree::status(Path path,
                                         const OpenContext& context) const {
   return m_impl->status(path, context);
 }
 
-ListSender BuildDirectoryTree::ls(const std::filesystem::path& path,
-                                  const OpenContext& context) const {
+ListSender BuildDirectoryTree::ls(Path path, const OpenContext& context) const {
   return m_impl->ls(path, context);
 }
 
 std::expected<EntryInfo, std::error_code> BuildDirectoryTree::status_sync(
-    const std::filesystem::path& path,
+    Path path,
     const OpenContext& context) const {
   return m_impl->status_sync(path, context);
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code>
-BuildDirectoryTree::ls_sync(const std::filesystem::path& path,
-                            const OpenContext& context) const {
+BuildDirectoryTree::ls_sync(Path path, const OpenContext& context) const {
   return m_impl->ls_sync(path, context);
 }
 
 Subscription BuildDirectoryTreeTestUtil::hold_lookups(
     const BuildDirectoryTree& tree,
-    const std::filesystem::path& directory,
-    const std::filesystem::path& output) {
+    Path directory,
+    Path output) {
   return tree.m_impl->hold_lookups(directory, output);
 }
 
@@ -4183,7 +4087,7 @@ std::string BuildDirectoryTree::status_report() const {
   return m_impl->status_report();
 }
 
-OpenSender BuildDirectoryTree::open(const std::filesystem::path& path,
+OpenSender BuildDirectoryTree::open(Path path,
                                     const OpenContext& context) const {
   // Give the task a start scheduler before type erasure; inline leaves
   // continuations on whichever thread completes them.

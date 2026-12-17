@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "path.hpp"
+
 #include <cstdint>
 #include <expected>
 #include <filesystem>
@@ -126,7 +128,7 @@ class BuildProcessTracker {
   /// @pre @a process has not yet run any of its own code, so nothing it does
   /// can come before it is in the tracker.
   [[nodiscard]] virtual std::expected<Token, std::error_code> add(
-      const std::filesystem::path& output,
+      Path output,
       const ProcessHandle& process) = 0;
 
   /// Deletes the record `add` returned @a token for.
@@ -135,7 +137,7 @@ class BuildProcessTracker {
 
   /// The output whose build @a requester_pid belongs to - because it is a
   /// process that was added, or descends from one - if any.
-  [[nodiscard]] virtual std::optional<std::filesystem::path> find(
+  [[nodiscard]] virtual std::optional<Path> find(
       std::uint32_t requester_pid) = 0;
 
  protected:
@@ -150,15 +152,14 @@ inline BuildProcessTracker& BuildProcessTracker::none() noexcept {
   class Empty final : public BuildProcessTracker {
    public:
     std::expected<Token, std::error_code> add(
-        const std::filesystem::path& /*output*/,
+        Path /*output*/,
         const ProcessHandle& /*process*/) override {
       return Token{0};
     }
 
     void remove(Token /*token*/) noexcept override {}
 
-    std::optional<std::filesystem::path> find(
-        std::uint32_t /*requester_pid*/) override {
+    std::optional<Path> find(std::uint32_t /*requester_pid*/) override {
       return std::nullopt;
     }
   };

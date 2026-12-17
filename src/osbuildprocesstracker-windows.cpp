@@ -28,11 +28,10 @@ namespace {
 // One command in the tracker: the output it builds, and our own handle to its
 // job, closed when the record is removed.
 struct Record {
-  std::filesystem::path output;
+  Path output;
   HANDLE job;
 
-  Record(std::filesystem::path built, HANDLE handle)
-      : output(std::move(built)), job(handle) {}
+  Record(Path built, HANDLE handle) : output(built), job(handle) {}
   Record(const Record&) = delete;
   Record& operator=(const Record&) = delete;
   Record(Record&&) = delete;
@@ -58,8 +57,7 @@ OsBuildProcessTracker::OsBuildProcessTracker()
 OsBuildProcessTracker::~OsBuildProcessTracker() = default;
 
 std::expected<BuildProcessTracker::Token, std::error_code>
-OsBuildProcessTracker::add(const std::filesystem::path& output,
-                           const ProcessHandle& process) {
+OsBuildProcessTracker::add(Path output, const ProcessHandle& process) {
   // Our own handle, so the job stays queryable for as long as it is in the
   // tracker, whatever becomes of the launcher's.
   HANDLE job = nullptr;
@@ -80,8 +78,7 @@ void OsBuildProcessTracker::remove(Token token) noexcept {
   m_impl->records.erase(token);
 }
 
-std::optional<std::filesystem::path> OsBuildProcessTracker::find(
-    std::uint32_t requester_pid) {
+std::optional<Path> OsBuildProcessTracker::find(std::uint32_t requester_pid) {
   {
     const std::shared_lock lock(m_impl->mutex);
     if (m_impl->records.empty()) {
@@ -96,7 +93,7 @@ std::optional<std::filesystem::path> OsBuildProcessTracker::find(
     return std::nullopt;
   }
   const ScopeGuard close_process([process] { CloseHandle(process); });
-  std::optional<std::filesystem::path> found;
+  std::optional<Path> found;
   {
     const std::shared_lock lock(m_impl->mutex);
     for (const auto& [token, record] : m_impl->records) {

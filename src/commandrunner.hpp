@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "path.hpp"
+
 #include "input.hpp"
 #include "manifest.hpp"
 
@@ -85,7 +87,7 @@ struct Command {
   /// that hands the command a scratch file gives it this one's file name, so
   /// a tool that picks its format from the extension (pandoc and friends)
   /// sees the name the finished output will have.
-  std::filesystem::path output;
+  Path output;
 
   Manifest::Action action = Manifest::Action::Run;
 
@@ -98,7 +100,7 @@ struct Command {
   /// source tree's root - empty for the root itself, and for every other
   /// action - or, under `@/`, a directory of outputs. Set by the import that
   /// declared it: its `%cwd`, or the directory of the manifest it imports.
-  std::filesystem::path directory;
+  Path directory;
 
   /// Whether @link output is a directory output, as
   /// `Manifest::Rule::directory_output` says: a `Run` command whose `%out` is

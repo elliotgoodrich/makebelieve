@@ -9,6 +9,7 @@
 #include <string>
 
 namespace {
+using makebelieve::Path;
 
 // Named for the type under test so TEST_F reads as DirectoryTreeUtil. That
 // takes the name, so the type under test is spelled makebelieve:: throughout
@@ -67,7 +68,7 @@ TEST_F(DirectoryTreeUtil, DiffSeesBytesBeyondTheSizeReportedByStatus) {
   // Model a file that grows from one byte to two between status and read.
   class GrowingTree : public makebelieve::InMemoryDirectoryTree {
     makebelieve::StatusSender status(
-        const std::filesystem::path& path,
+        Path path,
         const makebelieve::OpenContext& context = {}) const override {
       return InMemoryDirectoryTree::status(path, context) |
              stdexec::then([path](std::expected<makebelieve::EntryInfo,
@@ -115,19 +116,15 @@ TEST_F(DirectoryTreeUtil, DifferenceIsFoundInsideAMatchingDirectory) {
 }
 
 TEST_F(DirectoryTreeUtil, NormalizesPathsUnderTheRootAndRejectsOthers) {
-  using makebelieve::DirectoryTreeUtil;
-  EXPECT_EQ(DirectoryTreeUtil::normalize(""), std::filesystem::path());
-  EXPECT_EQ(DirectoryTreeUtil::normalize("."), std::filesystem::path());
-  EXPECT_EQ(DirectoryTreeUtil::normalize("a/./b/../c"),
-            std::filesystem::path("a/c").lexically_normal());
+  EXPECT_EQ(Path::parse(""), Path{});
+  EXPECT_EQ(Path::parse("."), Path{});
+  EXPECT_EQ(Path::parse("a/./b/../c"), "a/c");
 #ifdef _WIN32
-  EXPECT_FALSE(DirectoryTreeUtil::normalize("C:relative").has_value());
+  EXPECT_FALSE(Path::parse("C:relative").has_value());
 #endif
-  EXPECT_FALSE(DirectoryTreeUtil::normalize("../a").has_value());
-  EXPECT_FALSE(DirectoryTreeUtil::normalize("a/../../b").has_value());
-  EXPECT_FALSE(
-      DirectoryTreeUtil::normalize(std::filesystem::current_path() / "a")
-          .has_value());
+  EXPECT_FALSE(Path::parse("../a").has_value());
+  EXPECT_FALSE(Path::parse("a/../../b").has_value());
+  EXPECT_FALSE(Path::parse("/a").has_value());
 }
 
 TEST_F(DirectoryTreeUtil, IsWithinOnlyStrictlyBeneath) {

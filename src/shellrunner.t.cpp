@@ -173,13 +173,13 @@ TEST_F(ShellRunnerTest, AddsEachCommandBeforeItRuns) {
     int added = 0;
     bool ran_first = false;
     bool undone = false;
-    std::filesystem::path output;
+    Path output;
 
     explicit Recording(std::filesystem::path created)
         : marker(std::move(created)) {}
 
     std::expected<Token, std::error_code> add(
-        const std::filesystem::path& built,
+        Path built,
         const ProcessHandle& process) override {
       ++added;
       ran_first = std::filesystem::exists(marker);
@@ -190,12 +190,11 @@ TEST_F(ShellRunnerTest, AddsEachCommandBeforeItRuns) {
 
     void remove(Token /*token*/) noexcept override { undone = true; }
 
-    std::optional<std::filesystem::path> find(
-        std::uint32_t /*requester_pid*/) override {
+    std::optional<Path> find(std::uint32_t /*requester_pid*/) override {
       return std::nullopt;
     }
   } recording(marker);
-  const std::filesystem::path k_output = "out/sub/report.txt";
+  const Path k_output = "out/sub/report.txt";
   const Built built =
       build({.output = k_output,
              .action = Manifest::Action::Capture,
@@ -220,15 +219,14 @@ TEST_F(ShellRunnerTest, ACommandThatCannotBeAddedNeverRunsAndFails) {
     explicit Refusing(std::error_code error) : refusal(error) {}
 
     std::expected<Token, std::error_code> add(
-        const std::filesystem::path& /*output*/,
+        Path /*output*/,
         const ProcessHandle& /*process*/) override {
       return std::unexpected(refusal);
     }
 
     void remove(Token /*token*/) noexcept override {}
 
-    std::optional<std::filesystem::path> find(
-        std::uint32_t /*requester_pid*/) override {
+    std::optional<Path> find(std::uint32_t /*requester_pid*/) override {
       return std::nullopt;
     }
   } refusing(refusal);
@@ -319,7 +317,7 @@ TEST_F(ShellRunnerTest, FailsARunCommandThatWritesNothingToOut) {
 // output, which is what it built.
 TEST_F(ShellRunnerTest, ProducesTheDirectoryADirectoryOutputWroteToOut) {
   write_input("input.txt", "written");
-  const Built built = build({.output = std::filesystem::path("lib") / "dist",
+  const Built built = build({.output = Path("lib") / "dist",
                              .action = Manifest::Action::Run,
                              .text = "cmake -E copy input.txt %out/a.txt",
                              .directory_output = true});
@@ -401,8 +399,8 @@ TEST_F(ShellRunnerTest, KeepsWhatAFailingCommandRead) {
                              .text = "cmake -E copy input.txt %out && exit 3"});
   ASSERT_FALSE(built.result.has_value());
   EXPECT_EQ(built.result.error().error, makebelieve::exit_status_error(3));
-  EXPECT_TRUE(std::ranges::contains(built.result.error().inputs,
-                                    std::filesystem::path("input.txt")));
+  EXPECT_TRUE(
+      std::ranges::contains(built.result.error().inputs, Input("input.txt")));
 }
 
 // A directory a command listed comes back as listed, relative to the root -
@@ -418,8 +416,7 @@ TEST_F(ShellRunnerTest, ReportsTheDirectoryACommandListedAsListed) {
                              .action = Manifest::Action::Run,
                              .text = listing});
   ASSERT_TRUE(built.result.has_value());
-  EXPECT_TRUE(std::ranges::contains(built.result->inputs,
-                                    Input(std::filesystem::path(), true)));
+  EXPECT_TRUE(std::ranges::contains(built.result->inputs, Input(Path{}, true)));
 }
 
 // As does one that exits successfully without writing %out.
@@ -431,8 +428,8 @@ TEST_F(ShellRunnerTest, KeepsWhatACommandThatWritesNothingToOutRead) {
   ASSERT_FALSE(built.result.has_value());
   EXPECT_EQ(built.result.error().error,
             makebelieve::make_error_code(BuildError::out_not_written));
-  EXPECT_TRUE(std::ranges::contains(built.result.error().inputs,
-                                    std::filesystem::path("input.txt")));
+  EXPECT_TRUE(
+      std::ranges::contains(built.result.error().inputs, Input("input.txt")));
 }
 #endif
 
@@ -500,10 +497,9 @@ TEST_F(ShellRunnerTest, ProducesWhatACaptureCommandWroteToStandardOutput) {
 // needs no extra flag. `cmake -E echo` prints the path it was handed under
 // either shell, redirected into that same file so it becomes the output.
 TEST_F(ShellRunnerTest, NamesTheScratchFileAfterTheOutput) {
-  const Built built =
-      build({.output = std::filesystem::path("docs") / "report.pdf",
-             .action = Manifest::Action::Run,
-             .text = "cmake -E echo %out > %out"});
+  const Built built = build({.output = Path("docs") / "report.pdf",
+                             .action = Manifest::Action::Run,
+                             .text = "cmake -E echo %out > %out"});
   ASSERT_TRUE(built.result.has_value());
   EXPECT_EQ(trimmed_path(built.bytes).filename(), "report.pdf");
 }

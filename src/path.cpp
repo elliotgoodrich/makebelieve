@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 #include "path.hpp"
 
-#include "filesystemutil.hpp"
-
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <memory_resource>
 #include <mutex>
+#include <ranges>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -20,32 +23,115 @@ namespace makebelieve {
 namespace {
 
 #ifdef _WIN32
-constexpr PathName k_separators = L"\\/";
+constexpr PathName k_dot_name = L".";
+constexpr PathName k_parent_name = L"..";
 #else
-constexpr PathName k_separators = "/";
+constexpr PathName k_dot_name = ".";
+constexpr PathName k_parent_name = "..";
 #endif
 
-// Iterating filesystem::path constructs owning component paths on MSVC.
-// Split its native view directly, preserving the final empty component.
-template <class Visit>
-bool components(PathName text, Visit visit) {
-  if (text.empty()) {
+bool has_root(PathName path) {
+#ifdef _WIN32
+  // Drive-relative paths such as C:foo also name a root.
+  if (path.size() >= 2 && path[1] == L':' &&
+      ((path[0] >= L'A' && path[0] <= L'Z') ||
+       (path[0] >= L'a' && path[0] <= L'z'))) {
     return true;
   }
-  for (;;) {
-    const auto end = text.find_first_of(k_separators);
-    if (end == PathName::npos) {
-      return visit(text);
-    }
-    if (!visit(text.substr(0, end))) {
+#endif
+  return !path.empty() && k_path_separators.contains(path.front());
+}
+
+#ifdef _WIN32
+PathString wide_path(std::string_view utf8) {
+  if (utf8.empty()) {
+    return {};
+  }
+  if (utf8.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw std::length_error("Path too long");
+  }
+  // UTF-16 needs at most one code unit per input byte.
+  PathString wide(utf8.size(), L'\0');
+  const int size = static_cast<int>(utf8.size());
+  const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                         utf8.data(), size, wide.data(), size);
+  if (length == 0) {
+    throw std::invalid_argument("Invalid UTF-8 path");
+  }
+  wide.resize(length);
+  return wide;
+}
+#endif
+
+// Skip repeated separators and dot components before interning or lookup.
+template <class Visit>
+bool split(PathName text, Visit visit) {
+  while (!text.empty()) {
+    const auto end = text.find_first_of(k_path_separators);
+    const PathName name = text.substr(0, end);
+    if (!name.empty() && name != k_dot_name &&
+        (has_root(name) || !visit(name))) {
       return false;
     }
-    const auto next = text.find_first_not_of(k_separators, end);
-    if (next == PathName::npos) {
-      return visit(PathName{});
+    if (end == PathName::npos) {
+      break;
     }
-    text.remove_prefix(next);
+    text.remove_prefix(end + 1);
   }
+  return true;
+}
+
+// Most lookups need only one pass. Resolve parent steps before visiting
+// anything so skipped prefixes and invalid names never enter the interner.
+template <class Visit>
+bool normalized(Path& base, PathName text, Visit visit) {
+  if (has_root(text)) {
+    return false;
+  }
+  if (!text.contains(k_parent_name)) {
+    return split(text, visit);
+  }
+  std::vector<PathName> parts;
+  if (!split(text, [&](PathName name) {
+        if (name == k_parent_name) {
+          if (!parts.empty()) {
+            parts.pop_back();
+          } else if (base.empty()) {
+            return false;
+          } else {
+            base = base.parent();
+          }
+        } else {
+          parts.push_back(name);
+        }
+        return true;
+      })) {
+    return false;
+  }
+  return std::ranges::all_of(parts, visit);
+}
+
+template <class Visit>
+bool components(Path path, Visit visit) {
+  // Walk parent links once, then emit the components in forward order.
+  std::array<Path, 32> local;
+  std::vector<Path> deep;
+  const std::uint32_t depth = path.depth();
+  Path* parts = local.data();
+  if (depth > local.size()) {
+    deep.resize(depth);
+    parts = deep.data();
+  }
+  for (std::uint32_t i = depth; i > 0; --i) {
+    parts[i - 1] = path;
+    path = path.parent();
+  }
+  for (std::uint32_t i = 0; i < depth; ++i) {
+    if (!visit(parts[i].filename())) {
+      return false;
+    }
+  }
+  return true;
 }
 
 Path at_depth(Path path, std::uint32_t depth) {
@@ -56,64 +142,54 @@ Path at_depth(Path path, std::uint32_t depth) {
 }
 
 void check_component(PathName name) {
-  if (name.empty() || name.find_first_of(k_separators) != PathName::npos) {
+  if (name.empty() || has_root(name) || name == k_dot_name ||
+      name == k_parent_name ||
+      name.find_first_of(k_path_separators) != PathName::npos) {
     throw std::invalid_argument("Expected one path component");
   }
 }
 
 }  // namespace
 
-PathPool::PathPool(ScopedPath parent, PathName name)
-    : m_parent_pool(parent.m_pool) {
-  check_component(name);
-  const std::unique_lock lock(m_parent_pool->m_mutex);
-  m_parent_pool->check_parent(parent);
-  const auto& slots = m_parent_pool->m_slots;
-  if (!slots.empty() && !slots[slot(slots, parent, name)].empty()) {
-    throw std::invalid_argument("Path already interned under this parent");
+struct Path::Interner {
+  std::shared_mutex m_mutex;
+  std::pmr::monotonic_buffer_resource m_storage;
+  std::vector<Path> m_slots;
+  std::size_t m_count = 0;
+
+  static std::size_t slot(const std::vector<Path>& slots,
+                          Path parent,
+                          PathName name);
+  Path insert(Path parent, PathName name);
+  template <class T>
+  Path append(Path current, T path);
+  std::optional<Path> lookup(PathName path, bool partial);
+};
+
+Path::Interner& Path::interner() {
+  static Interner table;
+  return table;
+}
+
+std::optional<Path> Path::parse(std::string_view text) {
+  try {
+    return Path(text);
+  } catch (const std::invalid_argument&) {
+    return std::nullopt;
   }
-  m_parent_pool->check_available(parent, name);
-  m_root = insert(parent, name);
-  m_parent_pool->m_subtrees.push_back(m_root);
 }
 
-PathPool::~PathPool() {
-  if (m_parent_pool) {
-    const std::unique_lock lock(m_parent_pool->m_mutex);
-    std::erase(m_parent_pool->m_subtrees, m_root);
-  }
+Path Path::append(Path path) const {
+  return empty() ? path : interner().append(*this, path);
 }
 
-void PathPool::check_available(Path parent, PathName name) const {
-  for (const Path root : m_subtrees) {
-    if (root.parent() == parent && root.filename() == name) {
-      throw std::invalid_argument("Path reserved by a child pool");
-    }
-  }
-}
-
-ScopedPath PathPool::root() & {
-  return {m_root, *this};
-}
-
-ScopedPath PathPool::operator/(PathName name) & {
-  return root() / name;
-}
-
-ScopedPath ScopedPath::operator/(PathName name) const {
-  return {m_pool->intern(*this, name), *m_pool};
+Path Path::operator/(PathName path) const {
+  return interner().append(*this, path);
 }
 
 #ifdef _WIN32
-PathPool::PathPool(ScopedPath parent, std::string_view utf8)
-    : PathPool(parent, FileSystemUtil::path_from_utf8(utf8).native()) {}
-
-ScopedPath PathPool::operator/(std::string_view utf8) & {
-  return root() / utf8;
-}
-
-ScopedPath ScopedPath::operator/(std::string_view utf8) const {
-  return *this / FileSystemUtil::path_from_utf8(utf8).native();
+Path Path::operator/(std::string_view utf8) const {
+  return *this / wide_path(utf8);
 }
 #endif
 
@@ -121,10 +197,37 @@ bool Path::is_within(Path ancestor) const noexcept {
   return at_depth(*this, ancestor.depth()) == ancestor;
 }
 
-std::filesystem::path Path::native(PathName child) const {
+Path Path::relative_to(Path ancestor) const {
+  if (ancestor.empty()) {
+    return *this;
+  }
+  if (!is_within(ancestor)) {
+    throw std::invalid_argument("Expected a path beneath the ancestor");
+  }
+  std::vector<PathName> names;
+  names.reserve(depth() - ancestor.depth());
+  for (Path at = *this; at != ancestor; at = at.parent()) {
+    names.push_back(at.filename());
+  }
+  Path result;
+  Interner& table = interner();
+  const std::unique_lock lock(table.m_mutex);
+  for (const PathName name : std::views::reverse(names)) {
+    result = table.insert(result, name);
+  }
+  return result;
+}
+
+PathString Path::native(PathName child) const {
+  PathString result;
+  load_native(&result, child);
+  return result;
+}
+
+void Path::load_native(PathString* out, PathName child) const {
   if (empty()) {
-    return child.empty() ? std::filesystem::path{}
-                         : std::filesystem::path(child);
+    out->assign(child);
+    return;
   }
   std::size_t length = depth() - 1;
   if (!child.empty()) {
@@ -133,28 +236,26 @@ std::filesystem::path Path::native(PathName child) const {
   for (Path p = *this; !p.empty(); p = p.parent()) {
     length += p.filename().size();
   }
-  std::filesystem::path::string_type result;
-  result.resize_and_overwrite(
-      length, [this, length, child](PathChar* out, std::size_t) {
-        auto* end = out + length;
+  out->resize_and_overwrite(
+      length, [this, length, child](PathChar* data, std::size_t) {
+        PathChar* end = data + length;
         if (!child.empty()) {
           end = std::ranges::copy_backward(child, end).out;
-          *--end = std::filesystem::path::preferred_separator;
+          *--end = k_path_separator;
         }
         for (Path p = *this; !p.empty(); p = p.parent()) {
           end = std::ranges::copy_backward(p.filename(), end).out;
           if (!p.parent().empty()) {
-            *--end = std::filesystem::path::preferred_separator;
+            *--end = k_path_separator;
           }
         }
         return length;
       });
-  return {std::move(result)};
 }
 
-std::size_t PathPool::slot(const std::vector<Path>& slots,
-                           Path parent,
-                           PathName name) {
+std::size_t Path::Interner::slot(const std::vector<Path>& slots,
+                                 Path parent,
+                                 PathName name) {
   const auto mask = slots.size() - 1;
   const auto hash = std::hash<Path>{}(parent);
   auto i = (std::hash<PathName>{}(name) ^ (hash + (hash >> 5))) & mask;
@@ -165,15 +266,12 @@ std::size_t PathPool::slot(const std::vector<Path>& slots,
   return i;
 }
 
-Path PathPool::insert(Path parent, PathName name) {
+Path Path::Interner::insert(Path parent, PathName name) {
   if (!m_slots.empty()) {
     const Path existing = m_slots[slot(m_slots, parent, name)];
     if (!existing.empty()) {
       return existing;
     }
-  }
-  if (!m_subtrees.empty()) {
-    check_available(parent, name);
   }
   if (m_count * 3 >= m_slots.size() * 2) {
     std::vector<Path> grown(m_slots.empty() ? 16 : m_slots.size() * 2);
@@ -199,67 +297,62 @@ Path PathPool::insert(Path parent, PathName name) {
       std::construct_at(static_cast<Segment*>(storage), parent.m_segment,
                         static_cast<std::uint16_t>(name.size()),
                         static_cast<std::uint16_t>(parent.depth() + 1));
-  if (bytes != 0) {
-    std::memcpy(segment + 1, name.data(), bytes);
+  std::memcpy(segment + 1, name.data(), bytes);
+  constexpr std::size_t k_component_warning_threshold = 1'000'000;
+  if (++m_count == k_component_warning_threshold) {
+    std::fprintf(stderr,
+                 "makebelieve: warning: %zu unique path components interned. "
+                 "Their storage is retained until process exit.\n",
+                 m_count);
   }
-  ++m_count;
   return m_slots[slot(m_slots, parent, name)] = Path(segment);
 }
 
-void PathPool::check_parent(Path parent) const {
-  if (parent != m_root &&
-      (parent.empty() || m_slots.empty() ||
-       m_slots[slot(m_slots, parent.parent(), parent.filename())] != parent)) {
-    throw std::invalid_argument("Parent belongs to another path pool");
-  }
-}
-
-Path PathPool::intern(Path parent, PathName name) {
+Path Path::intern(Path parent, PathName name) {
   check_component(name);
-  const std::unique_lock lock(m_mutex);
-  if (parent.empty()) {
-    parent = m_root;
-  }
-  check_parent(parent);
-  return insert(parent, name);
+  Interner& table = interner();
+  const std::unique_lock lock(table.m_mutex);
+  return table.insert(parent, name);
 }
 
-Path PathPool::intern(const std::filesystem::path& path) {
-  if (path.has_root_path()) {
-    throw std::invalid_argument("Expected a tree-relative path");
+template <class T>
+Path Path::Interner::append(Path current, T path) {
+  if (path.empty()) {
+    return current;
   }
   const std::unique_lock lock(m_mutex);
-  Path current = m_root;
-  components(path.native(), [&](PathName name) {
+  const auto add = [&](PathName name) {
     current = insert(current, name);
     return true;
-  });
+  };
+  if constexpr (std::same_as<T, Path>) {
+    components(path, add);
+  } else if (!normalized(current, path, add)) {
+    throw std::invalid_argument("Expected a path inside the tree");
+  }
   return current;
 }
 
-std::optional<Path> PathPool::find(Path parent, PathName name) const {
-  const std::shared_lock lock(m_mutex);
-  if (parent.empty()) {
-    parent = m_root;
-  }
-  if (!m_slots.empty()) {
-    const Path path = m_slots[slot(m_slots, parent, name)];
-    // The root is indexed under a borrowed parent outside this pool.
-    if (!path.empty() && path != m_root) {
+std::optional<Path> Path::find(Path parent, PathName name) {
+  Interner& table = interner();
+  const std::shared_lock lock(table.m_mutex);
+  if (!table.m_slots.empty()) {
+    const Path path =
+        table.m_slots[Interner::slot(table.m_slots, parent, name)];
+    if (!path.empty()) {
       return path;
     }
   }
   return std::nullopt;
 }
 
-std::optional<Path> PathPool::lookup(const std::filesystem::path& path,
-                                     bool partial) const {
-  if (path.has_root_path()) {
+std::optional<Path> Path::Interner::lookup(PathName path, bool partial) {
+  if (has_root(path)) {
     return std::nullopt;
   }
   const std::shared_lock lock(m_mutex);
-  Path current = m_root;
-  const bool found = components(path.native(), [&](PathName name) {
+  Path current;
+  const bool found = normalized(current, path, [&](PathName name) {
     if (m_slots.empty()) {
       return false;
     }
@@ -273,38 +366,34 @@ std::optional<Path> PathPool::lookup(const std::filesystem::path& path,
   return found || partial ? std::optional(current) : std::nullopt;
 }
 
-std::optional<Path> PathPool::find(const std::filesystem::path& path) const {
-  return lookup(path, false);
+std::optional<Path> Path::find(PathName path) {
+  return interner().lookup(path, false);
 }
 
-Path PathPool::longest_prefix(const std::filesystem::path& path) const {
-  return lookup(path, true).value_or(Path{});
+Path Path::longest_prefix(PathName path) {
+  return interner().lookup(path, true).value_or(Path{});
 }
 
-std::size_t PathPool::size() const {
-  const std::shared_lock lock(m_mutex);
-  return m_count;
+std::size_t Path::component_count() {
+  Interner& table = interner();
+  const std::shared_lock lock(table.m_mutex);
+  return table.m_count;
 }
 
 }  // namespace makebelieve
 
-bool std::less<makebelieve::Path>::operator()(
-    makebelieve::Path a,
-    makebelieve::Path b) const noexcept {
-  const auto depth = std::min(a.depth(), b.depth());
-  auto left = makebelieve::at_depth(a, depth);
-  auto right = makebelieve::at_depth(b, depth);
+std::strong_ordering makebelieve::Path::operator<=>(Path other) const noexcept {
+  const std::uint32_t common = std::min(depth(), other.depth());
+  Path left = at_depth(*this, common);
+  Path right = at_depth(other, common);
   if (left == right) {
-    return a.depth() < b.depth();
+    return depth() <=> other.depth();
   }
   while (left.parent() != right.parent()) {
     left = left.parent();
     right = right.parent();
   }
-  const int order = left.filename().compare(right.filename());
-  // Identical sibling names in separate pools still have distinct identities.
-  return order != 0 ? order < 0
-                    : std::less<const void*>{}(left.m_segment, right.m_segment);
+  return left.filename() <=> right.filename();
 }
 
 std::format_context::iterator std::formatter<makebelieve::Path, char>::format(
@@ -341,27 +430,16 @@ std::format_context::iterator std::formatter<makebelieve::Path, char>::format(
     return out;
   }
 
-  // Walk parent links once, then emit the components in forward order.
-  std::array<makebelieve::Path, 32> local;
-  std::vector<makebelieve::Path> deep;
-  const auto depth = path.depth();
-  auto* parts = local.data();
-  if (depth > local.size()) {
-    deep.resize(depth);
-    parts = deep.data();
-  }
-  for (auto i = depth; i > 0; --i) {
-    parts[i - 1] = path;
-    path = path.parent();
-  }
   const char separator =
-      mode == 'n'
-          ? static_cast<char>(std::filesystem::path::preferred_separator)
-          : '/';
-  write(parts[0].filename());
-  for (std::uint32_t i = 1; i < depth; ++i) {
-    *out++ = separator;
-    write(parts[i].filename());
-  }
+      mode == 'n' ? static_cast<char>(makebelieve::k_path_separator) : '/';
+  bool first = true;
+  makebelieve::components(path, [&](makebelieve::PathName name) {
+    if (!first) {
+      *out++ = separator;
+    }
+    first = false;
+    write(name);
+    return true;
+  });
   return out;
 }

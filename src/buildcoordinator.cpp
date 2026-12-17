@@ -64,7 +64,7 @@ class BuildCoordinator::Impl {
 
   // Attempts whose command is running, by the output each builds, for
   // looking requesters up. At most one attempt at an output runs at a time.
-  std::unordered_map<std::filesystem::path, Attempt*> m_running;
+  std::unordered_map<Path, Attempt*> m_running;
 
   // Active waits, for diagnostics.
   std::vector<Wait*> m_waits;
@@ -74,13 +74,11 @@ class BuildCoordinator::Impl {
        Scheduler completions);
 
   // The coordinator's own operations, as it describes them.
-  AttemptPtr create_attempt(std::filesystem::path output,
-                            AttemptPtr predecessor);
+  AttemptPtr create_attempt(Path output, AttemptPtr predecessor);
   AttemptSender run(AttemptPtr attempt, BuildSender work);
   void complete(const AttemptPtr& attempt, std::error_code result);
-  exec::task<std::error_code> wait(
-      AttemptPtr target,
-      std::optional<std::filesystem::path> requester);
+  exec::task<std::error_code> wait(AttemptPtr target,
+                                   std::optional<Path> requester);
   void cancel_wait(Wait& wait) noexcept;
   [[nodiscard]] Stats stats() const;
   [[nodiscard]] std::size_t edge_count(const AttemptPtr& from,
@@ -138,7 +136,7 @@ class BuildCoordinator::Attempt
   Impl* coordinator;
 
   // What it builds, which names it in the build process tracker.
-  std::filesystem::path output;
+  Path output;
 
   // Everything below is guarded by the coordinator's m_mutex, except where
   // said.
@@ -196,10 +194,8 @@ class BuildCoordinator::Attempt
   // own chain, never under the lock.
   std::optional<stdexec::inplace_stop_callback<ForwardStop>> outer_stop;
 
-  Attempt(Impl& owner, std::filesystem::path built, AttemptPtr before)
-      : coordinator(&owner),
-        output(std::move(built)),
-        predecessor(std::move(before)) {}
+  Attempt(Impl& owner, Path built, AttemptPtr before)
+      : coordinator(&owner), output(built), predecessor(std::move(before)) {}
 
   Attempt(const Attempt&) = delete;
   Attempt& operator=(const Attempt&) = delete;
@@ -353,9 +349,9 @@ BuildCoordinator::BuildCoordinator(PermitProvider permits,
 BuildCoordinator::~BuildCoordinator() = default;
 
 BuildCoordinator::AttemptPtr BuildCoordinator::create_attempt(
-    std::filesystem::path output,
+    Path output,
     AttemptPtr predecessor) {
-  return m_impl->create_attempt(std::move(output), std::move(predecessor));
+  return m_impl->create_attempt(output, std::move(predecessor));
 }
 
 AttemptSender BuildCoordinator::run(AttemptPtr attempt, BuildSender work) {
@@ -375,11 +371,11 @@ exec::task<std::error_code> BuildCoordinator::wait(
     AttemptPtr target,
     std::uint32_t requester_pid) {
   // Outside the lock: it may read /proc.
-  std::optional<std::filesystem::path> requester = resolve(requester_pid);
-  co_return co_await m_impl->wait(std::move(target), std::move(requester));
+  const std::optional<Path> requester = resolve(requester_pid);
+  co_return co_await m_impl->wait(std::move(target), requester);
 }
 
-std::optional<std::filesystem::path> BuildCoordinator::resolve(
+std::optional<Path> BuildCoordinator::resolve(
     std::uint32_t requester_pid) const {
   return requester_pid != 0 ? m_impl->m_tracker->find(requester_pid)
                             : std::nullopt;
@@ -387,8 +383,8 @@ std::optional<std::filesystem::path> BuildCoordinator::resolve(
 
 exec::task<std::error_code> BuildCoordinator::wait_as(
     AttemptPtr target,
-    std::optional<std::filesystem::path> requester) {
-  co_return co_await m_impl->wait(std::move(target), std::move(requester));
+    std::optional<Path> requester) {
+  co_return co_await m_impl->wait(std::move(target), requester);
 }
 
 BuildCoordinator::Stats BuildCoordinator::stats() const {
@@ -400,21 +396,19 @@ std::size_t BuildCoordinator::edge_count(const AttemptPtr& from,
   return m_impl->edge_count(from, to);
 }
 
-const std::filesystem::path& BuildCoordinator::output_of(
-    const AttemptPtr& attempt) {
+Path BuildCoordinator::output_of(const AttemptPtr& attempt) {
   return attempt->output;
 }
 
 BuildCoordinator::AttemptPtr BuildCoordinator::Impl::create_attempt(
-    std::filesystem::path output,
+    Path output,
     AttemptPtr predecessor) {
   const std::lock_guard lock(m_mutex);
   // A predecessor already over cannot hold this one up.
   if (predecessor != nullptr && predecessor->phase == Attempt::Phase::ended) {
     predecessor.reset();
   }
-  return std::make_shared<Attempt>(*this, std::move(output),
-                                   std::move(predecessor));
+  return std::make_shared<Attempt>(*this, output, std::move(predecessor));
 }
 
 void BuildCoordinator::Impl::remove_edge(Attempt& from, Attempt& to) {
@@ -640,7 +634,7 @@ std::vector<BuildCoordinator::Attempt*> BuildCoordinator::Impl::path_to(
 
 exec::task<std::error_code> BuildCoordinator::Impl::wait(
     AttemptPtr target,
-    std::optional<std::filesystem::path> requester) {
+    std::optional<Path> requester) {
   const auto stop = co_await stdexec::get_stop_token();
 
   Wait wait;

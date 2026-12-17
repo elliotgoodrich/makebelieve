@@ -59,9 +59,8 @@ class MemoryFile final : public OpenedFile {
   }
 };
 
-std::string describe(const std::filesystem::path& path) {
-  return path.empty() ? std::string("<root>")
-                      : FileSystemUtil::path_to_utf8(path);
+std::string describe(Path path) {
+  return path.empty() ? std::string("<root>") : std::format("{}", path);
 }
 
 std::string kind_name(const EntryInfo& info) {
@@ -83,7 +82,7 @@ std::vector<std::string> sorted_names(const std::vector<TreeEntry>& entries) {
   std::vector<std::string> names;
   names.reserve(entries.size());
   for (const TreeEntry& entry : entries) {
-    names.push_back(FileSystemUtil::path_to_utf8(entry.name));
+    names.push_back(std::format("{}", entry.name));
   }
   std::ranges::sort(names);
   return names;
@@ -92,9 +91,7 @@ std::vector<std::string> sorted_names(const std::vector<TreeEntry>& entries) {
 // Recurses one level per directory nesting, so depth is bounded by the
 // tree's own depth rather than anything attacker- or caller-controlled.
 // NOLINTNEXTLINE(misc-no-recursion)
-std::string diff_at(const DirectoryTree& a,
-                    const DirectoryTree& b,
-                    const std::filesystem::path& path) {
+std::string diff_at(const DirectoryTree& a, const DirectoryTree& b, Path path) {
   const std::expected<EntryInfo, std::error_code> status_a =
       DirectoryTreeUtil::status(a, path);
   const std::expected<EntryInfo, std::error_code> status_b =
@@ -146,8 +143,7 @@ std::string diff_at(const DirectoryTree& a,
   }
 
   for (const std::string& name : names_a) {
-    std::string child_diff =
-        diff_at(a, b, path / FileSystemUtil::path_from_utf8(name));
+    std::string child_diff = diff_at(a, b, path / name);
     if (!child_diff.empty()) {
       return child_diff;
     }
@@ -157,16 +153,12 @@ std::string diff_at(const DirectoryTree& a,
 
 exec::task<std::expected<std::string, std::error_code>> read_file_range(
     const DirectoryTree& tree,
-    std::filesystem::path path,
+    Path path,
     Offset offset,
     std::size_t size) {
   // Keep the path-read convention for empty requests and invalid offsets,
   // including rejection of an escaping path before examining the range.
   if (size == 0 || offset < 0) {
-    if (!DirectoryTreeUtil::normalize(path)) {
-      co_return std::unexpected(
-          std::make_error_code(std::errc::no_such_file_or_directory));
-    }
     if (offset < 0) {
       co_return std::unexpected(
           std::make_error_code(std::errc::invalid_argument));
@@ -181,10 +173,8 @@ exec::task<std::expected<std::string, std::error_code>> read_file_range(
   co_return co_await (*opened)->read(offset, size);
 }
 
-exec::task<std::expected<std::string, std::error_code>> read_whole_file(
-    const DirectoryTree& tree,
-    std::filesystem::path path,
-    OpenContext context) {
+exec::task<std::expected<std::string, std::error_code>>
+read_whole_file(const DirectoryTree& tree, Path path, OpenContext context) {
   std::expected<std::shared_ptr<const OpenedFile>, std::error_code> opened =
       co_await tree.open(path, context);
   if (!opened) {
@@ -210,7 +200,7 @@ exec::task<std::expected<std::string, std::error_code>> read_whole_file(
 
 std::expected<std::shared_ptr<const OpenedFile>, std::error_code>
 DirectoryTreeUtil::open(const DirectoryTree& tree,
-                        const std::filesystem::path& path,
+                        Path path,
                         const OpenContext& context) {
   auto result = stdexec::sync_wait(stdexec::write_env(
       tree.open(path, context),
@@ -239,28 +229,28 @@ std::expected<T, std::error_code> wait_for(FileSender<T> sender) {
 
 std::expected<EntryInfo, std::error_code> DirectoryTreeUtil::status(
     const DirectoryTree& tree,
-    const std::filesystem::path& path,
+    Path path,
     const OpenContext& context) {
   return wait_for(tree.status(path, context));
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code> DirectoryTreeUtil::ls(
     const DirectoryTree& tree,
-    const std::filesystem::path& path,
+    Path path,
     const OpenContext& context) {
   return wait_for(tree.ls(path, context));
 }
 
 std::expected<std::string, std::error_code> DirectoryTreeUtil::read(
     const DirectoryTree& tree,
-    const std::filesystem::path& path,
+    Path path,
     Offset offset,
     std::size_t size) {
   return wait_read(read_range(tree, path, offset, size));
 }
 
 ReadSender DirectoryTreeUtil::read_range(const DirectoryTree& tree,
-                                         const std::filesystem::path& path,
+                                         Path path,
                                          Offset offset,
                                          std::size_t size) {
   return stdexec::write_env(
@@ -269,7 +259,7 @@ ReadSender DirectoryTreeUtil::read_range(const DirectoryTree& tree,
 }
 
 ReadSender DirectoryTreeUtil::read_whole(const DirectoryTree& tree,
-                                         const std::filesystem::path& path,
+                                         Path path,
                                          const OpenContext& context) {
   return stdexec::write_env(
       read_whole_file(tree, path, context),
@@ -289,7 +279,7 @@ std::expected<std::string, std::error_code> DirectoryTreeUtil::wait_read(
 
 std::string DirectoryTreeUtil::diff(const DirectoryTree& a,
                                     const DirectoryTree& b) {
-  return diff_at(a, b, std::filesystem::path{});
+  return diff_at(a, b, Path{});
 }
 
 bool DirectoryTreeUtil::equal(const DirectoryTree& a, const DirectoryTree& b) {
@@ -313,30 +303,8 @@ std::error_code DirectoryTreeUtil::write_file(const std::filesystem::path& path,
       });
 }
 
-std::optional<std::filesystem::path> DirectoryTreeUtil::normalize(
-    const std::filesystem::path& path) {
-  if (path.empty()) {
-    return std::filesystem::path{};
-  }
-  if (path.is_absolute() || path.has_root_name() || path.has_root_directory()) {
-    return std::nullopt;
-  }
-
-  const std::filesystem::path normal = path.lexically_normal();
-  const auto first = normal.begin();
-  if (first != normal.end() && *first == "..") {
-    return std::nullopt;
-  }
-
-  // lexically_normal() leaves a path that collapsed to nothing as ".",
-  // rather than empty; fold that back onto the root's own sentinel.
-  return normal == "." ? std::filesystem::path{} : normal;
-}
-
-bool DirectoryTreeUtil::is_within(const std::filesystem::path& entry,
-                                  const std::filesystem::path& directory) {
-  const auto result = std::ranges::mismatch(directory, entry);
-  return result.in1 == directory.end() && result.in2 != entry.end();
+bool DirectoryTreeUtil::is_within(Path entry, Path directory) {
+  return entry != directory && entry.is_within(directory);
 }
 
 std::shared_ptr<const OpenedFile> DirectoryTreeUtil::memory_file(

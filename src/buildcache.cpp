@@ -285,11 +285,10 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
     const std::string path = outputs.text(0);
     by_output.emplace(path, records.size());
     records.push_back(BuildCache::Record{
-        .command = Command{.output = FileSystemUtil::path_from_utf8(path),
+        .command = Command{.output = path,
                            .action = *action,
                            .text = outputs.text(2),
-                           .directory =
-                               FileSystemUtil::path_from_utf8(outputs.text(3)),
+                           .directory = outputs.text(3),
                            .directory_output = outputs.integer(4) != 0},
         .hash = outputs.text(5),
         .mtime = from_raw_mtime(outputs.integer(6)),
@@ -305,12 +304,12 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
     if (it == by_output.end()) {
       continue;
     }
-    records[it->second].entries.push_back(BuildCache::Entry{
-        .path = FileSystemUtil::path_from_utf8(entries.text(1)),
-        .hash = entries.text(2),
-        .mtime = from_raw_mtime(entries.integer(3)),
-        .written = from_raw_mtime(entries.integer(4)),
-        .written_size = entries.integer(5)});
+    records[it->second].entries.push_back(
+        BuildCache::Entry{.path = entries.text(1),
+                          .hash = entries.text(2),
+                          .mtime = from_raw_mtime(entries.integer(3)),
+                          .written = from_raw_mtime(entries.integer(4)),
+                          .written_size = entries.integer(5)});
   }
   // In the order paths compare, part by part, so each directory comes before
   // what it holds.
@@ -328,7 +327,7 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
       continue;
     }
     records[it->second].inputs.push_back(BuildCache::Input{
-        .path = FileSystemUtil::path_from_utf8(inputs.text(1)),
+        .path = inputs.text(1),
         .kind = static_cast<BuildCache::Input::Kind>(inputs.integer(2)),
         .mtime = inputs.integer(3),
         .size = inputs.integer(4),
@@ -582,7 +581,7 @@ void BuildCache::record(const Command& command,
                         std::chrono::file_clock::time_point mtime,
                         std::span<const Input> inputs,
                         std::span<const Entry> entries) {
-  const std::string output = FileSystemUtil::path_to_utf8(command.output);
+  const std::string output = std::format("{}", command.output);
   std::vector<std::string> previous;
   try {
     Transaction transaction(m_db);
@@ -594,7 +593,7 @@ void BuildCache::record(const Command& command,
               "directory, directory_output, hash, mtime) VALUES (?, ?, ?, ?, "
               "?, ?, ?)")
         .bind(output, Manifest::action_name(command.action), command.text,
-              FileSystemUtil::path_to_utf8(command.directory),
+              std::format("{}", command.directory),
               std::int64_t{command.directory_output ? 1 : 0}, hash,
               raw_mtime(mtime))
         .run();
@@ -604,7 +603,7 @@ void BuildCache::record(const Command& command,
                            "?, ?)");
     for (const Entry& entry : entries) {
       insert_entry
-          .bind(output, FileSystemUtil::path_to_utf8(entry.path), entry.hash,
+          .bind(output, std::format("{}", entry.path), entry.hash,
                 raw_mtime(entry.mtime), raw_mtime(entry.written),
                 entry.written_size)
           .run();
@@ -614,7 +613,7 @@ void BuildCache::record(const Command& command,
                      "size, hash) VALUES (?, ?, ?, ?, ?, ?)");
     for (const Input& input : inputs) {
       insert
-          .bind(output, FileSystemUtil::path_to_utf8(input.path),
+          .bind(output, std::format("{}", input.path),
                 static_cast<std::int64_t>(input.kind), input.mtime, input.size,
                 input.hash)
           .run();
@@ -653,7 +652,7 @@ std::vector<std::string> BuildCache::hashes_of(const std::string& output) {
   return hashes;
 }
 
-void BuildCache::forget(std::span<const std::filesystem::path> outputs) {
+void BuildCache::forget(std::span<const Path> outputs) {
   if (outputs.empty()) {
     return;
   }
@@ -664,8 +663,8 @@ void BuildCache::forget(std::span<const std::filesystem::path> outputs) {
     Statement remove_inputs(m_db, "DELETE FROM inputs WHERE output = ?");
     Statement remove_entries(m_db, "DELETE FROM entries WHERE output = ?");
     Statement remove_output(m_db, "DELETE FROM outputs WHERE path = ?");
-    for (const std::filesystem::path& output : outputs) {
-      const std::string path = FileSystemUtil::path_to_utf8(output);
+    for (const Path output : outputs) {
+      const std::string path = std::format("{}", output);
       for (std::string& hash : hashes_of(path)) {
         dropped.insert(std::move(hash));
       }
@@ -750,7 +749,7 @@ std::string BuildCache::hash_entries(std::span<const TreeEntry> entries) {
   // names in one directory are distinct, so no two of them cancel out.
   XXH128_hash_t sum{.low64 = entries.size(), .high64 = 0};
   for (const TreeEntry& entry : entries) {
-    const std::filesystem::path::string_type& name = entry.name.native();
+    const PathName name = entry.name.filename();
     const XXH128_hash_t one = XXH3_128bits_withSeed(
         name.data(), name.size() * sizeof(name[0]),
         std::holds_alternative<DirectoryInfo>(entry.info) ? 1 : 0);

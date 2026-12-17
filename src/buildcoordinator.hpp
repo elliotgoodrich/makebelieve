@@ -4,12 +4,12 @@
 #include "buildpermits.hpp"
 #include "buildprocesstracker.hpp"
 #include "commandrunner.hpp"
+#include "path.hpp"
 
 #include <exec/any_sender_of.hpp>
 #include <exec/task.hpp>
 
 #include <cstddef>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <system_error>
@@ -142,7 +142,7 @@ class BuildCoordinator {
   /// that is running. So it must be the path the runner adds the attempt's
   /// command under - its `Command::output` - and at most one attempt at each
   /// output may run at a time (see `run`).
-  [[nodiscard]] AttemptPtr create_attempt(std::filesystem::path output,
+  [[nodiscard]] AttemptPtr create_attempt(Path output,
                                           AttemptPtr predecessor = nullptr);
 
   /// Runs @a work as @a attempt once it has a permit: in an environment that
@@ -180,15 +180,14 @@ class BuildCoordinator {
   /// The output whose running attempt @a requester_pid belongs to, if any,
   /// as the build process tracker finds it. May read /proc, so call it holding
   /// no lock.
-  [[nodiscard]] std::optional<std::filesystem::path> resolve(
-      std::uint32_t requester_pid) const;
+  [[nodiscard]] std::optional<Path> resolve(std::uint32_t requester_pid) const;
 
   /// As @link wait, for a request already found to come from the attempt
   /// running at @a requester (or from none), such as an in-process copy waiting
   /// as its own attempt.
   [[nodiscard]] exec::task<std::error_code> wait_as(
       AttemptPtr target,
-      std::optional<std::filesystem::path> requester);
+      std::optional<Path> requester);
 
   /// What is being tracked right now.
   [[nodiscard]] Stats stats() const;
@@ -198,8 +197,7 @@ class BuildCoordinator {
                                        const AttemptPtr& to) const;
 
   /// The output @a attempt builds, which names it.
-  [[nodiscard]] static const std::filesystem::path& output_of(
-      const AttemptPtr& attempt);
+  [[nodiscard]] static Path output_of(const AttemptPtr& attempt);
 };
 
 }  // namespace makebelieve

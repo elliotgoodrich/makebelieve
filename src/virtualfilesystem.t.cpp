@@ -779,7 +779,7 @@ class FailingReadTree : public makebelieve::ForwardingTree {
       : ForwardingTree(inner), m_error(error) {}
 
   [[nodiscard]] makebelieve::OpenSender open(
-      const std::filesystem::path& path,
+      Path path,
       const makebelieve::OpenContext& context) const override {
     return TestSupportUtil::read_through(
         ForwardingTree::open(path, context),
@@ -798,17 +798,17 @@ class FailingReadTree : public makebelieve::ForwardingTree {
 // Fails status() of one path with a fixed error, to see what someone looking
 // that path up through the mount is told.
 class FailingStatusTree : public makebelieve::ForwardingTree {
-  std::filesystem::path m_path;
+  Path m_path;
   std::error_code m_error;
 
  public:
   FailingStatusTree(const makebelieve::DirectoryTree& inner,
-                    std::filesystem::path path,
+                    Path path,
                     std::error_code error)
       : ForwardingTree(inner), m_path(std::move(path)), m_error(error) {}
 
   [[nodiscard]] makebelieve::StatusSender status(
-      const std::filesystem::path& path,
+      Path path,
       const makebelieve::OpenContext& context = {}) const override {
     if (path == m_path) {
       return stdexec::just(
@@ -833,7 +833,7 @@ class SettleOnOpenTree : public makebelieve::ForwardingTree {
   [[nodiscard]] int opens() const { return m_opens; }
 
   [[nodiscard]] makebelieve::OpenSender open(
-      const std::filesystem::path& path,
+      Path path,
       const makebelieve::OpenContext& context) const override {
     ++m_opens;
     m_inner.write_file(path, m_final);
@@ -846,12 +846,12 @@ class SettleOnOpenTree : public makebelieve::ForwardingTree {
 makebelieve::HoldingTree::Holds everything_held() {
   return {
       .opens =
-          [](const std::filesystem::path& path) {
-            return path.filename().string().starts_with("park");
+          [](Path path) {
+            return std::format("{:f}", path).starts_with("park");
           },
       .reads =
-          [](const std::filesystem::path& path) {
-            return path.filename().string().starts_with("readpark");
+          [](Path path) {
+            return std::format("{:f}", path).starts_with("readpark");
           },
       .looks_beneath = "held",
   };
@@ -950,7 +950,7 @@ class InlineStopTree : public makebelieve::ForwardingTree {
       : ForwardingTree(inner), m_stopped(stopped) {}
 
   makebelieve::OpenSender open(
-      const std::filesystem::path& path,
+      Path path,
       const makebelieve::OpenContext& context) const override {
     if (path == "pending") {
       return InlineStopSender<std::shared_ptr<const makebelieve::OpenedFile>>{
@@ -1205,10 +1205,10 @@ TEST_F(VirtualFileSystem, ServesNamesWithSpacesAndUnicode) {
   const std::filesystem::path accented = u8"ünïcødé ✓.txt";
   const std::filesystem::path directory = u8"日本";
   const std::filesystem::path astral = u8"\U0001F600.txt";
-  tree().write_file(spaced, "spaced");
-  tree().write_file(accented, "accented");
-  tree().make_directory(directory);
-  tree().write_file(directory / astral, "astral");
+  tree().write_file(spaced.native(), "spaced");
+  tree().write_file(accented.native(), "accented");
+  tree().make_directory(directory.native());
+  tree().write_file(Path(directory.native()) / astral, "astral");
   mount();
 
   std::vector<std::string> expected{utf8(spaced), utf8(accented),
@@ -1787,7 +1787,7 @@ class CountingTree final : public ForwardingTree {
 
   [[nodiscard]] int reads() const { return m_reads->load(); }
 
-  [[nodiscard]] OpenSender open(const std::filesystem::path& path,
+  [[nodiscard]] OpenSender open(Path path,
                                 const OpenContext& context) const override {
     return TestSupportUtil::read_through(
         ForwardingTree::open(path, context),
@@ -1829,14 +1829,14 @@ class SubtreeAnnouncingTree final : public makebelieve::ForwardingTree {
   explicit SubtreeAnnouncingTree(const makebelieve::DirectoryTree& inner)
       : ForwardingTree(inner) {}
 
-  void announce_subtree(const std::filesystem::path& path) const {
+  void announce_subtree(Path path) const {
     std::function<void(const makebelieve::DirectoryTreeDiff&)> callback;
     {
       const std::lock_guard lock(m_mutex);
       callback = m_callback;
     }
-    callback(makebelieve::DirectoryTreeDiff{
-        .changed_listings = {path.parent_path()}, .changed_subtrees = {path}});
+    callback(makebelieve::DirectoryTreeDiff{.changed_listings = {path.parent()},
+                                            .changed_subtrees = {path}});
   }
 
   [[nodiscard]] makebelieve::Subscription subscribe_to_changes(

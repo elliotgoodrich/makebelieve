@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "manifest.hpp"
 
-#include "filesystemutil.hpp"
+#include "path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +20,8 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -93,15 +95,20 @@ std::string_view argument_of(Manifest::Action action) {
 // or ending in a separator or `.`. Used for both an output, which must stay
 // inside `@/`, and a `copy` source, which must stay inside the manifest's
 // directory.
-std::optional<std::filesystem::path> to_inside_path(std::string_view relative) {
-  std::filesystem::path path =
-      FileSystemUtil::path_from_utf8(relative).lexically_normal();
-  if (path.empty() || path.has_root_path() || !path.has_filename() ||
-      path.filename() == "." || path.filename() == ".." ||
-      *path.begin() == "..") {
+std::optional<Path> to_inside_path(std::string_view relative) {
+  const std::size_t start = relative.find_last_of(
+#ifdef _WIN32
+      "/\\"
+#else
+      '/'
+#endif
+  );
+  const std::string_view leaf =
+      relative.substr(start == std::string_view::npos ? 0 : start + 1);
+  if (leaf.empty() || leaf == "." || leaf == "..") {
     return std::nullopt;
   }
-  return path;
+  return Path::parse(relative);
 }
 
 // Whether @a c can start the name of a variable or a rule.
@@ -376,12 +383,11 @@ std::optional<Manifest::Template> from_placeholders(
 // to_inside_path() does, or nullopt when it is not one.
 std::optional<Manifest::Template> to_inside_template(
     const Manifest::Template& pieces) {
-  const std::optional<std::filesystem::path> path =
-      to_inside_path(with_placeholders(pieces));
+  const std::optional<Path> path = to_inside_path(with_placeholders(pieces));
   if (!path.has_value()) {
     return std::nullopt;
   }
-  return from_placeholders(FileSystemUtil::path_to_utf8(*path), pieces);
+  return from_placeholders(std::format("{}", *path), pieces);
 }
 
 // @a text with every character an ECMAScript regular expression treats
@@ -577,13 +583,11 @@ constexpr std::string_view k_cwd_name = "%cwd";
 
 // @a text with every `@/` in it naming the directory @a prefix of `@/`
 // instead - as a command's are found, wherever they are.
-std::string with_prefix(std::string_view text,
-                        const std::filesystem::path& prefix) {
+std::string with_prefix(std::string_view text, Path prefix) {
   if (prefix.empty()) {
     return std::string(text);
   }
-  const std::string replacement =
-      "@/" + FileSystemUtil::path_to_utf8(prefix) + "/";
+  const std::string replacement = std::format("@/{}/", prefix);
   std::string result;
   for (std::size_t at = 0; at < text.size();) {
     if (text.substr(at).starts_with("@/")) {
@@ -761,12 +765,11 @@ std::optional<Manifest::Rule> Manifest::instantiate(const Rule& rule,
   for (const std::size_t group : pattern.groups) {
     values.push_back(match[static_cast<int>(group)].str());
   }
-  std::optional<std::filesystem::path> output =
-      to_inside_path(pattern.output.fill(values));
+  std::optional<Path> output = to_inside_path(pattern.output.fill(values));
   if (!output.has_value()) {
     return std::nullopt;
   }
-  return Rule{.output = std::move(*output),
+  return Rule{.output = *output,
               .action = rule.action,
               .command = pattern.command.fill(values),
               .text = rule.text,
@@ -788,14 +791,13 @@ std::optional<Manifest::Import> Manifest::instantiate(const Import& import,
   for (const std::size_t group : pattern.groups) {
     values.push_back(match[static_cast<int>(group)].str());
   }
-  std::optional<std::filesystem::path> prefix =
-      to_inside_path(pattern.output.fill(values));
+  std::optional<Path> prefix = to_inside_path(pattern.output.fill(values));
   if (!prefix.has_value()) {
     return std::nullopt;
   }
   Import made = import;
-  made.prefix = std::move(*prefix);
-  made.path = FileSystemUtil::path_from_utf8(path);
+  made.prefix = *prefix;
+  made.path = path;
   made.pattern = nullptr;
   for (std::size_t i = 0; i < pattern.names.size(); ++i) {
     made.variables.insert_or_assign(
@@ -824,8 +826,8 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
 
   // Where each accepted output, and each directory above one, was declared, so
   // a later rule cannot reuse a path as both a file and a directory.
-  std::map<std::filesystem::path, std::size_t> files;
-  std::map<std::filesystem::path, std::size_t> directories;
+  std::unordered_map<Path, std::size_t> files;
+  std::unordered_map<Path, std::size_t> directories;
 
   // The rules declared so far, by name without the `!`: those the import
   // gives, then this file's own.
@@ -874,13 +876,8 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
         (relative.size() > 1 && relative[1] == ':')) {
       return std::string(relative);
     }
-    return FileSystemUtil::path_to_utf8(context.directory) + "/" +
-           std::string(relative);
+    return std::format("{}/{}", context.directory, relative);
   };
-  const std::string prefix_text =
-      context.prefix.empty()
-          ? std::string()
-          : FileSystemUtil::path_to_utf8(context.prefix) + "/";
 
   for (std::size_t next = 0; next < lines.size();) {
     const std::size_t number = lines[next].number;
@@ -1389,10 +1386,10 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
     }
 
     std::string command;
-    std::optional<std::filesystem::path> output;
+    std::optional<Path> output;
     std::shared_ptr<Manifest::Pattern> pattern;
     // The directory the output is in, as far as it is known here.
-    std::filesystem::path output_directory;
+    Path output_directory;
 
     if (captures.empty()) {
       // A `run` or `capture` command is taken verbatim. `copy` names a file
@@ -1401,7 +1398,7 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
       // stored normalised. One under `@/` is another output.
       const std::string_view whole = trim(command_pieces->literals.front());
       output = is_import && output_pieces->literals.front().empty()
-                   ? std::optional(std::filesystem::path())
+                   ? std::optional(Path{})
                    : to_inside_path(output_pieces->literals.front());
       command = std::string(whole);
       if (*action == Manifest::Action::Copy) {
@@ -1410,7 +1407,7 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
         const std::string joined =
             whole.starts_with("@/") ? std::string(whole) : from_root(whole);
         const bool generated = joined.starts_with("@/");
-        const std::optional<std::filesystem::path> source =
+        const std::optional<Path> source =
             to_inside_path(generated ? std::string_view(joined).substr(2)
                                      : std::string_view(joined));
         if (!source.has_value()) {
@@ -1425,16 +1422,17 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
             reject(std::format("`{}` copies itself", left));
             continue;
           }
-          command = "@/" + FileSystemUtil::path_to_utf8(*source);
+          command = std::format("@/{}", *source);
         } else {
-          command = FileSystemUtil::path_to_utf8(*source);
+          command = std::format("{}", *source);
         }
       }
       if (!output.has_value()) {
         reject(std::format("`{}` does not name a file inside `@/`", left));
         continue;
       }
-      output_directory = output->parent_path();
+
+      output_directory = output->parent();
     } else {
       bool by_name = false;
       std::optional<Manifest::Template> source =
@@ -1516,10 +1514,7 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
       const std::string& start_text = normal->literals.front();
       const std::size_t slash = start_text.rfind('/');
       pattern->directory =
-          slash == std::string::npos
-              ? std::filesystem::path()
-              : FileSystemUtil::path_from_utf8(start_text.substr(0, slash))
-                    .lexically_normal();
+          slash == std::string::npos ? Path{} : start_text.substr(0, slash);
       pattern->recursive =
           std::ranges::any_of(captures, &Capture::crosses_directories) ||
           std::ranges::any_of(
@@ -1577,33 +1572,29 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
         continue;
       }
 
-      output = FileSystemUtil::path_from_utf8(
-          output_normal->spelled(pattern->names));
+      output = output_normal->spelled(pattern->names);
       command = pattern->command.spelled(pattern->names);
       const std::string& output_start = output_normal->literals.front();
       const std::size_t output_slash = output_start.rfind('/');
       if (output_slash != std::string::npos) {
-        output_directory =
-            FileSystemUtil::path_from_utf8(output_start.substr(0, output_slash))
-                .lexically_normal();
+        output_directory = output_start.substr(0, output_slash);
       }
     }
 
     // Whatever it declares stays in the directory of outputs the import of
     // its manifest gave it.
-    if (!prefix_text.empty() && !(FileSystemUtil::path_to_utf8(*output) + "/")
-                                     .starts_with(prefix_text)) {
+    if (!output->is_within(context.prefix)) {
       reject(std::format(
-          "`{}` is outside `@/{}`, the directory of outputs its manifest's "
+          "`{}` is outside `@/{}/`, the directory of outputs its manifest's "
           "import gives it",
-          left, prefix_text));
+          left, context.prefix));
       continue;
     }
 
     if (is_import) {
       Import import{
-          .prefix = std::move(*output),
-          .path = FileSystemUtil::path_from_utf8(command),
+          .prefix = *output,
+          .path = command,
           .directory = std::nullopt,
           .variables = {},
           .rules = std::make_shared<const Scope>(Scope{.rules = declared}),
@@ -1611,24 +1602,16 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
           .text = std::string(written_line),
           .line = number};
       if (cwd.has_value()) {
-        std::filesystem::path directory =
-            FileSystemUtil::path_from_utf8(from_root(cwd->value))
-                .lexically_normal();
-        if (!directory.empty() && !directory.has_filename()) {
-          directory = directory.parent_path();
-        }
-        if (directory == ".") {
-          directory.clear();
-        }
-        if (directory.has_root_path() ||
-            (!directory.empty() && *directory.begin() == "..")) {
+        const std::optional<Path> directory =
+            Path::parse(from_root(cwd->value));
+        if (!directory) {
           reject_at(cwd->line,
                     std::format("`{}` sets `{}` to `{}`, which is not inside "
                                 "the manifest's directory",
                                 left, k_cwd_name, cwd->value));
           continue;
         }
-        import.directory = std::move(directory);
+        import.directory = *directory;
       }
       for (auto& [name, binding] : to_pass) {
         import.variables.emplace(
@@ -1654,8 +1637,8 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
       }
     }
     std::optional<std::size_t> clash;
-    for (std::filesystem::path parent = output_directory; !parent.empty();
-         parent = parent.parent_path()) {
+    for (Path parent = output_directory; !parent.empty();
+         parent = parent.parent()) {
       if (const auto it = files.find(parent); it != files.end()) {
         clash = it->second;
         break;
@@ -1670,22 +1653,21 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
     if (pattern == nullptr) {
       files.emplace(*output, number);
     }
-    for (std::filesystem::path parent = output_directory; !parent.empty();
-         parent = parent.parent_path()) {
+    for (Path parent = output_directory; !parent.empty();
+         parent = parent.parent()) {
       directories.emplace(parent, number);
     }
     const bool runs = *action == Manifest::Action::Run ||
                       *action == Manifest::Action::Capture;
-    manifest.m_rules.push_back(
-        {.output = std::move(*output),
-         .action = *action,
-         .command = std::move(command),
-         .text = std::string(written_line),
-         .pattern = std::move(pattern),
-         .line = number,
-         .directory = runs ? context.directory : std::filesystem::path(),
-         .file = {},
-         .directory_output = directory_output});
+    manifest.m_rules.push_back({.output = *output,
+                                .action = *action,
+                                .command = std::move(command),
+                                .text = std::string(written_line),
+                                .pattern = std::move(pattern),
+                                .line = number,
+                                .directory = runs ? context.directory : Path{},
+                                .file = {},
+                                .directory_output = directory_output});
   }
 
   std::ranges::stable_sort(manifest.m_errors, {}, &Manifest::Error::line);
@@ -1700,9 +1682,9 @@ std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
   };
 
   // Every output declared outright, which a copy of an output must name.
-  std::set<std::filesystem::path> files;
+  std::unordered_set<Path> files;
   // Of those, each that is a directory, which no copy can take.
-  std::set<std::filesystem::path> directory_outputs;
+  std::unordered_set<Path> directory_outputs;
   for (const Rule& rule : rules_in) {
     if (!rule.is_pattern()) {
       files.insert(rule.output);
@@ -1722,18 +1704,15 @@ std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
         !rule.command.starts_with("@/")) {
       continue;
     }
-    const std::filesystem::path source =
-        FileSystemUtil::path_from_utf8(rule.command.substr(2));
+    const Path source = std::string_view(rule.command).substr(2);
     if (!files.contains(source)) {
       reject(rule, std::format("`@/{}` copies `@/{}`, which is not declared",
-                               FileSystemUtil::path_to_utf8(rule.output),
-                               FileSystemUtil::path_to_utf8(source)));
+                               rule.output, source));
       dropped.insert(index);
     } else if (directory_outputs.contains(source)) {
       reject(rule,
              std::format("`@/{}` copies `@/{}`, which is a directory output",
-                         FileSystemUtil::path_to_utf8(rule.output),
-                         FileSystemUtil::path_to_utf8(source)));
+                         rule.output, source));
       dropped.insert(index);
     }
   }
@@ -1772,7 +1751,7 @@ std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
       reject(rules[rule],
              std::format("`@/{}` could produce its own sources, so its outputs "
                          "would never end",
-                         FileSystemUtil::path_to_utf8(rules[rule].output)));
+                         rules[rule].output));
       dropped.insert(rule);
     }
   }

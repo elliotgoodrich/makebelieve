@@ -28,6 +28,7 @@
 #include <vector>
 
 namespace {
+using makebelieve::Path;
 
 // What every tree here watches for changes through.
 makebelieve::IoContext& io() {
@@ -93,7 +94,7 @@ std::vector<std::string> sorted_names(
   std::vector<std::string> names;
   names.reserve(entries.size());
   for (const makebelieve::TreeEntry& entry : entries) {
-    names.push_back(entry.name.string());
+    names.push_back(std::format("{}", entry.name));
   }
   std::sort(names.begin(), names.end());
   return names;
@@ -155,10 +156,7 @@ TEST_F(RealDirectoryTree, MatchesAnEquivalentInMemoryDirectoryTree) {
 }
 
 // ---------------------------------------------------------------------------
-// Paths that escape the root. Every call reports an escape as one code, so one
-// table can assert the same expectation across all four calls.
-// ---------------------------------------------------------------------------
-
+// Invalid external names must be rejected before the tree is consulted.
 struct EscapeCase {
   std::string_view label;
   std::filesystem::path input;
@@ -167,29 +165,18 @@ struct EscapeCase {
 class EscapingPath : public RealDirectoryTree,
                      public ::testing::WithParamInterface<EscapeCase> {};
 
-TEST_P(EscapingPath, IsRejectedByEveryOperation) {
+TEST_P(EscapingPath, IsRejectedBeforeTreeAccess) {
   const EscapeCase& c = GetParam();
 
-  const std::expected<makebelieve::EntryInfo, std::error_code> status =
-      tree().status_sync(c.input);
-  ASSERT_FALSE(status.has_value());
-  EXPECT_EQ(status.error(), std::errc::no_such_file_or_directory);
-
-  const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      listing = tree().ls_sync(c.input);
-  ASSERT_FALSE(listing.has_value());
-  EXPECT_EQ(listing.error(), std::errc::no_such_file_or_directory);
-
-  const std::expected<std::string, std::error_code> read =
-      makebelieve::DirectoryTreeUtil::read(tree(), c.input, 0, 4);
-  ASSERT_FALSE(read.has_value());
-  EXPECT_EQ(read.error(), std::errc::no_such_file_or_directory);
-
-  // Check 0-size read (that short circuits) still returns an error
-  const std::expected<std::string, std::error_code> empty_read =
-      makebelieve::DirectoryTreeUtil::read(tree(), c.input, 0, 0);
-  ASSERT_FALSE(empty_read.has_value());
-  EXPECT_EQ(empty_read.error(), std::errc::no_such_file_or_directory);
+  EXPECT_THROW((void)tree().status_sync(c.input.native()),
+               std::invalid_argument);
+  EXPECT_THROW((void)tree().ls_sync(c.input.native()), std::invalid_argument);
+  EXPECT_THROW((void)makebelieve::DirectoryTreeUtil::read(
+                   tree(), c.input.native(), -1, 8),
+               std::invalid_argument);
+  EXPECT_THROW((void)makebelieve::DirectoryTreeUtil::read(
+                   tree(), c.input.native(), 0, 0),
+               std::invalid_argument);
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -225,7 +212,7 @@ const std::error_condition k_listing_a_file = std::errc::not_a_directory;
 
 struct StatusCase {
   std::string_view label;
-  std::filesystem::path input;
+  Path input;
   Kind expected;
   std::size_t size;
   std::errc error = std::errc::no_such_file_or_directory;
@@ -288,7 +275,7 @@ TEST_F(RealDirectoryTree, MTimeMatchesTheFileSystem) {
   // different structs, so one file and one directory cover both branches.
   for (const std::string_view relative : {"hello.txt", "sub"}) {
     const std::expected<makebelieve::EntryInfo, std::error_code> result =
-        tree().status_sync(std::filesystem::path(relative));
+        tree().status_sync(relative);
     ASSERT_TRUE(result.has_value())
         << relative << ": " << result.error().message();
 
@@ -310,7 +297,7 @@ TEST_F(RealDirectoryTree, MTimeMatchesTheFileSystem) {
 
 struct LsCase {
   std::string_view label;
-  std::filesystem::path input;
+  Path input;
   // nullopt means the call is expected to fail, with `error`.
   std::optional<std::vector<std::string>> expected;
   std::error_condition error = std::errc::no_such_file_or_directory;
@@ -363,12 +350,13 @@ TEST_F(RealDirectoryTree, LsAgreesWithStatusForEveryChild) {
     const std::expected<makebelieve::EntryInfo, std::error_code> direct =
         tree().status_sync(entry.name);
     ASSERT_TRUE(direct.has_value())
-        << entry.name.string() << ": " << direct.error().message();
-    ASSERT_EQ(entry.info.index(), direct->index()) << entry.name.string();
+        << std::format("{}", entry.name) << ": " << direct.error().message();
+    ASSERT_EQ(entry.info.index(), direct->index())
+        << std::format("{}", entry.name);
 
     if (const auto* file = std::get_if<makebelieve::FileInfo>(&entry.info)) {
       EXPECT_EQ(file->size, std::get<makebelieve::FileInfo>(*direct).size)
-          << entry.name.string();
+          << std::format("{}", entry.name);
     }
   }
 }
@@ -379,7 +367,7 @@ TEST_F(RealDirectoryTree, LsAgreesWithStatusForEveryChild) {
 
 struct ReadCase {
   std::string_view label;
-  std::filesystem::path input;
+  Path input;
   makebelieve::Offset offset;
   std::size_t size;
   std::string expected;
@@ -429,7 +417,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 struct ReadFailureCase {
   std::string_view label;
-  std::filesystem::path input;
+  Path input;
   makebelieve::Offset offset;
   std::size_t size;
   // nullopt where the platforms report different conditions.
@@ -473,9 +461,6 @@ INSTANTIATE_TEST_SUITE_P(
                         8, std::errc::invalid_argument},
         ReadFailureCase{"negative_offset_and_zero_size", "hello.txt", -1, 0,
                         std::errc::invalid_argument},
-        // ...and that the escape check runs before even that.
-        ReadFailureCase{"escape_beats_negative_offset", "..", -1, 8,
-                        std::errc::no_such_file_or_directory},
         // Reading a directory fails on both, but as EISDIR on Linux and
         // ERROR_ACCESS_DENIED on Windows, which are different conditions.
         ReadFailureCase{"directory", "sub", 0, 8, std::nullopt},
@@ -594,8 +579,8 @@ TEST_F(RealDirectoryTree, OpenFailsAsReadDoes) {
   EXPECT_EQ(makebelieve::DirectoryTreeUtil::open(tree(), "missing/nested.txt")
                 .error(),
             std::errc::no_such_file_or_directory);
-  EXPECT_EQ(makebelieve::DirectoryTreeUtil::open(tree(), "..").error(),
-            std::errc::no_such_file_or_directory);
+  EXPECT_THROW((void)makebelieve::DirectoryTreeUtil::open(tree(), ".."),
+               std::invalid_argument);
   // A directory can be listed but cannot be opened as a file.
   const std::expected<std::shared_ptr<const makebelieve::OpenedFile>,
                       std::error_code>
@@ -639,7 +624,7 @@ class ChangeLog {
   }
 
   // Waits (bounded) until a diff names @a path itself, in any of its sets.
-  [[nodiscard]] bool wait_for_entry(const std::filesystem::path& path) {
+  [[nodiscard]] bool wait_for_entry(Path path) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
       return diff.everything_dirty || diff.changed_paths.contains(path) ||
              diff.changed_listings.contains(path) ||
@@ -648,22 +633,21 @@ class ChangeLog {
   }
 
   // Waits (bounded) until a diff names @a path as a file written.
-  [[nodiscard]] bool wait_for_write(const std::filesystem::path& path) {
+  [[nodiscard]] bool wait_for_write(Path path) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
       return diff.everything_dirty || diff.changed_paths.contains(path);
     });
   }
 
   // Waits (bounded) until a diff names @a path as having come or gone.
-  [[nodiscard]] bool wait_for_subtree(const std::filesystem::path& path) {
+  [[nodiscard]] bool wait_for_subtree(Path path) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
       return diff.everything_dirty || diff.changed_subtrees.contains(path);
     });
   }
 
   // Waits (bounded) until a diff names @a directory's entries as changed.
-  [[nodiscard]] bool wait_for_child_list(
-      const std::filesystem::path& directory) {
+  [[nodiscard]] bool wait_for_child_list(Path directory) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
       return diff.everything_dirty || diff.changed_listings.contains(directory);
     });
@@ -685,9 +669,8 @@ TEST_F(RealDirectoryTree, ReportsChangesInSubdirectories) {
   const makebelieve::Subscription subscription =
       tree().subscribe_to_changes(log.callback());
   write_file(root() / "sub" / "deeper" / "new.txt", "new");
-  EXPECT_TRUE(
-      log.wait_for_entry(std::filesystem::path("sub") / "deeper" / "new.txt"));
-  EXPECT_TRUE(log.wait_for_child_list(std::filesystem::path("sub") / "deeper"));
+  EXPECT_TRUE(log.wait_for_entry("sub/deeper/new.txt"));
+  EXPECT_TRUE(log.wait_for_child_list("sub/deeper"));
 }
 
 TEST_F(RealDirectoryTree, ReportsAddedAndRemovedFilesInTheirParentsChildList) {
@@ -699,8 +682,7 @@ TEST_F(RealDirectoryTree, ReportsAddedAndRemovedFilesInTheirParentsChildList) {
   EXPECT_TRUE(log.wait_for_child_list(""));
 
   std::filesystem::remove(root() / "sub" / "nested.txt");
-  EXPECT_TRUE(
-      log.wait_for_subtree(std::filesystem::path("sub") / "nested.txt"));
+  EXPECT_TRUE(log.wait_for_subtree("sub/nested.txt"));
   EXPECT_TRUE(log.wait_for_child_list("sub"));
 }
 
@@ -712,24 +694,23 @@ TEST_F(RealDirectoryTree, ReportsAFileWhoseModificationTimeAloneChanged) {
   const std::filesystem::path file = root() / "sub" / "nested.txt";
   std::filesystem::last_write_time(
       file, std::filesystem::last_write_time(file) + std::chrono::hours(1));
-  EXPECT_TRUE(log.wait_for_write(std::filesystem::path("sub") / "nested.txt"));
+  EXPECT_TRUE(log.wait_for_write("sub/nested.txt"));
 }
 
 TEST_F(RealDirectoryTree, ReportsAFileCreatedAndDeleted) {
   ChangeLog log;
   const makebelieve::Subscription subscription =
       tree().subscribe_to_changes(log.callback());
-  const std::filesystem::path relative =
-      std::filesystem::path("sub") / "deeper" / "brief.txt";
-  write_file(root() / relative, "brief");
+  const Path relative = "sub/deeper/brief.txt";
+  write_file(root() / relative.native(), "brief");
   EXPECT_TRUE(log.wait_for_subtree(relative));
 
   ChangeLog after;
   const makebelieve::Subscription second =
       tree().subscribe_to_changes(after.callback());
-  std::filesystem::remove(root() / relative);
+  std::filesystem::remove(root() / relative.native());
   EXPECT_TRUE(after.wait_for_subtree(relative));
-  EXPECT_TRUE(after.wait_for_child_list(relative.parent_path()));
+  EXPECT_TRUE(after.wait_for_child_list(relative.parent()));
 }
 
 // A directory's value is its entries, so its own modification time moving is
@@ -759,7 +740,7 @@ TEST_F(RealDirectoryTree, ReportsADirectoryAnEntryIsAddedToAsEntriesChanged) {
   const makebelieve::Subscription subscription =
       tree().subscribe_to_changes(log.callback());
   write_file(root() / "sub" / "added.txt", "added");
-  ASSERT_TRUE(log.wait_for_entry(std::filesystem::path("sub") / "added.txt"));
+  ASSERT_TRUE(log.wait_for_entry("sub/added.txt"));
   EXPECT_TRUE(log.wait_for_child_list("sub"));
   EXPECT_FALSE(log.has([](const makebelieve::DirectoryTreeDiff& diff) {
     return diff.changed_paths.contains("sub") ||
@@ -782,13 +763,12 @@ TEST_F(RealDirectoryTree, ReportsADirectoryMovedInAsASubtree) {
       tree().subscribe_to_changes(log.callback());
   // A rename only stays within one volume, which the temp directory is.
   std::filesystem::rename(outside, root() / "sub" / "arrived");
-  const std::filesystem::path arrived =
-      std::filesystem::path("sub") / "arrived";
+  const Path arrived = "sub/arrived";
   EXPECT_TRUE(log.wait_for_subtree(arrived));
   EXPECT_TRUE(log.wait_for_child_list("sub"));
 
   // And what lands in it afterwards is seen as usual: it is watched.
-  write_file(root() / arrived / "inner" / "later.txt", "later");
+  write_file(root() / arrived.native() / "inner" / "later.txt", "later");
   EXPECT_TRUE(log.wait_for_entry(arrived / "inner" / "later.txt"));
 
   std::error_code ignored;

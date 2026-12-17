@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "path.hpp"
+
 #include <chrono>
 #include <compare>
 #include <concepts>
@@ -58,6 +60,7 @@ class TraceText {
   }
 
   static void append(std::string& out, const std::filesystem::path& value);
+  static void append(std::string& out, Path value);
   static void append(std::string& out, std::int64_t value);
 
   template <typename Value>
@@ -192,13 +195,13 @@ class Tracer {
   /// @link end. Spans on one lane must not overlap.
   void begin(TraceLane lane,
              std::string_view category,
-             const std::filesystem::path& name,
+             Path name,
              const TraceArgs& args = {}) noexcept;
 
   /// Ends the span @link begin started on @a lane.
   void end(TraceLane lane,
            std::string_view category,
-           const std::filesystem::path& name,
+           Path name,
            const TraceArgs& args = {}) noexcept;
 
   /// Records the start of a flow, drawn as an arrow out of the span @a lane
@@ -380,16 +383,14 @@ class TraceAsyncScope {
   Tracer* m_tracer = nullptr;
   TraceLanePool* m_pool = nullptr;
   TraceLane m_lane{};
-  std::filesystem::path m_name;
+  Path m_name;
 
  public:
   /// Starts a span named @a name on a lane borrowed from @a pool in
   /// @a process, without changing the current thread's tracing lane.
   /// @pre Called at most once. A tracer is installed, and it and @a pool
   /// outlive this scope.
-  void open(TraceLanePool& pool,
-            const TraceProcess& process,
-            const std::filesystem::path& name) {
+  void open(TraceLanePool& pool, const TraceProcess& process, Path name) {
     m_name = name;
     m_pool = &pool;
     m_tracer = g_tracer;

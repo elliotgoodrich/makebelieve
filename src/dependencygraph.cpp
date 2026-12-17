@@ -23,19 +23,8 @@ namespace makebelieve {
 namespace {
 
 // @a path as printed, with the root of the source - the empty path - as `.`.
-std::string display(const std::filesystem::path& path) {
-  return path.empty() ? "." : FileSystemUtil::path_to_utf8(path);
-}
-
-// The path recorded for what @a text names: normalized, without a trailing
-// separator, and with `.` as the empty path of the source's root.
-std::filesystem::path recorded_path(std::string_view text) {
-  std::filesystem::path path =
-      FileSystemUtil::path_from_utf8(text).lexically_normal();
-  if (!path.has_filename()) {
-    path = path.parent_path();
-  }
-  return path == "." ? std::filesystem::path() : path;
+std::string display(Path path) {
+  return path.empty() ? "." : std::format("{}", path);
 }
 
 // What to say after a path about how it was seen, if it is not simply a file.
@@ -82,8 +71,7 @@ constexpr TreeLines k_ascii_lines{
 
 DependencyGraph::DependencyGraph(std::span<const BuildCache::Record> records) {
   for (const BuildCache::Record& record : records) {
-    const std::size_t output =
-        intern(std::filesystem::path("@") / record.command.output);
+    const std::size_t output = intern(Path("@") / record.command.output);
     m_nodes[output].built = true;
     for (const BuildCache::Input& input : record.inputs) {
       const std::size_t node = intern(input.path);
@@ -100,7 +88,7 @@ DependencyGraph::DependencyGraph(std::span<const BuildCache::Record> records) {
   }
 }
 
-std::size_t DependencyGraph::intern(const std::filesystem::path& name) {
+std::size_t DependencyGraph::intern(Path name) {
   const auto [it, added] =
       m_by_key.try_emplace(FileSystemUtil::path_key(name), m_nodes.size());
   if (added) {
@@ -130,20 +118,21 @@ std::expected<std::string, std::string> DependencyGraph::print(
     const Options& options) const {
   std::vector<std::size_t> roots;
   for (const std::string& path : paths) {
-    const std::filesystem::path name = recorded_path(path);
-    const auto it = m_by_key.find(FileSystemUtil::path_key(name));
+    const std::optional<Path> name = Path::parse(path);
+    const auto it =
+        name ? m_by_key.find(FileSystemUtil::path_key(*name)) : m_by_key.end();
     if (options.invert) {
       if (it == m_by_key.end()) {
         return std::unexpected(std::format(
             "nothing built so far depends on [{}]; outputs are named `@/path` "
             "and sources by their path from the manifest's directory",
-            display(name)));
+            name ? display(*name) : path));
       }
     } else if (it == m_by_key.end() || !m_nodes[it->second].built) {
       return std::unexpected(std::format(
           "[{}] is not an output that has been built, and what an output "
           "depends on is only known once it has; outputs are named `@/path`",
-          display(name)));
+          name ? display(*name) : path));
     }
     roots.push_back(it->second);
   }

@@ -189,6 +189,10 @@ void TraceText::append(std::string& out, std::int64_t value) {
   append_number(out, value);
 }
 
+void TraceText::append(std::string& out, Path value) {
+  out += value.empty() ? "/" : std::format("{}", value);
+}
+
 void TraceText::append(std::string& out, const std::filesystem::path& value) {
   if (value.empty()) {
     out += '/';
@@ -309,7 +313,7 @@ TraceLane Tracer::lane(std::uint32_t process, std::string_view name) noexcept {
 
 void Tracer::begin(TraceLane lane,
                    std::string_view category,
-                   const std::filesystem::path& name,
+                   Path name,
                    const TraceArgs& args) noexcept {
   try {
     std::string& event = scratch();
@@ -322,7 +326,7 @@ void Tracer::begin(TraceLane lane,
 
 void Tracer::end(TraceLane lane,
                  std::string_view category,
-                 const std::filesystem::path& name,
+                 Path name,
                  const TraceArgs& args) noexcept {
   try {
     std::string& event = scratch();
