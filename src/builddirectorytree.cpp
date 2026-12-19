@@ -930,6 +930,10 @@ class BuildDirectoryTree::Impl {
   // Every declared `status` output, kept in step with m_commands.
   std::vector<Path> m_status_outputs;
 
+  // Every declared directory output, kept in step with m_commands, as every
+  // lookup asks whether it lies in one.
+  boost::unordered_flat_set<Path> m_directory_outputs;
+
   // Whether what a `status` output shows may have changed since the `status`
   // outputs were last written.
   bool m_status_behind = false;
@@ -950,32 +954,14 @@ class BuildDirectoryTree::Impl {
   // or empty if it was accepted.
   std::string m_manifest_problems;
 
-  // Each directory looks beneath which wait for an output, as hold_lookups()
-  // made them. Guarded by m_holds_mutex, which is its own concern and never
-  // held with another lock.
-  struct Hold {
-    Path directory;
-    Path output;
-
-    // Whether a look at the directory itself waits too, as it may not be
-    // there until the output is.
-    bool itself = false;
-  };
-  std::mutex m_holds_mutex;
-  std::list<Hold> m_holds;
-
   // The text of each generated manifest whose rules are in use, which a later
   // load falls back on if what it is built as next cannot be. Touched only
   // with the gate held.
   std::unordered_map<Path, std::string> m_generated_texts;
 
-  // The hold each import of a generated manifest puts on lookups in its
-  // directory of outputs, by that directory and the manifest. Touched only
-  // with the gate held.
-  std::map<std::pair<Path, Path>, Subscription> m_generated_holds;
-
-  // Every output imported as a manifest. Guarded by m_mutex.
-  std::unordered_set<Path> m_generated_outputs;
+  // Every output imported as a manifest, mapped to the directories of outputs
+  // it fills, which looks at and in wait for it. Guarded by m_mutex.
+  std::map<Path, std::set<Path>> m_generated;
 
   // One file of a directory output as its last build left it: when the
   // command last wrote it, and its size, as it was in the directory the
@@ -1013,10 +999,6 @@ class BuildDirectoryTree::Impl {
   // its next build compares against in place of what is served, and drops
   // once that is published. Guarded by m_mutex.
   std::unordered_map<Path, Snapshot> m_baselines;
-
-  // The hold each directory output puts on looks inside it, so nothing is
-  // seen there until it is built. Touched only with the gate held.
-  std::unordered_map<Path, Subscription> m_directory_holds;
 
   // Whether the manifest is to be reloaded once the work under way with the
   // gate held is done: a generated manifest was built during it, on the same
@@ -1166,9 +1148,13 @@ class BuildDirectoryTree::Impl {
     }
     // A held lookup may become a hit. A build also depends on its misses.
     {
-      const std::lock_guard lock(m_holds_mutex);
-      if (std::ranges::any_of(m_holds, [prefix](const Hold& hold) {
-            return prefix.is_within(hold.directory);
+      const std::lock_guard lock(m_mutex);
+      if (directory_output_of(prefix).has_value() ||
+          std::ranges::any_of(m_generated, [&prefix](const auto& generated) {
+            return std::ranges::any_of(generated.second,
+                                       [&prefix](const Path& directory) {
+                                         return prefix.is_within(directory);
+                                       });
           })) {
         return true;
       }
@@ -1176,9 +1162,8 @@ class BuildDirectoryTree::Impl {
     return m_coordinator->resolve(context.requester_pid).has_value();
   }
 
-  // status_sync() once the holds @a path lies beneath let a look through, as
-  // BuildDirectoryTreeTestUtil::hold_lookups() describes - at once for nobody's
-  // look.
+  // status_sync() once every output that holds a look at @a path, as
+  // held_outputs() gives them, is up to date - at once for nobody's look.
   [[nodiscard]] StatusSender status(const Path& path,
                                     const OpenContext& context) {
     std::vector<Path> outputs;
@@ -1402,26 +1387,6 @@ class BuildDirectoryTree::Impl {
         co_return error;
       }
     }
-  }
-
-  // Makes looks beneath @a directory wait for @a output, as
-  // BuildDirectoryTreeTestUtil::hold_lookups() describes - and, if
-  // @a itself, a look at @a directory too.
-  [[nodiscard]] Subscription hold_lookups(Path directory,
-                                          Path output,
-                                          bool itself = false) {
-    std::list<Hold>::iterator ours;
-    {
-      const std::lock_guard lock(m_holds_mutex);
-      ours =
-          m_holds.insert(m_holds.end(), Hold{.directory = std::move(directory),
-                                             .output = std::move(output),
-                                             .itself = itself});
-    }
-    return Subscription([this, ours] {
-      const std::lock_guard lock(m_holds_mutex);
-      m_holds.erase(ours);
-    });
   }
 
   exec::task<std::expected<std::shared_ptr<const OpenedFile>, std::error_code>>
@@ -1907,32 +1872,32 @@ class BuildDirectoryTree::Impl {
     co_return BuildOutput{.inputs = {as_input(source)}};
   }
 
-  // The outputs of the holds that a look at @a path - or, if @a listing, a
-  // listing of it - lies beneath, outermost first, leaving out each that is
-  // up to date, and so nothing to wait for.
+  // The outputs that hold a look at @a path - or, if @a listing, a listing of
+  // it - as what is there is not known until they are built: a directory
+  // output, for what is in it, and a generated manifest, for the directory of
+  // outputs it fills and what is in that. Outermost first, leaving out each
+  // that is up to date, and so nothing to wait for.
   [[nodiscard]] std::vector<Path> held_outputs(const Path& path, bool listing) {
     std::vector<std::pair<std::size_t, Path>> held;
-    {
-      const std::lock_guard lock(m_holds_mutex);
-      if (m_holds.empty()) {
-        return {};
+    const auto hold = [&](const Path& directory, const Path& output) {
+      if (awaits_build(output) && !passed_over_locked(output)) {
+        held.emplace_back(directory.depth(), output);
       }
-      for (const Hold& hold : m_holds) {
-        if (DirectoryTreeUtil::is_within(path, hold.directory) ||
-            ((listing || hold.itself) && path == hold.directory)) {
-          held.emplace_back(hold.directory.depth(), hold.output);
+    };
+    const std::lock_guard lock(m_mutex);
+    for (const auto& [output, directories] : m_generated) {
+      for (const Path& directory : directories) {
+        if (path.is_within(directory)) {
+          hold(directory, output);
         }
       }
     }
-    std::ranges::stable_sort(held, {}, &decltype(held)::value_type::first);
-    std::vector<Path> outputs;
-    const std::lock_guard lock(m_mutex);
-    for (auto& [depth, output] : held) {
-      if (awaits_build(output) && !passed_over_locked(output)) {
-        outputs.push_back(output);
-      }
+    if (const std::optional<Path> output =
+            directory_output_of(listing ? path : path.parent())) {
+      hold(*output, *output);
     }
-    return outputs;
+    std::ranges::stable_sort(held, {}, &decltype(held)::value_type::first);
+    return held | std::views::values | std::ranges::to<std::vector>();
   }
 
   // Whether an open of @a output would wait, or fail, rather than serve what
@@ -1979,8 +1944,8 @@ class BuildDirectoryTree::Impl {
   // not being built again: its last good rules stand in for it, so a lookup
   // waits for nothing. @pre m_mutex is held.
   [[nodiscard]] bool passed_over_locked(const Path& output) const {
-    return m_generated_outputs.contains(output) &&
-           m_failures.contains(output) && !m_active_builds.contains(output);
+    return m_generated.contains(output) && m_failures.contains(output) &&
+           !m_active_builds.contains(output);
   }
 
   // Whether every declared output but a report is treated as opened: with
@@ -1999,7 +1964,7 @@ class BuildDirectoryTree::Impl {
   // for m_unread_timeout.
   // @pre m_mutex is held.
   [[nodiscard]] bool rebuilds_unasked(const Path& output) const {
-    if (m_generated_outputs.contains(output)) {
+    if (m_generated.contains(output)) {
       return true;
     }
     return m_mode != BuildMode::requested && m_mode != BuildMode::once &&
@@ -2037,16 +2002,25 @@ class BuildDirectoryTree::Impl {
   // whose readers read it still: rebuilt unasked, and not left unread.
   [[nodiscard]] bool read_inside_directory_output(const Path& path) {
     const std::lock_guard lock(m_mutex);
-    for (Path parent = path.parent(); !parent.empty();
-         parent = parent.parent()) {
-      if (const auto command = m_commands.find(parent);
-          command != m_commands.end() && command->second.directory_output) {
-        m_materialized.insert(parent);
-        m_unread_since.erase(parent);
-        return true;
-      }
+    const std::optional<Path> output = directory_output_of(path.parent());
+    if (output.has_value()) {
+      m_materialized.insert(*output);
+      m_unread_since.erase(*output);
     }
-    return false;
+    return output.has_value();
+  }
+
+  // The directory output @a path is or lies within, if there is one. There is
+  // at most one, as a rule claiming a path inside another's is a conflict.
+  // @pre m_mutex is held.
+  [[nodiscard]] std::optional<Path> directory_output_of(Path path) const {
+    if (m_directory_outputs.empty()) {
+      return std::nullopt;
+    }
+    while (!path.empty() && !m_directory_outputs.contains(path)) {
+      path = path.parent();
+    }
+    return path.empty() ? std::nullopt : std::optional(std::move(path));
   }
 
   // Whether more than one rule claims @a output.
@@ -3267,11 +3241,10 @@ class BuildDirectoryTree::Impl {
   // Whether a generated manifest not in @a imported can now be read, adding
   // each such one to it.
   bool restored_generated(std::unordered_set<Path>& imported) {
-    std::unordered_set<Path> outputs;
-    {
+    const std::vector<Path> outputs = [this] {
       const std::lock_guard lock(m_mutex);
-      outputs = m_generated_outputs;
-    }
+      return m_generated | std::views::keys | std::ranges::to<std::vector>();
+    }();
     bool any = false;
     for (const Path& output : outputs) {
       if (!imported.contains(output) && read_generated(output).has_value()) {
@@ -3421,35 +3394,21 @@ class BuildDirectoryTree::Impl {
       return;
     }
     // Before the outputs they declare appear, so nothing looks at those
-    // before a hold is in place.
-    hold_generated(generated);
+    // without waiting for the manifest that does. Each is always rebuilt as
+    // soon as anything it reads changes, so its rules follow.
+    {
+      std::map<Path, std::set<Path>> imported;
+      for (const LoadedManifest::Generated& one : generated) {
+        imported[one.output].insert(one.prefix);
+      }
+      const std::lock_guard lock(m_mutex);
+      for (const auto& [output, directories] : imported) {
+        m_materialized.insert(output);
+      }
+      m_generated = std::move(imported);
+    }
     m_generated_texts = std::move(texts);
     set_rules(std::move(*rules));
-  }
-
-  // Makes lookups of, and in, each directory of outputs in @a generated wait
-  // for the manifest that fills it, and only those: and has each such manifest
-  // rebuilt as soon as anything it reads changes, so its rules follow.
-  // @pre The gate is held.
-  void hold_generated(const std::vector<LoadedManifest::Generated>& generated) {
-    std::map<std::pair<Path, Path>, Subscription> holds;
-    std::unordered_set<Path> outputs;
-    for (const LoadedManifest::Generated& one : generated) {
-      outputs.insert(one.output);
-      std::pair key(one.prefix, one.output);
-      if (holds.contains(key)) {
-        continue;
-      }
-      if (auto kept = m_generated_holds.extract(key); !kept.empty()) {
-        holds.insert(std::move(kept));
-      } else {
-        holds.emplace(key, hold_lookups(one.prefix, one.output, true));
-      }
-    }
-    m_generated_holds = std::move(holds);
-    const std::lock_guard lock(m_mutex);
-    m_materialized.insert(outputs.begin(), outputs.end());
-    m_generated_outputs = std::move(outputs);
   }
 
   // The text of the generated manifest @a output, if it is up to date and its
@@ -3480,7 +3439,7 @@ class BuildDirectoryTree::Impl {
   void reload_after_build(const Path& output) {
     {
       const std::lock_guard lock(m_mutex);
-      if (!m_generated_outputs.contains(output)) {
+      if (!m_generated.contains(output)) {
         return;
       }
     }
@@ -3569,23 +3528,6 @@ class BuildDirectoryTree::Impl {
     // about: removed, and added again as what they are now.
     std::vector<Path> reshaped;
 
-    // Before the directory outputs they hold appear, so nothing looks inside
-    // one before its hold is in place; and each of those that went is let go
-    // once it has.
-    std::unordered_map<Path, Subscription> released;
-    for (const auto& [output, command] : commands) {
-      if (command.directory_output && !m_directory_holds.contains(output)) {
-        m_directory_holds.emplace(output, hold_lookups(output, output));
-      }
-    }
-    for (auto it = m_directory_holds.begin(); it != m_directory_holds.end();) {
-      const auto command = commands.find(it->first);
-      if (command == commands.end() || !command->second.directory_output) {
-        released.insert(m_directory_holds.extract(it++));
-      } else {
-        ++it;
-      }
-    }
     {
       const LayoutLock layout(m_layout_mutex, this);
       {
@@ -3678,9 +3620,13 @@ class BuildDirectoryTree::Impl {
         m_commands = commands;
         m_conflicts = std::move(expansion.conflicts);
         m_status_outputs.clear();
+        m_directory_outputs.clear();
         for (const auto& [output, command] : m_commands) {
           if (command.action == Manifest::Action::Status) {
             m_status_outputs.push_back(output);
+          }
+          if (command.directory_output) {
+            m_directory_outputs.insert(output);
           }
         }
         if (!now_status.empty()) {
@@ -4017,13 +3963,6 @@ std::expected<std::vector<TreeEntry>, std::error_code>
 BuildDirectoryTree::ls_sync(const Path& path,
                             const OpenContext& context) const {
   return m_impl->ls_sync(path, context);
-}
-
-Subscription BuildDirectoryTreeTestUtil::hold_lookups(
-    const BuildDirectoryTree& tree,
-    Path directory,
-    Path output) {
-  return tree.m_impl->hold_lookups(std::move(directory), std::move(output));
 }
 
 void BuildDirectoryTree::start() const {

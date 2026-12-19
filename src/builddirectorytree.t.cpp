@@ -620,41 +620,49 @@ TEST_F(BuildDirectoryTreeTest, DestructionStopsBuildsUnderWay) {
 // builds.
 const OpenContext k_somebody{.requester_pid = 99};
 
-TEST_F(BuildDirectoryTreeTest, MountMissIsRetainedOnlyWhenAHoldCanProvideIt) {
+// A generated manifest, whose directory of outputs holds every look there until
+// it is built.
+constexpr std::string_view k_holding =
+    "@/gen.txt = run gen %out\n@/sub/ = import @/gen.txt\n";
+
+// What it builds: the one rule of `@/sub/a.txt`.
+constexpr std::string_view k_held_rule = "@/a.txt = run a %out\n";
+
+TEST_F(BuildDirectoryTreeTest, MountMissIsRetainedOnlyWhenABuildCanProvideIt) {
   write_manifest("@/gen.txt = run gen %out\n@/sub/a.txt = run a %out\n");
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner());
-  const Path parent = "sub";
   const PathString name =
       FileSystemUtil::path_from_utf8("unseen-from-mount-" +
                                      std::to_string(Path::component_count()))
           .native();
-  const PathString full = parent.native(name);
-  ASSERT_FALSE(Path::find(full));
-  EXPECT_FALSE(tree.lookup(parent, name, k_somebody));
-  EXPECT_FALSE(tree.lookup({}, full, k_somebody));
-  EXPECT_FALSE(Path::find(full));
+  for (const Path parent : {"sub", "out"}) {
+    const PathString full = parent.native(name);
+    ASSERT_FALSE(Path::find(full));
+    EXPECT_FALSE(tree.lookup(parent, name, k_somebody));
+    EXPECT_FALSE(tree.lookup({}, full, k_somebody));
+    EXPECT_FALSE(Path::find(full));
+  }
 
-  const Subscription hold =
-      BuildDirectoryTreeTestUtil::hold_lookups(tree, parent, "gen.txt");
-  const std::optional<Path> held = tree.lookup({}, full, k_somebody);
-  ASSERT_TRUE(held);
-  EXPECT_EQ(*held, parent / name);
-  EXPECT_EQ(tree.lookup(parent, name, k_somebody), held);
+  // In a generated manifest's directory of outputs, and in a directory output.
+  write_manifest(std::string(k_holding) + "@/out/** = run tsc %out\n");
+  for (const Path parent : {"sub", "out"}) {
+    const std::optional<Path> held =
+        tree.lookup({}, parent.native(name), k_somebody);
+    ASSERT_TRUE(held);
+    EXPECT_EQ(*held, parent / name);
+    EXPECT_EQ(tree.lookup(parent, name, k_somebody), held);
+  }
 }
 
-// A look beneath a held directory - and its listing - waits for the hold's
-// output, building it once for all of them, then answers with what is there;
-// the directory itself, anywhere else, and nobody's look, do not.
+// A look in a generated manifest's directory of outputs - or at it - waits for
+// the manifest, building it once for all of them, then answers with what is
+// there; one anywhere else, and nobody's look, do not.
 TEST_F(BuildDirectoryTreeTest, HeldLooksWaitForTheOutputToBeBuilt) {
-  write_manifest("@/gen.txt = run gen %out\n@/sub/a.txt = run a %out\n");
+  write_manifest(k_holding);
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner());
-  const Subscription hold =
-      BuildDirectoryTreeTestUtil::hold_lookups(tree, "sub/", "gen.txt");
 
-  EXPECT_TRUE(
-      TestSupportUtil::completes_at_once(tree.status("sub", k_somebody)));
   EXPECT_TRUE(
       TestSupportUtil::completes_at_once(tree.status("gen.txt", k_somebody)));
   EXPECT_TRUE(TestSupportUtil::completes_at_once(tree.ls("", k_somebody)));
@@ -666,81 +674,97 @@ TEST_F(BuildDirectoryTreeTest, HeldLooksWaitForTheOutputToBeBuilt) {
     return TestSupportUtil::await_look(tree.status("sub/a.txt", k_somebody));
   });
   ASSERT_TRUE(builds.wait_for_runs(1));
+  auto directory = std::async(std::launch::async, [&] {
+    return TestSupportUtil::await_look(tree.status("sub", k_somebody));
+  });
   auto listed = std::async(std::launch::async, [&] {
     return TestSupportUtil::await_look(tree.ls("sub", k_somebody));
   });
   EXPECT_EQ(looked.wait_for(std::chrono::milliseconds(50)),
             std::future_status::timeout);
+  EXPECT_EQ(directory.wait_for(std::chrono::milliseconds(0)),
+            std::future_status::timeout);
   EXPECT_EQ(listed.wait_for(std::chrono::milliseconds(0)),
             std::future_status::timeout);
-  builds.complete(built("generated"));
+  builds.complete(built(std::string(k_held_rule)));
 
   const auto status = looked.get();
   ASSERT_TRUE(status.has_value());
   ASSERT_TRUE(status->has_value());
   EXPECT_TRUE(std::holds_alternative<FileInfo>(**status));
+  const auto there = directory.get();
+  ASSERT_TRUE(there.has_value());
+  ASSERT_TRUE(there->has_value());
+  EXPECT_TRUE(std::holds_alternative<DirectoryInfo>(**there));
   const auto listing = listed.get();
   ASSERT_TRUE(listing.has_value());
   ASSERT_TRUE(listing->has_value());
   ASSERT_EQ((*listing)->size(), 1U);
   EXPECT_EQ((**listing)[0].path, "sub/a.txt");
   EXPECT_EQ(builds.runs(), 1);
-  EXPECT_EQ(read_output(tree, "gen.txt"), "generated");
+  EXPECT_EQ(read_output(tree, "gen.txt"), k_held_rule);
   // Up to date, so nothing to wait for.
   EXPECT_TRUE(
       TestSupportUtil::completes_at_once(tree.status("sub/a.txt", k_somebody)));
   EXPECT_TRUE(TestSupportUtil::completes_at_once(tree.ls("sub", k_somebody)));
 }
 
-// A held look fails as its output's build did.
+// A look in a directory output waits for it, and fails as its build does; one
+// at the directory itself, which is there already, does not wait.
 TEST_F(BuildDirectoryTreeTest, HeldLooksFailAsTheOutputsBuildDoes) {
-  write_manifest("@/gen.txt = run gen %out\n@/sub/a.txt = run a %out\n");
+  write_manifest("@/out/** = run tsc %out\n");
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner());
-  const Subscription hold =
-      BuildDirectoryTreeTestUtil::hold_lookups(tree, "sub", "gen.txt");
+  EXPECT_TRUE(
+      TestSupportUtil::completes_at_once(tree.status("out", k_somebody)));
+  EXPECT_EQ(builds.runs(), 0);
 
   auto looked = std::async(std::launch::async, [&] {
-    return TestSupportUtil::await_look(tree.status("sub/a.txt", k_somebody));
+    return TestSupportUtil::await_look(tree.status("out/a.txt", k_somebody));
   });
   ASSERT_TRUE(builds.wait_for_runs(1));
+  auto listed = std::async(std::launch::async, [&] {
+    return TestSupportUtil::await_look(tree.ls("out", k_somebody));
+  });
+  EXPECT_EQ(listed.wait_for(std::chrono::milliseconds(50)),
+            std::future_status::timeout);
   builds.complete(std::unexpected(
       BuildFailure(std::make_error_code(std::errc::permission_denied))));
   const auto result = looked.get();
   ASSERT_TRUE(result.has_value());
   ASSERT_FALSE(result->has_value());
   EXPECT_EQ(result->error(), std::errc::permission_denied);
+  const auto listing = listed.get();
+  ASSERT_TRUE(listing.has_value());
+  ASSERT_FALSE(listing->has_value());
+  EXPECT_EQ(listing->error(), std::errc::permission_denied);
 }
 
-// An open beneath a held directory waits for the hold's output first, then
-// builds its own.
-TEST_F(BuildDirectoryTreeTest, OpensBeneathAHoldWaitForItsOutput) {
-  write_manifest("@/gen.txt = run gen %out\n@/sub/a.txt = run a %out\n");
+// An open in a generated manifest's directory of outputs waits for the
+// manifest first, then builds its own output.
+TEST_F(BuildDirectoryTreeTest, HeldOpensWaitForTheOutputThenBuildTheirOwn) {
+  write_manifest(k_holding);
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner());
-  const Subscription hold =
-      BuildDirectoryTreeTestUtil::hold_lookups(tree, "sub", "gen.txt");
 
   auto reader = std::async(std::launch::async,
                            [&] { return read_output(tree, "sub/a.txt"); });
   ASSERT_TRUE(builds.wait_for_runs(1));
   EXPECT_EQ(builds.runs(), 1);
-  builds.complete(built("generated"));
+  builds.complete(built(std::string(k_held_rule)));
   ASSERT_TRUE(builds.wait_for_runs(2));
   builds.complete(built("a"));
   EXPECT_EQ(reader.get(), "a");
-  EXPECT_EQ(read_output(tree, "gen.txt"), "generated");
+  EXPECT_EQ(read_output(tree, "gen.txt"), k_held_rule);
 }
 
 // A held look stopped while it waits completes at once - stopped, or with
 // `operation_canceled` as the coordinator has a stopped wait do - leaving the
 // build to the tree.
 TEST_F(BuildDirectoryTreeTest, AHeldLookCanBeStopped) {
-  write_manifest("@/gen.txt = run gen %out\n@/sub/a.txt = run a %out\n");
+  write_manifest(k_holding);
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner());
-  const Subscription hold =
-      BuildDirectoryTreeTestUtil::hold_lookups(tree, "sub", "gen.txt");
 
   stdexec::inplace_stop_source stop;
   auto listed = std::async(std::launch::async, [&] {
@@ -758,16 +782,20 @@ TEST_F(BuildDirectoryTreeTest, AHeldLookCanBeStopped) {
   }
 }
 
-// Once a hold is let go, nothing beneath it waits.
-TEST_F(BuildDirectoryTreeTest, LettingGoOfAHoldLetsLooksThrough) {
-  write_manifest("@/gen.txt = run gen %out\n@/sub/a.txt = run a %out\n");
+// Once the rule or import that held them goes, looks wait for nothing.
+TEST_F(BuildDirectoryTreeTest, RemovingWhatHeldThemLetsLooksThrough) {
+  write_manifest(std::string(k_holding) + "@/out/** = run tsc %out\n");
   const DeferredRunner builds;
   const BuildDirectoryTree tree(source, builds.runner());
-  static_cast<void>(
-      BuildDirectoryTreeTestUtil::hold_lookups(tree, "sub", "gen.txt"));
-  EXPECT_TRUE(
-      TestSupportUtil::completes_at_once(tree.status("sub/a.txt", k_somebody)));
-  EXPECT_TRUE(TestSupportUtil::completes_at_once(tree.ls("sub", k_somebody)));
+  write_manifest(
+      "@/gen.txt = run gen %out\n@/sub/a.txt = run a %out\n"
+      "@/out/a.txt = run a %out\n");
+  for (const Path directory : {"sub", "out"}) {
+    EXPECT_TRUE(TestSupportUtil::completes_at_once(
+        tree.status(directory / "a.txt", k_somebody)));
+    EXPECT_TRUE(
+        TestSupportUtil::completes_at_once(tree.ls(directory, k_somebody)));
+  }
   EXPECT_EQ(builds.runs(), 0);
 }
 
