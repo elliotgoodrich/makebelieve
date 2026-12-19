@@ -4,6 +4,8 @@
 #include "buildcache.hpp"
 #include "path.hpp"
 
+#include <boost_unordered.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -11,7 +13,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace makebelieve {
@@ -81,7 +82,7 @@ class DependencyGraph {
   };
 
   std::vector<Node> m_nodes;
-  std::unordered_map<Path, std::size_t> m_by_key;
+  boost::unordered_flat_map<Path, std::size_t> m_by_key;
 
   // The node named @a name, added if it is new.
   std::size_t intern(Path name);

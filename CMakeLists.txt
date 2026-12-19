@@ -96,6 +96,17 @@ FetchContent_MakeAvailable(xxhash)
 add_library(xxhash INTERFACE)
 target_include_directories(xxhash SYSTEM INTERFACE "${xxhash_SOURCE_DIR}")
 
+# Standalone Boost.Unordered provides the flat containers in one header.
+makebelieve_fetch(
+  boost_unordered
+  URL https://codeload.github.com/MikePopoloski/boost_unordered/tar.gz/0c35831302a5730052582de15b31a71c2c52f1e4
+  URL_HASH SHA256=be415a4dd69dfc993dffee4263fbeb95ecbaf6455e410248eb957e99ae5a8a37
+  SOURCE_SUBDIR do-not-configure
+)
+FetchContent_MakeAvailable(boost_unordered)
+add_library(boost_unordered INTERFACE)
+target_include_directories(boost_unordered SYSTEM INTERFACE "${boost_unordered_SOURCE_DIR}")
+
 enable_testing()
 
 option(BUILD_TESTING "Build the tests." ON)

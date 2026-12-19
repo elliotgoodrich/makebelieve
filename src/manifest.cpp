@@ -3,6 +3,8 @@
 
 #include "path.hpp"
 
+#include <boost_unordered.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -20,8 +22,6 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -826,8 +826,8 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
 
   // Where each accepted output, and each directory above one, was declared, so
   // a later rule cannot reuse a path as both a file and a directory.
-  std::unordered_map<Path, std::size_t> files;
-  std::unordered_map<Path, std::size_t> directories;
+  boost::unordered_flat_map<Path, std::size_t> files;
+  boost::unordered_flat_map<Path, std::size_t> directories;
 
   // The rules declared so far, by name without the `!`: those the import
   // gives, then this file's own.
@@ -1682,9 +1682,9 @@ std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
   };
 
   // Every output declared outright, which a copy of an output must name.
-  std::unordered_set<Path> files;
+  boost::unordered_flat_set<Path> files;
   // Of those, each that is a directory, which no copy can take.
-  std::unordered_set<Path> directory_outputs;
+  boost::unordered_flat_set<Path> directory_outputs;
   for (const Rule& rule : rules_in) {
     if (!rule.is_pattern()) {
       files.insert(rule.output);

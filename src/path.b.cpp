@@ -5,6 +5,7 @@
 #include "inmemorydirectorytree.hpp"
 
 #include <benchmark/benchmark.h>
+#include <boost_unordered.hpp>
 #include <stdexec/execution.hpp>
 
 #include <cstddef>
@@ -129,6 +130,32 @@ struct Requests {
   }
 };
 
+// Model the Path-to-index tables in the manifest and dependency graph.
+// Misses use other interned names so neither case measures path parsing.
+void index_lookup(benchmark::State& state) {
+  const Requests requests;
+  boost::unordered_flat_map<Path, std::size_t> by_name;
+  std::vector<Path> probes;
+  probes.reserve(k_files);
+  const bool hit = state.range(0) != 0;
+  for (std::size_t i = 0; i < k_files; ++i) {
+    const Path file = requests.files[i];
+    by_name.emplace(file, i);
+    probes.push_back(hit ? file : file / "missing");
+  }
+  std::size_t index = 0;
+  std::int64_t found = 0;
+  for (auto _ : state) {
+    found += by_name.contains(probes[index]);
+    index = (index + 7919) % k_files;
+  }
+  if (found != (hit ? state.iterations() : 0)) {
+    state.SkipWithError("Incorrect lookup count");
+    return;
+  }
+  state.SetItemsProcessed(state.iterations());
+}
+
 void populate(benchmark::State& state) {
   const Requests requests;
   const auto before = resident();
@@ -204,6 +231,12 @@ BENCHMARK(dependencies)
     ->Iterations(k_outputs)
     ->MeasureProcessCPUTime()
     ->Unit(benchmark::kMicrosecond);
+BENCHMARK(index_lookup)
+    ->ArgName("hit")
+    ->Arg(0)
+    ->Arg(1)
+    ->Iterations(k_files * 64)
+    ->MeasureProcessCPUTime();
 BENCHMARK(populate)->Iterations(k_files)->MeasureProcessCPUTime();
 BENCHMARK(status)->Iterations(k_files * 8)->MeasureProcessCPUTime();
 BENCHMARK(list)->Iterations(k_files)->MeasureProcessCPUTime();

@@ -4,6 +4,7 @@
 #include "directorytreeutil.hpp"
 #include "path.hpp"
 
+#include <boost_unordered.hpp>
 #include <stdexec/execution.hpp>
 
 #include <cassert>
@@ -20,7 +21,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -90,7 +90,7 @@ class InMemoryDirectoryTree::Impl {
     }
   };
 
-  using Entries = std::unordered_map<Path, Node>;
+  using Entries = boost::unordered_flat_map<Path, Node>;
 
   Entries m_entries{{Path{}, Node{.value = Directory{}}}};
 

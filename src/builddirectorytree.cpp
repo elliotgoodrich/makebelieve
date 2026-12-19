@@ -16,6 +16,7 @@
 #include "shellrunner.hpp"
 #include "tracer.hpp"
 
+#include <boost_unordered.hpp>
 #include <exec/static_thread_pool.hpp>
 #include <stdexec/execution.hpp>
 
@@ -799,7 +800,7 @@ class BuildDirectoryTree::Impl {
   // Outputs that need (re)building: every output but a `status` output, which
   // nobody builds, starts stale; a successful build clears it, an input change
   // marks it stale again.
-  std::unordered_set<Path> m_stale;
+  boost::unordered_flat_set<Path> m_stale;
 
   struct ActiveBuild {
     // The command as it was when claimed, even if its rule changes mid-build.
@@ -854,7 +855,7 @@ class BuildDirectoryTree::Impl {
   // report, as soon as it is declared - which an input change rebuilds unasked
   // unless m_mode is BuildMode::requested or BuildMode::once; see
   // rebuilds_unasked().
-  std::unordered_set<Path> m_materialized;
+  boost::unordered_flat_set<Path> m_materialized;
 
   // Which outputs are built unasked, though BuildMode::all acts as
   // BuildMode::predicted until m_started; see builds_everything().
@@ -890,19 +891,19 @@ class BuildDirectoryTree::Impl {
 
   // The inputs each built output last read. Kept so a rebuild can refresh
   // m_dependents when an output's set of inputs changes.
-  std::unordered_map<Path, std::vector<Path>> m_dependencies;
+  boost::unordered_flat_map<Path, std::vector<Path>> m_dependencies;
 
   // The reverse of m_dependencies: each input's FileSystemUtil::path_key
   // mapped to the outputs that read it, and whether each listed it, matched
   // against a change to find what to rebuild. Ordered, so that everything
   // beneath a path is a run starting at it.
-  using Readers = std::unordered_map<Path, bool>;
+  using Readers = boost::unordered_flat_map<Path, bool>;
   PathMap<Readers> m_dependents;
 
   // How many times each output has gone stale through invalidate(), or had
   // its rule removed: a build started at one count describes the output only
   // while the count stands.
-  std::unordered_map<Path, std::uint64_t> m_invalidations;
+  boost::unordered_flat_map<Path, std::uint64_t> m_invalidations;
 
   // The hash of each output's content as served, kept while there is a cache,
   // so a build that reads the output can record what it read.
@@ -946,7 +947,7 @@ class BuildDirectoryTree::Impl {
   // have not changed since that build started, which an open fails as
   // rather than building again. Cleared by invalidate(), which every such
   // change goes through, and with m_failures.
-  std::unordered_set<Path> m_standing_failures;
+  boost::unordered_flat_set<Path> m_standing_failures;
 
   // Every declared `status` output, kept in step with m_commands.
   std::vector<Path> m_status_outputs;
@@ -1513,7 +1514,7 @@ class BuildDirectoryTree::Impl {
           {
             // Callers hold at most m_layout_mutex, which comes first.
             const std::lock_guard lock(m_mutex);
-            std::erase_if(filtered.changed_paths, [&](Path path) {
+            boost::unordered::erase_if(filtered.changed_paths, [&](Path path) {
               const auto it = m_commands.find(path);
               return it != m_commands.end() &&
                      Manifest::is_report(it->second.action);

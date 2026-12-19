@@ -4,6 +4,7 @@
 #include "path.hpp"
 #include "tracer.hpp"
 
+#include <boost_unordered.hpp>
 #include <exec/any_sender_of.hpp>
 #include <stdexec/execution.hpp>
 
@@ -18,7 +19,6 @@
 #include <optional>
 #include <string>
 #include <system_error>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -98,13 +98,13 @@ class DirectoryTreeDiff {
   bool everything_dirty = false;
 
   /// Files whose content changed where they are.
-  std::unordered_set<Path> changed_paths;
+  boost::unordered_flat_set<Path> changed_paths;
 
   /// Directories that are still there but whose entries changed.
-  std::unordered_set<Path> changed_listings;
+  boost::unordered_flat_set<Path> changed_listings;
 
   /// Paths that came or went, along with anything beneath them.
-  std::unordered_set<Path> changed_subtrees;
+  boost::unordered_flat_set<Path> changed_subtrees;
 
   /// Whether this says nothing has changed.
   [[nodiscard]] bool empty() const {
