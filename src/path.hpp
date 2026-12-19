@@ -58,7 +58,10 @@ class Path {
   [[nodiscard]] Path append(Path path) const;
   struct Interner;
   static Interner& interner();
-  friend struct std::hash<Path>;
+
+  friend std::size_t hash_value(Path path) noexcept {
+    return std::hash<const void*>{}(path.m_segment);
+  }
 
  public:
   /// The empty path, the root of the whole tree.
@@ -162,7 +165,7 @@ class Path {
 template <>
 struct std::hash<makebelieve::Path> {
   std::size_t operator()(makebelieve::Path path) const noexcept {
-    return std::hash<const void*>{}(path.m_segment);
+    return hash_value(path);
   }
 };
 
