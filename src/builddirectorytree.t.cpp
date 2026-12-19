@@ -2722,6 +2722,50 @@ TEST_F(BuildDirectoryTreeTracingTest, BuildsShareRowsInTheTrace) {
   EXPECT_EQ(rows, 2U) << trace;
 }
 
+// A failed output can be opened again before the failure's own span is closed:
+// each build closes the span it began, on the row it began it on.
+TEST_F(BuildDirectoryTreeTracingTest, ARetryLeavesTheFailedBuildsRowAlone) {
+  write_manifest("@/a.txt = run build %out\n");
+
+  const DeferredRunner runner;
+  const BuildDirectoryTree* opened = nullptr;
+  std::thread retry;
+  bool retrying = false;
+  const BuildDirectoryTree tree(
+      source, runner.runner(), {}, nullptr, [&](const std::string&) {
+        // Told once the output may build again, but before its span is closed.
+        retry = std::thread([&opened] {
+          EXPECT_TRUE(DirectoryTreeUtil::open(*opened, "a.txt").has_value());
+        });
+        retrying = runner.wait_for_runs(2);
+      });
+  opened = &tree;
+
+  std::thread first([&tree] {
+    EXPECT_FALSE(DirectoryTreeUtil::open(tree, "a.txt").has_value());
+  });
+  EXPECT_TRUE(runner.wait_for_runs(1));
+  runner.complete(std::unexpected(std::make_error_code(std::errc::io_error)));
+  first.join();
+  ASSERT_TRUE(retry.joinable());
+  EXPECT_TRUE(retrying);
+  // The retry is still under way, so only the failure's span has closed.
+  const auto spans = [this](std::string_view phase) {
+    const std::string trace = tracer.snapshot();
+    std::size_t count = 0;
+    for (std::size_t at = trace.find(phase); at != std::string::npos;
+         at = trace.find(phase, at + 1)) {
+      ++count;
+    }
+    return count;
+  };
+  EXPECT_EQ(spans(R"("ph":"B")"), 2U) << tracer.snapshot();
+  EXPECT_EQ(spans(R"("ph":"E")"), 1U) << tracer.snapshot();
+  runner.complete(built("fixed"));
+  retry.join();
+  EXPECT_EQ(spans(R"("ph":"E")"), 2U) << tracer.snapshot();
+}
+
 // Reading the trace rewrites it; announcing that would have a watcher that
 // rereads changed files reread the trace forever. Adding the output is still
 // announced.
@@ -3599,6 +3643,20 @@ TEST_F(BuildDirectoryTreeCacheTest, AStatusOutputIsNeverKept) {
   const BuildDirectoryTree tree(source, returning("unused"), {}, &*cache);
   read_output(tree, "status.txt");
   EXPECT_TRUE(recorded().empty());
+}
+
+// Nor is what read one, as the next run has no report to check it against -
+// even one whose output was built by a command before.
+TEST_F(BuildDirectoryTreeCacheTest, WhatReadAReportIsNeverKept) {
+  write_manifest(
+      "@/report.txt = run x %out\n@/reader.txt = copy @/report.txt\n");
+  const BuildDirectoryTree tree(source, returning("built"), {}, &*cache);
+  EXPECT_EQ(read_output(tree, "reader.txt"), "built");
+  EXPECT_EQ(recorded().size(), 2U);
+
+  write_manifest("@/report.txt = status\n@/reader.txt = copy @/report.txt\n");
+  EXPECT_NE(read_output(tree, "reader.txt"), "built");
+  EXPECT_FALSE(std::ranges::contains(recorded(), Path("reader.txt")));
 }
 
 // A failed build is not kept; one that looked at an output not yet built,
