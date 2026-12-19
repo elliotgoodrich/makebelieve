@@ -136,6 +136,27 @@ TEST(Path, ComponentNamesAreValidatedAndCopied) {
                std::invalid_argument);
 }
 
+TEST(Path, LookupUsesBothParentAndBorrowedName) {
+  const Path root = Path("lookup") / std::to_string(Path::component_count());
+  const Path left = root / "left";
+  const Path right = root / "right";
+  const PathString storage = native_text("child-extra");
+  const PathName name = PathName(storage).substr(0, 5);
+  const Path child = left / "child";
+  const std::size_t before = Path::component_count();
+  EXPECT_EQ(Path::find(left, name), child);
+  EXPECT_FALSE(Path::find(right, name));
+  EXPECT_FALSE(Path::find(left, storage));
+  EXPECT_EQ(Path::intern(left, name), child);
+  EXPECT_EQ(Path::component_count(), before);
+
+  const Path sibling = Path::intern(right, name);
+  EXPECT_NE(sibling, child);
+  EXPECT_EQ(Path::find(right, name), sibling);
+  EXPECT_EQ(Path::find(left, name), child);
+  EXPECT_EQ(Path::component_count(), before + 1);
+}
+
 TEST(Path, ComponentWidthsRoundTripWithoutTruncation) {
   for (const int length : {1, 255, 256, 65535}) {
     const PathString name(length, 'x');

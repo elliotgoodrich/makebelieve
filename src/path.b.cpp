@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Use a fresh process per filter for comparable resident memory deltas.
+#include "path.hpp"
 #include "builddirectorytree.hpp"
 #include "directorytreeutil.hpp"
 #include "inmemorydirectorytree.hpp"
@@ -48,6 +49,61 @@ void report_memory(benchmark::State& state, long long before) {
   state.counters["resident_delta_bytes"] = delta;
   state.counters["resident_bytes_per_item"] =
       delta / static_cast<double>(state.iterations());
+}
+
+constexpr std::size_t k_interner_width = 1000;
+constexpr std::size_t k_interner_count = k_interner_width * k_interner_width;
+
+enum class Probe { insert, reintern, hit, miss };
+
+// Use the same filenames under many parents. Prepare the native strings
+// before timing and visit every (parent, name) pair exactly once.
+void interner(benchmark::State& state, Probe probe) {
+  const Path root = Path("interner") / std::to_string(Path::component_count());
+  std::vector<Path> parents;
+  std::vector<PathString> names;
+  for (std::size_t i = 0; i < k_interner_width; ++i) {
+    parents.push_back(root / std::to_string(i));
+    const std::string name = "source-" + std::to_string(i) + ".cpp";
+    names.emplace_back(name.begin(), name.end());
+  }
+  const std::size_t before = Path::component_count();
+  if (probe != Probe::insert) {
+    for (Path parent : parents) {
+      for (const PathString& name : names) {
+        (void)Path::intern(parent, name);
+      }
+    }
+  }
+  if (probe == Probe::miss) {
+    for (PathString& name : names) {
+      name.front() = 'b';
+    }
+  }
+
+  const long long memory = resident();
+  std::size_t index = 0;
+  std::size_t found = 0;
+  for (auto _ : state) {
+    const Path parent = parents[index / k_interner_width];
+    const PathName name = names[index % k_interner_width];
+    if (probe == Probe::insert || probe == Probe::reintern) {
+      Path result = Path::intern(parent, name);
+      benchmark::DoNotOptimize(result);
+    } else {
+      found += Path::find(parent, name).has_value();
+    }
+    index = (index + 7919) % k_interner_count;
+  }
+  if (Path::component_count() != before + k_interner_count ||
+      found != (probe == Probe::hit ? k_interner_count : 0)) {
+    state.SkipWithError("Unexpected interner contents");
+    return;
+  }
+  if (probe == Probe::insert) {
+    report_memory(state, memory);
+  }
+  state.SetItemsProcessed(state.iterations());
 }
 
 // Run one batch per fixture so every output is built exactly once. Batch
@@ -221,6 +277,18 @@ void remove_subtrees(benchmark::State& state) {
   state.SetItemsProcessed(state.iterations());
 }
 
+BENCHMARK_CAPTURE(interner, insert, Probe::insert)
+    ->Iterations(k_interner_count)
+    ->MeasureProcessCPUTime();
+BENCHMARK_CAPTURE(interner, reintern, Probe::reintern)
+    ->Iterations(k_interner_count)
+    ->MeasureProcessCPUTime();
+BENCHMARK_CAPTURE(interner, hit, Probe::hit)
+    ->Iterations(k_interner_count)
+    ->MeasureProcessCPUTime();
+BENCHMARK_CAPTURE(interner, miss, Probe::miss)
+    ->Iterations(k_interner_count)
+    ->MeasureProcessCPUTime();
 BENCHMARK(dependencies)
     ->ArgName("headers")
     ->Arg(0)
