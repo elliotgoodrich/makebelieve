@@ -43,7 +43,8 @@ std::vector<std::string> sorted_names(
   std::vector<std::string> names;
   names.reserve(entries.size());
   for (const makebelieve::TreeEntry& entry : entries) {
-    names.push_back(std::format("{}", entry.name));
+    names.push_back(
+        std::format("{}", entry.path.relative_to(entry.path.parent())));
   }
   std::sort(names.begin(), names.end());
   return names;
@@ -52,13 +53,13 @@ std::vector<std::string> sorted_names(
 // What @a diff names, in path order, as `<set> <path>`: the root as `.`.
 std::vector<std::string> described(const makebelieve::DirectoryTreeDiff& diff) {
   std::map<Path, std::string> named;
-  for (const makebelieve::Path path : diff.changed_paths) {
+  for (const makebelieve::Path& path : diff.changed_paths) {
     named[path] = "path";
   }
-  for (const makebelieve::Path path : diff.changed_listings) {
+  for (const makebelieve::Path& path : diff.changed_listings) {
     named[path] = "listing";
   }
-  for (const makebelieve::Path path : diff.changed_subtrees) {
+  for (const makebelieve::Path& path : diff.changed_subtrees) {
     named[path] = "subtree";
   }
   std::vector<std::string> lines;
@@ -477,6 +478,18 @@ TEST_F(InMemoryDirectoryTree, LiveEntriesSurviveLargeSnapshotReplacement) {
   }
 }
 
+TEST_F(InMemoryDirectoryTree, ListingInternsNothing) {
+  const std::size_t before = Path::component_count();
+  const auto listing = tree().ls_sync("sub");
+  ASSERT_TRUE(listing.has_value());
+  ASSERT_FALSE(listing->empty());
+  EXPECT_EQ(Path::component_count(), before);
+  for (const makebelieve::TreeEntry& entry : *listing) {
+    EXPECT_EQ(entry.path.parent(), "sub");
+    EXPECT_TRUE(tree().status_sync(entry.path).has_value());
+  }
+}
+
 TEST_F(InMemoryDirectoryTree, ListingsTrackSubtreeRemovalAndRecreation) {
   tree().make_directory("sub/deeper/child");
   tree().write_file("sub/deeper/child/deep.txt", "deep");
@@ -488,8 +501,9 @@ TEST_F(InMemoryDirectoryTree, ListingsTrackSubtreeRemovalAndRecreation) {
   auto listing = tree().ls_sync("sub");
   ASSERT_TRUE(listing.has_value());
   ASSERT_EQ(listing->size(), 3U);
-  EXPECT_TRUE(std::ranges::any_of(
-      *listing, [&](const auto& entry) { return entry.name == unicode_name; }));
+  EXPECT_TRUE(std::ranges::any_of(*listing, [&](const auto& entry) {
+    return entry.path == Path("sub") / unicode_name;
+  }));
   EXPECT_FALSE(tree().status_sync("sub/deeper/child/deep.txt").has_value());
 
   tree().remove(Path("sub") / unicode_name);

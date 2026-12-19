@@ -76,7 +76,7 @@ struct DirectoryTreeUtil {
 
   /// Whether the normalized @a entry is strictly beneath the normalized
   /// @a directory, not equal to it.
-  [[nodiscard]] static bool is_within(Path entry, Path directory);
+  [[nodiscard]] static bool is_within(const Path& entry, const Path& directory);
 
   /// An opened file holding @a bytes itself, with @a mtime: what a tree held
   /// in memory hands out. Opens sharing @a bytes share no other state.

@@ -30,7 +30,7 @@ Paths keys(const auto& range) {
   return out;
 }
 
-Paths children(const PathMap<int>& map, Path path) {
+Paths children(const PathMap<int>& map, const Path& path) {
   return keys(map.children(path));
 }
 

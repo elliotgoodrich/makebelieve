@@ -432,7 +432,7 @@ std::optional<BuildOptions> parse_build(std::span<char* const> args) {
 // Reports, unless @a stop is stopped, that @a path, relative to the mount,
 // could not be copied, for @a error. Best-effort, as it runs on the threads
 // copying.
-void report_uncopied(Path path,
+void report_uncopied(const Path& path,
                      const std::error_code& error,
                      const std::stop_token& stop) {
   if (stop.stop_requested()) {
@@ -460,7 +460,7 @@ struct CopyWork {
 // on an output - such as a directory output - waits here.
 std::size_t list_directory(const std::filesystem::path& from,
                            const std::filesystem::path& to,
-                           Path relative,
+                           const Path& relative,
                            std::vector<CopyWork>& found,
                            const std::stop_token& stop) {
   // Listed in full before anything inside is looked at, so the directory is

@@ -922,7 +922,7 @@ exec::task<ProcessUtil::Result> ProcessUtil::run_task(
                             .standard_output = write_end.get(),
                             .standard_error = error_write_end.get(),
                             .tracker = tracker,
-                            .output = output,
+                            .output = std::move(output),
                             .added_as = added_as});
   // Close our copy of the command's ends, so only it can write to the pipes
   // and they close once it has gone.

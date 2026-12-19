@@ -271,10 +271,10 @@ using Changes = std::unordered_map<Path, ChangeKind>;
 // event.
 Changes to_changes(const DirectoryTreeDiff& diff) {
   Changes changes;
-  for (const Path path : diff.changed_subtrees) {
+  for (const Path& path : diff.changed_subtrees) {
     changes.emplace(path, ChangeKind::added);
   }
-  for (const Path path : diff.changed_paths) {
+  for (const Path& path : diff.changed_paths) {
     changes.emplace(path, ChangeKind::modified);
   }
   return changes;
@@ -1094,8 +1094,9 @@ class VirtualFileSystem::Impl {
       std::expected<std::string, std::error_code> bytes =
           co_await stdexec::write_env(
               file ? file->read(static_cast<Offset>(offset), length)
-                   : DirectoryTreeUtil::read_range(
-                         m_tree, path, static_cast<Offset>(offset), length),
+                   : DirectoryTreeUtil::read_range(m_tree, std::move(path),
+                                                   static_cast<Offset>(offset),
+                                                   length),
               stdexec::prop{stdexec::get_stop_token,
                             m_request_stop.get_token()});
       if (!bytes) {
@@ -1279,8 +1280,7 @@ class VirtualFileSystem::Impl {
     }
 
     for (const TreeEntry& entry : *entries) {
-      // TreeEntry::name is the leaf name only.
-      if (!add_dir_entry(handle, entry.name.filename(), entry.info, result)) {
+      if (!add_dir_entry(handle, entry.path.filename(), entry.info, result)) {
         return;
       }
     }
@@ -1311,7 +1311,7 @@ class VirtualFileSystem::Impl {
   // Records a file something has opened through us, which bounds what an
   // "everything changed" notification has to announce. It only grows while the
   // mount lives (minus what notify() finds deleted).
-  void remember(Path path) {
+  void remember(const Path& path) {
     const std::lock_guard<std::mutex> lock(m_known_mutex);
     m_known.insert(path);
   }
@@ -1372,7 +1372,7 @@ class VirtualFileSystem::Impl {
           m_everything_dirty = false;
           m_pending.clear();
           const std::lock_guard<std::mutex> known_lock(m_known_mutex);
-          for (const Path path : m_known) {
+          for (const Path& path : m_known) {
             batch.emplace(path, ChangeKind::modified);
           }
         } else {
@@ -1426,7 +1426,7 @@ class VirtualFileSystem::Impl {
     }
   }
 
-  [[nodiscard]] bool is_open(Path path) {
+  [[nodiscard]] bool is_open(const Path& path) {
     const std::lock_guard<std::mutex> lock(m_open_mutex);
     return m_open_counts.contains(path);
   }
@@ -1459,7 +1459,7 @@ class VirtualFileSystem::Impl {
   }
 
   // Requeues the change parked against @a path, if there is one.
-  void release_deferred(Path path) {
+  void release_deferred(const Path& path) {
     {
       const std::lock_guard<std::mutex> lock(m_notify_mutex);
       const auto it = m_deferred.find(path);
@@ -1479,7 +1479,7 @@ class VirtualFileSystem::Impl {
   // pushed anywhere, because FileInfoTimeout is 0 and Windows caches none of
   // it: a reader that comes back after this reaches the tree and gets whatever
   // is there now.
-  void notify(Path key, ChangeKind kind) {
+  void notify(const Path& key, ChangeKind kind) {
     const PathString path = key.native();
     const std::wstring name = L"\\" + path;
     if (name.size() > NotifyBuffer::max_name_chars) {

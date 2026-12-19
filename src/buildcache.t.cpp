@@ -494,12 +494,12 @@ TEST_F(BuildCacheTest, ADirectoryOutputDropsOnlyContentNoLongerHeld) {
 // any order, and nothing else they show.
 TEST_F(BuildCacheTest, HashesADirectoryByItsEntriesAlone) {
   const auto file = [](const char* name, std::size_t size) {
-    return TreeEntry{.name = name,
+    return TreeEntry{.path = name,
                      .info = FileInfo{.size = size,
                                       .mtime = std::chrono::file_clock::now()}};
   };
   const auto directory_entry = [](const char* name) {
-    return TreeEntry{.name = name, .info = DirectoryInfo{}};
+    return TreeEntry{.path = name, .info = DirectoryInfo{}};
   };
   const std::vector<TreeEntry> entries = {file("a.txt", 1),
                                           directory_entry("sub")};

@@ -63,7 +63,10 @@ using EntryInfo = std::variant<FileInfo, DirectoryInfo>;
 /// directory.
 class TreeEntry {
  public:
-  Path name;
+  /// Where the entry is, relative to the tree root rather than to the directory
+  /// listed: its name is path.filename(). A tree that holds its paths already
+  /// shares them here, so listing it interns nothing.
+  Path path;
   EntryInfo info;
 };
 
@@ -114,7 +117,7 @@ class DirectoryTreeDiff {
 
   /// Whether what is at @a path is named as changed, in any of the sets or by
   /// lying in a changed subtree.
-  [[nodiscard]] bool changes(Path path) const {
+  [[nodiscard]] bool changes(const Path& path) const {
     if (changed_paths.contains(path) || changed_listings.contains(path)) {
       return true;
     }
@@ -211,7 +214,8 @@ class OpenedFile {
 /// An abstract base class to describe an observable directory tree.
 class DirectoryTree {
   // A disk-backed tree can have entries we have never seen.
-  [[nodiscard]] virtual bool needs_lookup(Path, const OpenContext&) const {
+  [[nodiscard]] virtual bool needs_lookup(const Path&,
+                                          const OpenContext&) const {
     return true;
   }
 
@@ -242,7 +246,7 @@ class DirectoryTree {
   /// Resolve a mount request to a key for status(). FUSE supplies one
   /// child under a known parent. WinFsp supplies a full name from the root.
   /// A miss can be final for a tree whose entries are already interned.
-  [[nodiscard]] std::optional<Path> lookup(Path parent,
+  [[nodiscard]] std::optional<Path> lookup(const Path& parent,
                                            PathName name,
                                            const OpenContext& context) const {
     const std::optional<Path> key =

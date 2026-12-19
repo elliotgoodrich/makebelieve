@@ -663,7 +663,7 @@ void BuildCache::forget(std::span<const Path> outputs) {
     Statement remove_inputs(m_db, "DELETE FROM inputs WHERE output = ?");
     Statement remove_entries(m_db, "DELETE FROM entries WHERE output = ?");
     Statement remove_output(m_db, "DELETE FROM outputs WHERE path = ?");
-    for (const Path output : outputs) {
+    for (const Path& output : outputs) {
       const std::string path = std::format("{}", output);
       for (std::string& hash : hashes_of(path)) {
         dropped.insert(std::move(hash));
@@ -749,7 +749,7 @@ std::string BuildCache::hash_entries(std::span<const TreeEntry> entries) {
   // names in one directory are distinct, so no two of them cancel out.
   XXH128_hash_t sum{.low64 = entries.size(), .high64 = 0};
   for (const TreeEntry& entry : entries) {
-    const PathName name = entry.name.filename();
+    const PathName name = entry.path.filename();
     const XXH128_hash_t one = XXH3_128bits_withSeed(
         name.data(), name.size() * sizeof(name[0]),
         std::holds_alternative<DirectoryInfo>(entry.info) ? 1 : 0);

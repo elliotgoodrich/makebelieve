@@ -448,7 +448,7 @@ struct RecordingBuildProcessTracker final : makebelieve::BuildProcessTracker {
       const makebelieve::ProcessHandle& launched) override {
     ++added;
     ran_before_adding = std::filesystem::exists(marker);
-    output = built;
+    output = std::move(built);
     process = launched;
     return Token{1};
   }

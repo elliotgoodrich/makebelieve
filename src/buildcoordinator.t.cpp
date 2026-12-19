@@ -540,7 +540,7 @@ class Fixture {
     ASSERT_TRUE(entries.has_value());
     ASSERT_FALSE(entries->empty());
     for (const TreeEntry& entry : *entries) {
-      EXPECT_TRUE(tree->status_sync(entry.name).has_value());
+      EXPECT_TRUE(tree->status_sync(entry.path).has_value());
     }
     EXPECT_EQ(commands.started().size(), before);
   }

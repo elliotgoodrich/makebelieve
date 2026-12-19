@@ -167,14 +167,16 @@ class BuildDirectoryTreeTest : public ::testing::Test {
     stream << content;
   }
 
-  static std::size_t output_size(const BuildDirectoryTree& tree, Path path) {
+  static std::size_t output_size(const BuildDirectoryTree& tree,
+                                 const Path& path) {
     const auto info = tree.status_sync(path);
     EXPECT_TRUE(info.has_value());
     return std::get<FileInfo>(*info).size;
   }
 
   // Opens (which builds) then reads a whole output.
-  static std::string read_output(const BuildDirectoryTree& tree, Path path) {
+  static std::string read_output(const BuildDirectoryTree& tree,
+                                 const Path& path) {
     const std::expected<std::string, std::error_code> bytes =
         DirectoryTreeUtil::wait_read(DirectoryTreeUtil::read_whole(tree, path));
     EXPECT_TRUE(bytes.has_value());
@@ -226,7 +228,7 @@ TEST_F(BuildDirectoryTreeTest, OnlyOpenBuilds) {
   const auto root = tree.ls_sync("");
   ASSERT_TRUE(root.has_value());
   ASSERT_EQ(root->size(), 1U);
-  EXPECT_EQ((*root)[0].name, "output.txt");
+  EXPECT_EQ((*root)[0].path, "output.txt");
   EXPECT_EQ(output_size(tree, "output.txt"), 1U);
   EXPECT_EQ(runs, 0);
 
@@ -488,7 +490,7 @@ TEST_F(BuildDirectoryTreeTest, OnlyGeneratedOutputsAreVisible) {
   const auto root = tree.ls_sync("");
   ASSERT_TRUE(root.has_value());
   ASSERT_EQ(root->size(), 1U);
-  EXPECT_EQ((*root)[0].name, "output.txt");
+  EXPECT_EQ((*root)[0].path, "output.txt");
   EXPECT_FALSE(tree.status_sync("input.txt").has_value());
   EXPECT_FALSE(tree.status_sync("build.makebelieve").has_value());
 }
@@ -681,7 +683,7 @@ TEST_F(BuildDirectoryTreeTest, HeldLooksWaitForTheOutputToBeBuilt) {
   ASSERT_TRUE(listing.has_value());
   ASSERT_TRUE(listing->has_value());
   ASSERT_EQ((*listing)->size(), 1U);
-  EXPECT_EQ((**listing)[0].name, "a.txt");
+  EXPECT_EQ((**listing)[0].path, "sub/a.txt");
   EXPECT_EQ(builds.runs(), 1);
   EXPECT_EQ(read_output(tree, "gen.txt"), "generated");
   // Up to date, so nothing to wait for.
@@ -1295,7 +1297,7 @@ TEST_F(BuildDirectoryTreeTest, RemovingARuleRemovesItsOutputAndEmptyParents) {
   const auto root = tree.ls_sync("");
   ASSERT_TRUE(root.has_value());
   ASSERT_EQ(root->size(), 1U);
-  EXPECT_EQ((*root)[0].name, "keep.txt");
+  EXPECT_EQ((*root)[0].path, "keep.txt");
 }
 
 TEST_F(BuildDirectoryTreeTest, AnOutputCanReplaceADirectoryOfRemovedOutputs) {
@@ -1479,7 +1481,7 @@ class FlakyTree : public InnerTree, public ForwardingTree {
               std::unexpected(
                   std::make_error_code(std::errc::permission_denied))));
     }
-    return inner.open(path, context);
+    return inner.open(std::move(path), context);
   }
 };
 
@@ -2856,10 +2858,10 @@ TEST_F(BuildDirectoryTreeTest, AWildcardDeclaresAnOutputPerMatchingSource) {
   ASSERT_TRUE(out.has_value());
   std::vector<Path> names;
   for (const TreeEntry& entry : *out) {
-    names.push_back(entry.name);
+    names.push_back(entry.path);
   }
   std::ranges::sort(names);
-  EXPECT_EQ(names, (std::vector<Path>{"a.html", "b.html"}));
+  EXPECT_EQ(names, (std::vector<Path>{"out/a.html", "out/b.html"}));
   EXPECT_EQ(read_output(tree, "out/b.html"), "render src/b.md %out");
 }
 
@@ -2965,7 +2967,7 @@ TEST_F(BuildDirectoryTreeTest, AWildcardMatchesOtherOutputs) {
 }
 
 // The error of opening @a path in @a tree, or no error if it opens.
-std::error_code open_error(const BuildDirectoryTree& tree, Path path) {
+std::error_code open_error(const BuildDirectoryTree& tree, const Path& path) {
   const std::expected<std::shared_ptr<const OpenedFile>, std::error_code>
       opened = DirectoryTreeUtil::open(tree, path);
   return opened.has_value() ? std::error_code() : opened.error();
@@ -4434,7 +4436,7 @@ constexpr std::string_view k_generating =
     "@/blog/ = import @/gen/blog.makebelieve\n";
 
 // Whether a look at @a path, as through the mount, finds something there.
-bool found(const BuildDirectoryTree& tree, Path path) {
+bool found(const BuildDirectoryTree& tree, const Path& path) {
   const auto looked =
       TestSupportUtil::await_look(tree.status(path, k_somebody));
   return looked.has_value() && looked->has_value();
@@ -4582,12 +4584,14 @@ void write_file(const std::filesystem::path& path, std::string_view content) {
 }
 
 // The names in the directory @a path of @a tree, sorted.
-std::vector<std::string> names_in(const BuildDirectoryTree& tree, Path path) {
+std::vector<std::string> names_in(const BuildDirectoryTree& tree,
+                                  const Path& path) {
   std::vector<std::string> names;
   const auto entries = tree.ls_sync(path);
   EXPECT_TRUE(entries.has_value());
   for (const TreeEntry& entry : entries.value_or(std::vector<TreeEntry>{})) {
-    names.push_back(std::format("{}", entry.name));
+    names.push_back(
+        std::format("{}", entry.path.relative_to(entry.path.parent())));
   }
   std::ranges::sort(names);
   return names;

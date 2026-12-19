@@ -192,7 +192,7 @@ pid_t clone_process(std::uint64_t flags, int* pidfd = nullptr) {
 // Opens @a relative under @a root_fd with @a flags, following no symlink and
 // never leaving @a root_fd - not even through a directory swapped for a
 // symlink since it was looked up.
-UniqueFd open_beneath(int root_fd, Path relative, int flags) {
+UniqueFd open_beneath(int root_fd, const Path& relative, int flags) {
   const PathString name = relative.empty() ? "." : relative.native();
   const open_how how{
       .flags = static_cast<std::uint64_t>(flags | O_NOFOLLOW | O_CLOEXEC),
@@ -521,7 +521,7 @@ class Tracer {
  private:
   // Records that the command looked at @a path - and listed it, if
   // @a listed - which a command looking at one file many times holds once.
-  void record(Path path, bool listed = false) {
+  void record(const Path& path, bool listed = false) {
     const std::scoped_lock lock(m_mutex);
     bool& was_listed = m_looked_at[path];
     was_listed = was_listed || listed;
@@ -1396,8 +1396,9 @@ exec::task<ProcessUtil::Result> run_traced(IoContext& io,
   // The child is parked at the barrier, before exec, so the command has done
   // nothing yet; and it is our unreaped child, so its pid is still its own.
   const std::expected<BuildProcessTracker::Token, std::error_code> added =
-      tracker.add(output, ProcessHandle{.pid = static_cast<std::uint32_t>(pid),
-                                        .pidfd = child.exited()});
+      tracker.add(std::move(output),
+                  ProcessHandle{.pid = static_cast<std::uint32_t>(pid),
+                                .pidfd = child.exited()});
   if (!added.has_value()) {
     co_await child.terminate(io);
     co_return std::unexpected(added.error());
@@ -1458,7 +1459,8 @@ exec::task<ProcessUtil::Result> ProcessUtil::run_task(
     root = working_directory;
   }
   co_return co_await run_traced(io, std::move(root), std::move(command),
-                                tracker, output, stop, std::move(options));
+                                tracker, std::move(output), stop,
+                                std::move(options));
 }
 
 }  // namespace makebelieve

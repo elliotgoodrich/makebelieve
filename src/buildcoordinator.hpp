@@ -142,7 +142,7 @@ class BuildCoordinator {
   /// that is running. So it must be the path the runner adds the attempt's
   /// command under - its `Command::output` - and at most one attempt at each
   /// output may run at a time (see `run`).
-  [[nodiscard]] AttemptPtr create_attempt(Path output,
+  [[nodiscard]] AttemptPtr create_attempt(const Path& output,
                                           AttemptPtr predecessor = nullptr);
 
   /// Runs @a work as @a attempt once it has a permit: in an environment that

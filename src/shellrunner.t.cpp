@@ -183,7 +183,7 @@ TEST_F(ShellRunnerTest, AddsEachCommandBeforeItRuns) {
         const ProcessHandle& process) override {
       ++added;
       ran_first = std::filesystem::exists(marker);
-      output = built;
+      output = std::move(built);
       EXPECT_NE(process.pid, 0U);
       return Token{1};
     }

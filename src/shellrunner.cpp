@@ -141,7 +141,7 @@ std::string substitute_out(std::string_view command,
 // outputs under @a mountpoint, as an absolute path; any other is left
 // relative to the working directory.
 // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): named by the comment
-std::filesystem::path in_mount(Path directory,
+std::filesystem::path in_mount(const Path& directory,
                                const std::filesystem::path& mountpoint) {
   static const Path outputs = "@";
   if (directory.is_within(outputs)) {
@@ -301,7 +301,7 @@ std::vector<Input> relativize(const std::vector<ProcessInput>& inputs,
 // the directory output @a output: a hash of its path, so nested outputs and
 // any characters in their names need no care. Stable from one run to the
 // next, so each build of an output finds what the last one left.
-std::string directory_key(Path output) {
+std::string directory_key(const Path& output) {
   constexpr std::uint64_t k_offset = 0xcbf29ce484222325ULL;
   constexpr std::uint64_t k_prime = 0x100000001b3ULL;
   std::uint64_t hash = k_offset;

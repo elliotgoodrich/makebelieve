@@ -59,7 +59,7 @@ class MemoryFile final : public OpenedFile {
   }
 };
 
-std::string describe(Path path) {
+std::string describe(const Path& path) {
   return path.empty() ? std::string("<root>") : std::format("{}", path);
 }
 
@@ -82,7 +82,8 @@ std::vector<std::string> sorted_names(const std::vector<TreeEntry>& entries) {
   std::vector<std::string> names;
   names.reserve(entries.size());
   for (const TreeEntry& entry : entries) {
-    names.push_back(std::format("{}", entry.name));
+    names.push_back(
+        std::format("{}", entry.path.relative_to(entry.path.parent())));
   }
   std::ranges::sort(names);
   return names;
@@ -91,7 +92,9 @@ std::vector<std::string> sorted_names(const std::vector<TreeEntry>& entries) {
 // Recurses one level per directory nesting, so depth is bounded by the
 // tree's own depth rather than anything attacker- or caller-controlled.
 // NOLINTNEXTLINE(misc-no-recursion)
-std::string diff_at(const DirectoryTree& a, const DirectoryTree& b, Path path) {
+std::string diff_at(const DirectoryTree& a,
+                    const DirectoryTree& b,
+                    const Path& path) {
   const std::expected<EntryInfo, std::error_code> status_a =
       DirectoryTreeUtil::status(a, path);
   const std::expected<EntryInfo, std::error_code> status_b =
@@ -203,7 +206,7 @@ DirectoryTreeUtil::open(const DirectoryTree& tree,
                         Path path,
                         const OpenContext& context) {
   auto result = stdexec::sync_wait(stdexec::write_env(
-      tree.open(path, context),
+      tree.open(std::move(path), context),
       stdexec::prop{stdexec::get_stop_token, stdexec::inplace_stop_token{}}));
   if (!result) {
     return std::unexpected(std::make_error_code(std::errc::operation_canceled));
@@ -231,14 +234,14 @@ std::expected<EntryInfo, std::error_code> DirectoryTreeUtil::status(
     const DirectoryTree& tree,
     Path path,
     const OpenContext& context) {
-  return wait_for(tree.status(path, context));
+  return wait_for(tree.status(std::move(path), context));
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code> DirectoryTreeUtil::ls(
     const DirectoryTree& tree,
     Path path,
     const OpenContext& context) {
-  return wait_for(tree.ls(path, context));
+  return wait_for(tree.ls(std::move(path), context));
 }
 
 std::expected<std::string, std::error_code> DirectoryTreeUtil::read(
@@ -246,7 +249,7 @@ std::expected<std::string, std::error_code> DirectoryTreeUtil::read(
     Path path,
     Offset offset,
     std::size_t size) {
-  return wait_read(read_range(tree, path, offset, size));
+  return wait_read(read_range(tree, std::move(path), offset, size));
 }
 
 ReadSender DirectoryTreeUtil::read_range(const DirectoryTree& tree,
@@ -254,7 +257,7 @@ ReadSender DirectoryTreeUtil::read_range(const DirectoryTree& tree,
                                          Offset offset,
                                          std::size_t size) {
   return stdexec::write_env(
-      read_file_range(tree, path, offset, size),
+      read_file_range(tree, std::move(path), offset, size),
       stdexec::prop{stdexec::get_start_scheduler, stdexec::inline_scheduler{}});
 }
 
@@ -262,7 +265,7 @@ ReadSender DirectoryTreeUtil::read_whole(const DirectoryTree& tree,
                                          Path path,
                                          const OpenContext& context) {
   return stdexec::write_env(
-      read_whole_file(tree, path, context),
+      read_whole_file(tree, std::move(path), context),
       stdexec::prop{stdexec::get_start_scheduler, stdexec::inline_scheduler{}});
 }
 
@@ -303,7 +306,7 @@ std::error_code DirectoryTreeUtil::write_file(const std::filesystem::path& path,
       });
 }
 
-bool DirectoryTreeUtil::is_within(Path entry, Path directory) {
+bool DirectoryTreeUtil::is_within(const Path& entry, const Path& directory) {
   return entry != directory && entry.is_within(directory);
 }
 

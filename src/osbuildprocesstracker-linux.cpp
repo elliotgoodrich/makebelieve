@@ -16,6 +16,7 @@
 #include <string_view>
 #include <system_error>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <sys/syscall.h>
@@ -147,11 +148,12 @@ OsBuildProcessTracker::add(Path output, const ProcessHandle& process) {
       ::syscall(SYS_pidfd_send_signal, process.pidfd, 0, nullptr, 0) != 0) {
     return std::unexpected(std::error_code(errno, std::system_category()));
   }
-  const Record record{
-      .output = output, .pid = process.pid, .start_time = stat->start_time};
+  Record record{.output = std::move(output),
+                .pid = process.pid,
+                .start_time = stat->start_time};
   const std::lock_guard lock(m_impl->mutex);
   const Token token = ++m_impl->last_token;
-  m_impl->records.emplace(token, record);
+  m_impl->records.emplace(token, std::move(record));
   return token;
 }
 
