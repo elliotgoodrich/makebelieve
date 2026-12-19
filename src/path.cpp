@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "path.hpp"
 
+#include <boost_unordered.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <memory_resource>
@@ -152,14 +155,44 @@ void check_component(PathName name) {
 }  // namespace
 
 struct Path::Interner {
+  // Look up a borrowed name without allocating a segment on a miss.
+  struct Key {
+    Path parent;
+    PathName name;
+
+    bool operator==(const Segment* segment) const noexcept {
+      const Path path(segment);
+      return parent == path.parent() && name == path.filename();
+    }
+  };
+
+  struct SegmentHash final {
+    using is_transparent = void;
+
+    std::size_t operator()(Key key) const noexcept {
+      const std::size_t hash = std::hash<Path>{}(key.parent);
+      return std::hash<PathName>{}(key.name) ^ (hash + (hash >> 5));
+    }
+
+    std::size_t operator()(const Segment* segment) const noexcept {
+      const Path path(segment);
+      return (*this)(Key{.parent = path.parent(), .name = path.filename()});
+    }
+  };
+
   std::shared_mutex m_mutex;
   std::pmr::monotonic_buffer_resource m_storage;
-  std::vector<Path> m_slots;
-  std::size_t m_count = 0;
+  boost::unordered_flat_set<const Segment*, SegmentHash, std::equal_to<>>
+      m_segments;
 
-  static std::size_t slot(const std::vector<Path>& slots,
-                          Path parent,
-                          PathName name);
+  [[nodiscard]] std::optional<Path> find(Path parent, PathName name) const {
+    const auto it = m_segments.find(Key{.parent = parent, .name = name});
+    if (it == m_segments.end()) {
+      return std::nullopt;
+    }
+    return Path(*it);
+  }
+
   Path insert(Path parent, PathName name);
   template <class T>
   Path append(Path current, T path);
@@ -253,36 +286,10 @@ void Path::load_native(PathString* out, PathName child) const {
       });
 }
 
-std::size_t Path::Interner::slot(const std::vector<Path>& slots,
-                                 Path parent,
-                                 PathName name) {
-  const auto mask = slots.size() - 1;
-  const auto hash = std::hash<Path>{}(parent);
-  auto i = (std::hash<PathName>{}(name) ^ (hash + (hash >> 5))) & mask;
-  while (!slots[i].empty() &&
-         (slots[i].parent() != parent || slots[i].filename() != name)) {
-    i = (i + 1) & mask;
-  }
-  return i;
-}
-
 Path Path::Interner::insert(Path parent, PathName name) {
-  if (!m_slots.empty()) {
-    const Path existing = m_slots[slot(m_slots, parent, name)];
-    if (!existing.empty()) {
-      return existing;
-    }
+  if (const std::optional<Path> existing = find(parent, name)) {
+    return *existing;
   }
-  if (m_count * 3 >= m_slots.size() * 2) {
-    std::vector<Path> grown(m_slots.empty() ? 16 : m_slots.size() * 2);
-    for (const Path path : m_slots) {
-      if (!path.empty()) {
-        grown[slot(grown, path.parent(), path.filename())] = path;
-      }
-    }
-    m_slots.swap(grown);
-  }
-  using Segment = Path::Segment;
   static_assert(sizeof(void*) != 8 || sizeof(Segment) == 16);
   if (name.size() > std::numeric_limits<std::uint16_t>::max() ||
       name.size() >
@@ -298,14 +305,15 @@ Path Path::Interner::insert(Path parent, PathName name) {
                         static_cast<std::uint16_t>(name.size()),
                         static_cast<std::uint16_t>(parent.depth() + 1));
   std::memcpy(segment + 1, name.data(), bytes);
+  m_segments.insert(segment);
   constexpr std::size_t k_component_warning_threshold = 1'000'000;
-  if (++m_count == k_component_warning_threshold) {
+  if (m_segments.size() == k_component_warning_threshold) {
     std::fprintf(stderr,
                  "makebelieve: warning: %zu unique path components interned. "
                  "Their storage is retained until process exit.\n",
-                 m_count);
+                 m_segments.size());
   }
-  return m_slots[slot(m_slots, parent, name)] = Path(segment);
+  return Path(segment);
 }
 
 Path Path::intern(Path parent, PathName name) {
@@ -336,14 +344,7 @@ Path Path::Interner::append(Path current, T path) {
 std::optional<Path> Path::find(Path parent, PathName name) {
   Interner& table = interner();
   const std::shared_lock lock(table.m_mutex);
-  if (!table.m_slots.empty()) {
-    const Path path =
-        table.m_slots[Interner::slot(table.m_slots, parent, name)];
-    if (!path.empty()) {
-      return path;
-    }
-  }
-  return std::nullopt;
+  return table.find(parent, name);
 }
 
 std::optional<Path> Path::Interner::lookup(PathName path, bool partial) {
@@ -353,14 +354,11 @@ std::optional<Path> Path::Interner::lookup(PathName path, bool partial) {
   const std::shared_lock lock(m_mutex);
   Path current;
   const bool found = normalized(current, path, [&](PathName name) {
-    if (m_slots.empty()) {
+    const std::optional<Path> next = find(current, name);
+    if (!next) {
       return false;
     }
-    const Path next = m_slots[slot(m_slots, current, name)];
-    if (next.empty()) {
-      return false;
-    }
-    current = next;
+    current = *next;
     return true;
   });
   return found || partial ? std::optional(current) : std::nullopt;
@@ -377,7 +375,7 @@ Path Path::longest_prefix(PathName path) {
 std::size_t Path::component_count() {
   Interner& table = interner();
   const std::shared_lock lock(table.m_mutex);
-  return table.m_count;
+  return table.m_segments.size();
 }
 
 }  // namespace makebelieve
