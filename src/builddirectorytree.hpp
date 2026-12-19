@@ -324,7 +324,7 @@ class BuildDirectoryTree : public DirectoryTree {
 class BuildDirectoryTreeTestUtil {
  public:
   /// Makes the next announcement of a change to `status` outputs, by any
-  /// tree, call @a hook once it has counted the change and taken on announcing
+  /// tree, call @a hook once it has noted the change and taken on announcing
   /// it, just before it writes them. One-shot: consumed by that announcement.
   static void before_next_status_write(std::function<void()> hook);
 

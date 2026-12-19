@@ -188,27 +188,6 @@ std::function<void()> take_before_publish() {
 // while waiting on this one's.
 thread_local const void* t_layout_holder = nullptr;
 
-// The trees whose gate - which source changes, and reloads of the manifest,
-// are made under - this thread holds: a reload asked for while one is held is
-// left to whoever holds it, rather than waiting on it.
-thread_local std::vector<const void*> t_gates_held;
-
-// Notes, for as long as it lives, that this thread holds @a tree's gate.
-class GateHeld {
- public:
-  explicit GateHeld(const void* tree) { t_gates_held.push_back(tree); }
-  ~GateHeld() { t_gates_held.pop_back(); }
-  GateHeld(const GateHeld&) = delete;
-  GateHeld& operator=(const GateHeld&) = delete;
-  GateHeld(GateHeld&&) = delete;
-  GateHeld& operator=(GateHeld&&) = delete;
-
-  // Whether this thread holds @a tree's gate.
-  [[nodiscard]] static bool holds(const void* tree) {
-    return std::ranges::contains(t_gates_held, tree);
-  }
-};
-
 // The layout lock of @a tree, held - or, given `std::try_to_lock`, held only
 // if it was free - noting that this thread holds it.
 class LayoutLock {
@@ -886,14 +865,6 @@ class BuildDirectoryTree::Impl {
   // The rows builds are recorded on, one per build running at once.
   TraceLanePool m_build_lanes{"build"};
 
-  // Guards m_busy_lanes, which is its own concern and never held with another
-  // lock.
-  std::mutex m_lane_mutex;
-
-  // The row each build under way is being recorded on, so its end lands on the
-  // same row its beginning did.
-  std::unordered_map<Path, TraceLane> m_busy_lanes;
-
   // The inputs each built output last read. Kept so a rebuild can refresh
   // m_dependents when an output's set of inputs changes.
   boost::unordered_flat_map<Path, std::vector<Path>> m_dependencies;
@@ -911,7 +882,9 @@ class BuildDirectoryTree::Impl {
   boost::unordered_flat_map<Path, std::uint64_t> m_invalidations;
 
   // The hash of each output's content as served, kept while there is a cache,
-  // so a build that reads the output can record what it read.
+  // so a build that reads the output can record what it read. A `tracing` or
+  // `status` output has none, so what reads one is not kept: the next run
+  // would have nothing to check it against.
   std::unordered_map<Path, std::string> m_hashes;
 
   // Where builds are kept across runs; may be null.
@@ -943,24 +916,23 @@ class BuildDirectoryTree::Impl {
     std::string standard_error;
     std::optional<Path> failed_input;
     bool copies_failed_input = false;
+
+    // With BuildMode::once, whether neither its inputs nor its rule have
+    // changed since that build started, so an open fails as it did rather than
+    // building again. Cleared by invalidate(), which every such change goes
+    // through.
+    bool stands = false;
   };
 
   // Every output whose last build failed, until one succeeds or its rule goes.
   std::map<Path, Failure> m_failures;
 
-  // With BuildMode::once, the outputs in m_failures whose inputs and rule
-  // have not changed since that build started, which an open fails as
-  // rather than building again. Cleared by invalidate(), which every such
-  // change goes through, and with m_failures.
-  boost::unordered_flat_set<Path> m_standing_failures;
-
   // Every declared `status` output, kept in step with m_commands.
   std::vector<Path> m_status_outputs;
 
-  // How many times what a `status` output shows may have changed, and the
-  // count that the `status` outputs show: behind it, they are out of date.
-  std::uint64_t m_status_version = 0;
-  std::uint64_t m_status_written = 0;
+  // Whether what a `status` output shows may have changed since the `status`
+  // outputs were last written.
+  bool m_status_behind = false;
 
   // Whether a change was announced, by writing it, since a `status` output was
   // last read: until it is read again, further changes are not.
@@ -1046,9 +1018,10 @@ class BuildDirectoryTree::Impl {
   // seen there until it is built. Touched only with the gate held.
   std::unordered_map<Path, Subscription> m_directory_holds;
 
-  // Whether the manifest is to be reloaded once whoever holds the gate is
-  // done: a generated manifest was built while it was held.
-  std::atomic<bool> m_reload_pending = false;
+  // Whether the manifest is to be reloaded once the work under way with the
+  // gate held is done: a generated manifest was built during it, on the same
+  // thread. Touched only with the gate held.
+  bool m_reload_pending = false;
 
   // Every build under way. Destruction requests a stop through it, telling
   // those builds their results are no longer wanted, then joins it, so none
@@ -1059,9 +1032,21 @@ class BuildDirectoryTree::Impl {
   // while it touches our state and bails if closed, and the destructor closes
   // it (waiting out any callback in progress) before destroying that state. A
   // shared_ptr so the callback can lock it safely even after we are gone.
+  // Recursive, as a build finishing inline within that work comes back to it.
   struct Gate {
-    std::mutex mutex;
+    std::recursive_mutex mutex;
     bool open = true;
+
+    // Whether work is under way with the gate held - so, to whoever has just
+    // locked it, whether that work is further up its own stack.
+    bool busy = false;
+
+    // Marks the gate busy for as long as what it returns lives.
+    // @pre The gate is held, and not busy.
+    [[nodiscard]] auto work() {
+      busy = true;
+      return ScopeGuard([this] { busy = false; });
+    }
   };
   std::shared_ptr<Gate> m_gate = std::make_shared<Gate>();
 
@@ -1103,7 +1088,7 @@ class BuildDirectoryTree::Impl {
     }
     // Nothing is built yet, so no generated manifest has rules.
     const std::lock_guard gate_lock(m_gate->mutex);
-    const GateHeld held(this);
+    const ScopeGuard working = m_gate->work();
     LoadedManifest loaded = load_manifest(m_source);
     if (!loaded.rules.has_value()) {
       throw std::runtime_error(loaded.rules.error());
@@ -1118,7 +1103,7 @@ class BuildDirectoryTree::Impl {
         [this, gate = m_gate](const DirectoryTreeDiff& diff) {
           const std::lock_guard lock(gate->mutex);
           if (gate->open) {
-            const GateHeld held(this);
+            const ScopeGuard working = gate->work();
             on_source_change(diff);
             run_pending_reloads();
           }
@@ -1851,8 +1836,9 @@ class BuildDirectoryTree::Impl {
       m_unread_since.erase(output);
 
       // Never in flight: only a change, which ends it, lets it build again.
-      if (m_standing_failures.contains(output)) {
-        return std::unexpected(m_failures.at(output).error);
+      if (const auto failure = m_failures.find(output);
+          failure != m_failures.end() && failure->second.stands) {
+        return std::unexpected(failure->second.error);
       }
 
       // A trace is out of date the moment anything else happens, so each open
@@ -2151,15 +2137,15 @@ class BuildDirectoryTree::Impl {
     // filled in by finish_build, under the lock that orders it with
     // write_status, so it cannot overwrite a newer one.
     if (Manifest::is_report(launch.command.action)) {
+      auto content = std::make_shared<const std::string>(
+          launch.command.action == Manifest::Action::Tracing ? trace_snapshot()
+                                                             : std::string());
+      const std::size_t size = content->size();
       finish_build(
-          output, launch.command, launch.attempt, build_id,
-          ingest(output,
-                 BuildOutput{.content = launch.command.action ==
-                                                Manifest::Action::Tracing
-                                            ? trace_snapshot()
-                                            : std::string(),
-                             .inputs = {}},
-                 nullptr));
+          output, launch.command, launch.attempt, std::nullopt,
+          Built{.file = DirectoryTreeUtil::memory_file(
+                    std::move(content), std::chrono::file_clock::time_point()),
+                .size = size});
       return;
     }
 
@@ -2171,7 +2157,7 @@ class BuildDirectoryTree::Impl {
       // The arrow leaves whatever asked for this output - an open, a source
       // change that dirtied it, a build copying it - and arrives at the
       // build's own row.
-      lane = take_lane(output);
+      lane = m_build_lanes.take(*tracer, ProcessInfo::self());
       if (launch.origin.has_value()) {
         tracer->flow_out(*launch.origin, "build", "build", build_id);
       }
@@ -2217,7 +2203,7 @@ class BuildDirectoryTree::Impl {
           });
       build.emplace(m_coordinator->run(launch.attempt, std::move(running)));
     } catch (...) {
-      finish_build(output, command, launch.attempt, build_id,
+      finish_build(output, command, launch.attempt, lane,
                    std::unexpected(to_error_code(std::current_exception())));
       return;
     }
@@ -2242,55 +2228,23 @@ class BuildDirectoryTree::Impl {
             stdexec::then(
                 // NOLINTNEXTLINE(bugprone-exception-escape)
                 [this, output, command, attempt = std::move(launch.attempt),
-                 build_id, copied](BuildResult result) noexcept {
-                  finish_build(output, command, attempt, build_id,
+                 lane, copied](BuildResult result) noexcept {
+                  finish_build(output, command, attempt, lane,
                                ingest(output, std::move(result), *copied));
                 }),
         m_builds.get_token());
   }
 
-  // Takes a row for @a output's build.
-  // @pre There is a tracer.
-  TraceLane take_lane(const Path& output) {
-    const TraceLane lane = m_build_lanes.take(*g_tracer, ProcessInfo::self());
-    const std::lock_guard lock(m_lane_mutex);
-    m_busy_lanes.insert_or_assign(output, lane);
-    return lane;
-  }
-
-  // The row @a output's build is being recorded on, if it has one.
-  [[nodiscard]] std::optional<TraceLane> lane_of(const Path& output) {
-    const std::lock_guard lock(m_lane_mutex);
-    const auto it = m_busy_lanes.find(output);
-    return it == m_busy_lanes.end() ? std::optional<TraceLane>()
-                                    : std::optional(it->second);
-  }
-
-  // Hands @a output's row back for the next build to take. Called once its
-  // span has been closed, so no other build can start one on that row first.
-  void free_lane(const Path& output) {
-    std::optional<TraceLane> lane;
-    {
-      const std::lock_guard lock(m_lane_mutex);
-      if (const auto it = m_busy_lanes.find(output); it != m_busy_lanes.end()) {
-        lane = it->second;
-        m_busy_lanes.erase(it);
-      }
-    }
-    if (lane.has_value()) {
-      m_build_lanes.give_back(*lane);
-    }
-  }
-
   // Records the outcome of @a attempt, a build of @a output by @a ran, then
-  // hands it to everything waiting on that attempt. @a build_id is 0 for one
-  // left out of the trace. One abandoned records nothing, and those waiting
-  // on it go on to the build started to replace it.
+  // hands it to everything waiting on that attempt. @a lane is the row
+  // its span is open on, or nullopt for one left out of the trace. One
+  // abandoned records nothing, and those waiting on it go on to the build
+  // started to replace it.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   void finish_build(const Path& output,
                     const Command& ran,
                     const BuildCoordinator::AttemptPtr& attempt,
-                    std::uint64_t build_id,
+                    std::optional<TraceLane> lane,
                     Outcome result) {
     bool abandoned = false;
     {
@@ -2336,14 +2290,12 @@ class BuildDirectoryTree::Impl {
             auto report =
                 std::make_shared<const std::string>(status_report_locked());
             result->size = report->size();
-            if (m_cache != nullptr) {
-              result->hash = BuildCache::hash(*report);
-            }
             result->file = DirectoryTreeUtil::memory_file(
                 std::move(report), std::chrono::file_clock::time_point());
           }
           add_reads(output, result->inputs);
-          if (m_cache != nullptr) {
+          if (m_cache != nullptr &&
+              !Manifest::is_report(command->second.action)) {
             // Before any waiter is released, so a build reading this output
             // finds the hash of what it read - for a directory output, which
             // has none, in each file of the snapshot published below.
@@ -2354,13 +2306,11 @@ class BuildDirectoryTree::Impl {
             } else {
               m_hashes.insert_or_assign(output, result->hash);
             }
-            if (!Manifest::is_report(command->second.action)) {
-              keep = Keep{.command = command->second,
-                          .inputs = result->inputs,
-                          .mtime = mtime,
-                          .invalidations_at_start =
-                              m_attempts[output].invalidations_at_start};
-            }
+            keep = Keep{.command = command->second,
+                        .inputs = result->inputs,
+                        .mtime = mtime,
+                        .invalidations_at_start =
+                            m_attempts[output].invalidations_at_start};
           }
           update_dependents(output, result->inputs);
         }
@@ -2446,9 +2396,11 @@ class BuildDirectoryTree::Impl {
             !result.has_value() &&
             result.error().error == std::errc::operation_canceled;
         // Nothing has changed since it started that a retry would see.
-        if (m_mode == BuildMode::once && !abandoned && !changed && !stopped &&
-            m_failures.contains(output)) {
-          m_standing_failures.insert(output);
+        if (m_mode == BuildMode::once && !abandoned && !changed && !stopped) {
+          if (const auto failure = m_failures.find(output);
+              failure != m_failures.end()) {
+            failure->second.stands = true;
+          }
         }
         // A failed build stays stale, so a later open or input change retries -
         // unless its rule became a report's mid-build, which nobody builds.
@@ -2492,15 +2444,13 @@ class BuildDirectoryTree::Impl {
       keep_in_cache(output, *result, *keep);
     }
 
-    const std::optional<TraceLane> lane =
-        build_id != 0 ? lane_of(output) : std::nullopt;
     if (lane.has_value()) {
       TraceArgs args;
       args.add("result", result.has_value() ? std::string("ok")
                                             : result.error().error.message());
       g_tracer->end(*lane, "build", output, args);
       // Only now the span is closed may another build take this row.
-      free_lane(output);
+      m_build_lanes.give_back(*lane);
     }
 
     // Once nothing is held, as an unasked rebuild of one may start here.
@@ -2637,7 +2587,6 @@ class BuildDirectoryTree::Impl {
     if (Manifest::is_report(ran.action) || result.has_value()) {
       if (current) {
         m_failures.erase(output);
-        m_standing_failures.erase(output);
       }
       return {};
     }
@@ -2650,7 +2599,8 @@ class BuildDirectoryTree::Impl {
                     .error = result.error().error,
                     .standard_error = result.error().standard_error,
                     .failed_input = std::nullopt,
-                    .copies_failed_input = false};
+                    .copies_failed_input = false,
+                    .stands = false};
     // A copy of an output copies that output; otherwise, every output it read
     // is among its inputs, those it opened through us added already.
     const std::optional<Path> copied = ran.action == Manifest::Action::Copy
@@ -2681,14 +2631,14 @@ class BuildDirectoryTree::Impl {
   // never throws into the build that changed it.
   void status_changed() noexcept {
     try {
-      // Counted, and announced only if nothing is, without the layout lock,
+      // Noted, and announced only if nothing is, without the layout lock,
       // which every build would otherwise queue on.
       {
         const std::lock_guard lock(m_mutex);
         if (m_status_outputs.empty()) {
           return;
         }
-        ++m_status_version;
+        m_status_behind = true;
       }
       announce_status();
     } catch (...) {  // NOLINT(bugprone-empty-catch)
@@ -2707,9 +2657,9 @@ class BuildDirectoryTree::Impl {
       {
         const std::lock_guard lock(m_mutex);
         // With no `status` output left - its rule gone since the change was
-        // counted - there is nothing to bring up to date.
+        // noted - there is nothing to bring up to date.
         if (m_status_outputs.empty() || m_status_announced ||
-            m_status_written == m_status_version) {
+            !m_status_behind) {
           return;
         }
         // Before telling, so a read as it is told rearms it.
@@ -2767,7 +2717,7 @@ class BuildDirectoryTree::Impl {
         return false;
       }
       m_status_announced = false;
-      behind = m_status_written != m_status_version;
+      behind = m_status_behind;
     }
     if (behind) {
       // Not announced: this reader is about to read it.
@@ -2786,7 +2736,7 @@ class BuildDirectoryTree::Impl {
     {
       const std::lock_guard lock(m_mutex);
       // Up to date either way, so nothing waits on it.
-      m_status_written = m_status_version;
+      m_status_behind = false;
       if (m_status_outputs.empty()) {
         return {};
       }
@@ -2803,26 +2753,12 @@ class BuildDirectoryTree::Impl {
     if (outputs.empty()) {
       return {};
     }
-    note_status_hash(report);
     // Outside m_mutex, as write_file notifies m_structure's subscribers.
     const auto now = std::chrono::file_clock::now();
     for (const Path& output : outputs) {
       m_structure.write_file(output, report, now);
     }
     return outputs;
-  }
-
-  // Keeps the hash of @a report as that of every `status` output, for a build
-  // that reads one, as finish_build does for other outputs.
-  void note_status_hash(const std::string& report) {
-    if (m_cache == nullptr) {
-      return;
-    }
-    const std::string hash = BuildCache::hash(report);
-    const std::lock_guard lock(m_mutex);
-    for (const Path& output : m_status_outputs) {
-      m_hashes.insert_or_assign(output, hash);
-    }
   }
 
   // The stamp of @a input, a path with nothing at it, or a directory listing
@@ -3536,11 +3472,11 @@ class BuildDirectoryTree::Impl {
   }
 
   // Reloads the manifest, as @a output - a generated manifest - was just
-  // built: at once, if nothing holds the gate, or else once whatever does
-  // lets go of it. Applying the rules may start a build that finishes here,
-  // on this thread, and comes back to this - but then with the gate held, so
-  // it only asks for a reload once the reload under way is done, and ends.
-  // NOLINTNEXTLINE(misc-no-recursion): as above
+  // built: at once, waiting for the gate if another thread holds it, or
+  // else once the work under way on this thread is done. Applying the rules may
+  // start a build that finishes here, on this thread, and comes back to this -
+  // but then with the gate busy, so it only asks for a reload once the reload
+  // under way is done, and ends. NOLINTNEXTLINE(misc-no-recursion): as above
   void reload_after_build(const Path& output) {
     {
       const std::lock_guard lock(m_mutex);
@@ -3548,15 +3484,15 @@ class BuildDirectoryTree::Impl {
         return;
       }
     }
-    if (GateHeld::holds(this)) {
-      m_reload_pending = true;
-      return;
-    }
     const std::lock_guard lock(m_gate->mutex);
     if (!m_gate->open) {
       return;
     }
-    const GateHeld held(this);
+    if (m_gate->busy) {
+      m_reload_pending = true;
+      return;
+    }
+    const ScopeGuard working = m_gate->work();
     reload_manifest();
     run_pending_reloads();
   }
@@ -3565,7 +3501,7 @@ class BuildDirectoryTree::Impl {
   // held, until none was. @pre The gate is held.
   // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void run_pending_reloads() {
-    while (m_reload_pending.exchange(false)) {
+    while (std::exchange(m_reload_pending, false)) {
       reload_manifest();
     }
   }
@@ -3682,7 +3618,9 @@ class BuildDirectoryTree::Impl {
             // A failure of what it used to run says nothing of what it runs
             // now; one that is watched rebuilds at once, showing as building.
             m_failures.erase(output);
-            m_standing_failures.erase(output);
+            if (Manifest::is_report(command.action)) {
+              m_hashes.erase(output);
+            }
             if (command.action == Manifest::Action::Status) {
               // Built by nobody: it holds the report from now on.
               m_stale.erase(output);
@@ -3704,7 +3642,6 @@ class BuildDirectoryTree::Impl {
           m_unread_since.erase(output);
           m_hashes.erase(output);
           m_failures.erase(output);
-          m_standing_failures.erase(output);
           m_snapshots.erase(output);
           m_baselines.erase(output);
           ++m_invalidations[output];
@@ -3748,12 +3685,6 @@ class BuildDirectoryTree::Impl {
         }
         if (!now_status.empty()) {
           report = status_report_locked();
-          if (m_cache != nullptr) {
-            const std::string hash = BuildCache::hash(report);
-            for (const Path& output : m_status_outputs) {
-              m_hashes.insert_or_assign(output, hash);
-            }
-          }
         }
       }
 
@@ -3968,7 +3899,10 @@ class BuildDirectoryTree::Impl {
           continue;
         }
         m_stale.insert(output);
-        m_standing_failures.erase(output);
+        if (const auto failure = m_failures.find(output);
+            failure != m_failures.end()) {
+          failure->second.stands = false;
+        }
         ++m_invalidations[output];
         const bool abandons = m_active_builds.contains(output) &&
                               abandon_locked(output, abandoned);
