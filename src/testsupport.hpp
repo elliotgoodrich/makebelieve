@@ -75,10 +75,10 @@ class HoldingTree : public ForwardingTree {
   /// What waits.
   struct Holds {
     /// Opens of the paths this matches.
-    std::function<bool(Path)> opens;
+    std::function<bool(const Path&)> opens;
 
     /// Reads of files opened at the paths this matches.
-    std::function<bool(Path)> reads;
+    std::function<bool(const Path&)> reads;
 
     /// Lookups beneath this directory and listings of it or beneath it, for
     /// a requester: a look on nobody's behalf never waits.
@@ -118,7 +118,7 @@ class HoldingTree : public ForwardingTree {
   Holds m_holds;
   std::unique_ptr<State> m_state;
 
-  [[nodiscard]] bool holds_look(Path path,
+  [[nodiscard]] bool holds_look(const Path& path,
                                 bool listing,
                                 const OpenContext& context) const;
 };

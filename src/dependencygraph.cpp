@@ -23,7 +23,7 @@ namespace makebelieve {
 namespace {
 
 // @a path as printed, with the root of the source - the empty path - as `.`.
-std::string display(Path path) {
+std::string display(const Path& path) {
   return path.empty() ? "." : std::format("{}", path);
 }
 
@@ -88,7 +88,7 @@ DependencyGraph::DependencyGraph(std::span<const BuildCache::Record> records) {
   }
 }
 
-std::size_t DependencyGraph::intern(Path name) {
+std::size_t DependencyGraph::intern(const Path& name) {
   const auto [it, added] =
       m_by_key.try_emplace(FileSystemUtil::path_key(name), m_nodes.size());
   if (added) {

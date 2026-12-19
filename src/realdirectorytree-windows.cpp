@@ -208,17 +208,17 @@ class RealDirectoryTree::Impl {
   Impl& operator=(Impl&&) = delete;
 
   [[nodiscard]] std::expected<EntryInfo, std::error_code> status(
-      Path path) const;
+      const Path& path) const;
   [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls(
-      Path path) const;
+      const Path& path) const;
   [[nodiscard]] std::expected<std::shared_ptr<const OpenedFile>,
                               std::error_code>
-  open_file(Path path) const;
+  open_file(const Path& path) const;
   [[nodiscard]] Subscription subscribe_to_changes(
       const std::function<void(const DirectoryTreeDiff&)>& callback) const;
 
  private:
-  [[nodiscard]] std::filesystem::path resolve(Path path) const;
+  [[nodiscard]] std::filesystem::path resolve(const Path& path) const;
 
   // Opens the root for change notifications, issues the first read, and starts
   // waiting on it. Called once, from the first subscribe_to_changes(), with
@@ -239,12 +239,12 @@ class RealDirectoryTree::Impl {
   void notify_subscribers(const DirectoryTreeDiff& diff) const;
 };
 
-std::filesystem::path RealDirectoryTree::Impl::resolve(Path path) const {
+std::filesystem::path RealDirectoryTree::Impl::resolve(const Path& path) const {
   return path.empty() ? m_root : m_root / path.native();
 }
 
 std::expected<EntryInfo, std::error_code> RealDirectoryTree::Impl::status(
-    Path path) const {
+    const Path& path) const {
   const std::filesystem::path absolute = resolve(path);
   WIN32_FILE_ATTRIBUTE_DATA data{};
   if (!GetFileAttributesExW(absolute.c_str(), GetFileExInfoStandard, &data)) {
@@ -255,7 +255,7 @@ std::expected<EntryInfo, std::error_code> RealDirectoryTree::Impl::status(
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code>
-RealDirectoryTree::Impl::ls(Path path) const {
+RealDirectoryTree::Impl::ls(const Path& path) const {
   const std::filesystem::path resolved = resolve(path);
   // FindExInfoBasic skips the 8.3 short name, which we never use, and
   // LARGE_FETCH batches directory reads. Both matter for the wide directories a
@@ -281,7 +281,7 @@ RealDirectoryTree::Impl::ls(Path path) const {
     if (name == L"." || name == L"..") {
       continue;
     }
-    entries.emplace_back(name,
+    entries.emplace_back(Path::intern(path, name),
                          make_info(data.dwFileAttributes, data.nFileSizeHigh,
                                    data.nFileSizeLow, data.ftLastWriteTime));
   } while (FindNextFileW(find, &data));
@@ -416,18 +416,19 @@ RealDirectoryTree::RealDirectoryTree(const std::filesystem::path& root,
 RealDirectoryTree::~RealDirectoryTree() = default;
 
 std::expected<EntryInfo, std::error_code> RealDirectoryTree::status_sync(
-    Path path,
+    const Path& path,
     const OpenContext& /*context*/) const {
   return m_impl->status(path);
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code>
-RealDirectoryTree::ls_sync(Path path, const OpenContext& /*context*/) const {
+RealDirectoryTree::ls_sync(const Path& path,
+                           const OpenContext& /*context*/) const {
   return m_impl->ls(path);
 }
 
 std::expected<std::shared_ptr<const OpenedFile>, std::error_code>
-RealDirectoryTree::Impl::open_file(Path path) const {
+RealDirectoryTree::Impl::open_file(const Path& path) const {
   const std::filesystem::path resolved = resolve(path);
   std::expected<std::shared_ptr<const OpenedFile>, std::error_code> opened =
       OpenedFileUtil::open(resolved);
@@ -443,20 +444,23 @@ RealDirectoryTree::Impl::open_file(Path path) const {
 
 StatusSender RealDirectoryTree::status(Path path,
                                        const OpenContext& context) const {
-  return stdexec::just() | stdexec::then([this, path, context] {
+  return stdexec::just() |
+         stdexec::then([this, path = std::move(path), context] {
            return status_sync(path, context);
          });
 }
 
 ListSender RealDirectoryTree::ls(Path path, const OpenContext& context) const {
-  return stdexec::just() | stdexec::then([this, path, context] {
+  return stdexec::just() |
+         stdexec::then([this, path = std::move(path), context] {
            return ls_sync(path, context);
          });
 }
 
 OpenSender RealDirectoryTree::open(Path path, const OpenContext&) const {
-  return stdexec::just() |
-         stdexec::then([this, path] { return m_impl->open_file(path); });
+  return stdexec::just() | stdexec::then([this, path = std::move(path)] {
+           return m_impl->open_file(path);
+         });
 }
 
 Subscription RealDirectoryTree::subscribe_to_changes(

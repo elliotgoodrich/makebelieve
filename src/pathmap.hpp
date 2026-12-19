@@ -27,21 +27,25 @@ class PathMap {
   // of that subtree compare equivalent, and every other key as a path does.
   // Ordering is unaffected, since a subtree's keys are adjacent.
   struct Subtree {
-    Path root;
+    const Path& root;
   };
 
   struct Less {
     using is_transparent = void;
 
-    [[nodiscard]] bool operator()(Path a, Path b) const { return a < b; }
+    [[nodiscard]] bool operator()(const Path& a, const Path& b) const {
+      return a < b;
+    }
 
     // Whatever is beneath the root compares no less than it, so only what
     // comes before the root comes before its subtree.
-    [[nodiscard]] bool operator()(Path key, Subtree subtree) const {
+    [[nodiscard]] bool operator()(const Path& key,
+                                  const Subtree& subtree) const {
       return key < subtree.root;
     }
 
-    [[nodiscard]] bool operator()(Subtree subtree, Path key) const {
+    [[nodiscard]] bool operator()(const Subtree& subtree,
+                                  const Path& key) const {
       return subtree.root < key && !key.is_within(subtree.root);
     }
   };
@@ -67,37 +71,40 @@ class PathMap {
   [[nodiscard]] std::size_t size() const { return m_map.size(); }
   [[nodiscard]] bool empty() const { return m_map.empty(); }
 
-  [[nodiscard]] iterator find(Path path) { return m_map.find(path); }
-  [[nodiscard]] const_iterator find(Path path) const {
+  [[nodiscard]] iterator find(const Path& path) { return m_map.find(path); }
+  [[nodiscard]] const_iterator find(const Path& path) const {
     return m_map.find(path);
   }
-  [[nodiscard]] bool contains(Path path) const { return m_map.contains(path); }
+  [[nodiscard]] bool contains(const Path& path) const {
+    return m_map.contains(path);
+  }
 
-  T& operator[](Path path) { return m_map[path]; }
+  T& operator[](const Path& path) { return m_map[path]; }
 
   template <class Value>
     requires std::assignable_from<T&, Value&&> &&
              std::constructible_from<T, Value&&>
-  std::pair<iterator, bool> insert_or_assign(Path path, Value&& value) {
+  std::pair<iterator, bool> insert_or_assign(const Path& path, Value&& value) {
     return m_map.insert_or_assign(path, std::forward<Value>(value));
   }
 
-  std::size_t erase(Path path) { return m_map.erase(path); }
+  std::size_t erase(const Path& path) { return m_map.erase(path); }
   iterator erase(const_iterator position) { return m_map.erase(position); }
 
   /// The entry for @a path, if there is one, followed by every entry beneath
   /// it, in order.
-  [[nodiscard]] std::ranges::subrange<iterator> subtree(Path path) {
+  [[nodiscard]] std::ranges::subrange<iterator> subtree(const Path& path) {
     const auto [first, last] = m_map.equal_range(Subtree{path});
     return {first, last};
   }
-  [[nodiscard]] std::ranges::subrange<const_iterator> subtree(Path path) const {
+  [[nodiscard]] std::ranges::subrange<const_iterator> subtree(
+      const Path& path) const {
     const auto [first, last] = m_map.equal_range(Subtree{path});
     return {first, last};
   }
 
   /// Erases the entries subtree() gives for @a path, returning how many.
-  std::size_t erase_subtree(Path path) {
+  std::size_t erase_subtree(const Path& path) {
     const auto [first, last] = m_map.equal_range(Subtree{path});
     const auto erased = static_cast<std::size_t>(std::distance(first, last));
     m_map.erase(first, last);
@@ -169,7 +176,8 @@ class PathMap {
   /// Each entry one element beneath @a path, in order. Skips what lies
   /// deeper, so iterating it costs a lookup for each entry directly in
   /// @a path, and for each directory directly in it with no entry of its own.
-  [[nodiscard]] std::ranges::subrange<ChildIterator> children(Path path) const {
+  [[nodiscard]] std::ranges::subrange<ChildIterator> children(
+      const Path& path) const {
     auto [first, last] = m_map.equal_range(Subtree{path});
     if (first != last && first->first == path) {
       ++first;
@@ -191,7 +199,7 @@ class PathMap {
     friend class PathMap;
 
     AncestorIterator(const Map& map, Path path)
-        : m_map(&map), m_probe(path), m_it(map.find(m_probe)) {
+        : m_map(&map), m_probe(std::move(path)), m_it(map.find(m_probe)) {
       settle();
     }
 
@@ -244,7 +252,7 @@ class PathMap {
   /// directory on the way from it to the root that has one, nearest first.
   [[nodiscard]] std::ranges::subrange<AncestorIterator, std::default_sentinel_t>
   ancestors(Path path) const {
-    return {AncestorIterator(m_map, path), std::default_sentinel};
+    return {AncestorIterator(m_map, std::move(path)), std::default_sentinel};
   }
 
   [[nodiscard]] friend bool operator==(const PathMap&,

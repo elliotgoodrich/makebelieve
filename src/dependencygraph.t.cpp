@@ -17,11 +17,11 @@ using Options = DependencyGraph::Options;
 using Prefix = DependencyGraph::Prefix;
 
 BuildCache::Input input(Path path, Kind kind) {
-  return BuildCache::Input{.path = path, .kind = kind};
+  return BuildCache::Input{.path = std::move(path), .kind = kind};
 }
 
 BuildCache::Record record(Path output, std::vector<BuildCache::Input> inputs) {
-  return BuildCache::Record{.command = Command{.output = output,
+  return BuildCache::Record{.command = Command{.output = std::move(output),
                                                .action = Manifest::Action::Run,
                                                .text = "c"},
                             .hash = {},

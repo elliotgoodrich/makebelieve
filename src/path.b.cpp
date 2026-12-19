@@ -9,6 +9,7 @@
 #include <boost_unordered.hpp>
 #include <stdexec/execution.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -67,11 +68,15 @@ void interner(benchmark::State& state, Probe probe) {
     const std::string name = "source-" + std::to_string(i) + ".cpp";
     names.emplace_back(name.begin(), name.end());
   }
+  // Keep the same live names for every implementation. Allocate the handles
+  // before sampling memory and keep their backing array after clearing it.
+  std::vector<Path> live(k_interner_count);
   const std::size_t before = Path::component_count();
   if (probe != Probe::insert) {
-    for (Path parent : parents) {
+    std::size_t i = 0;
+    for (const Path& parent : parents) {
       for (const PathString& name : names) {
-        (void)Path::intern(parent, name);
+        live[i++] = Path::intern(parent, name);
       }
     }
   }
@@ -85,9 +90,11 @@ void interner(benchmark::State& state, Probe probe) {
   std::size_t index = 0;
   std::size_t found = 0;
   for (auto _ : state) {
-    const Path parent = parents[index / k_interner_width];
+    const Path& parent = parents[index / k_interner_width];
     const PathName name = names[index % k_interner_width];
-    if (probe == Probe::insert || probe == Probe::reintern) {
+    if (probe == Probe::insert) {
+      live[index] = Path::intern(parent, name);
+    } else if (probe == Probe::reintern) {
       Path result = Path::intern(parent, name);
       benchmark::DoNotOptimize(result);
     } else {
@@ -102,8 +109,52 @@ void interner(benchmark::State& state, Probe probe) {
   }
   if (probe == Probe::insert) {
     report_memory(state, memory);
+    const std::chrono::steady_clock::time_point start =
+        std::chrono::steady_clock::now();
+    live.clear();
+    state.counters["release_ms"] = std::chrono::duration<double, std::milli>(
+                                       std::chrono::steady_clock::now() - start)
+                                       .count();
+    state.counters["retained_bytes"] = static_cast<double>(resident() - memory);
+    state.counters["retained_components"] =
+        static_cast<double>(Path::component_count() - before);
   }
   state.SetItemsProcessed(state.iterations());
+}
+
+// Keep the root alive across batches of temporary directories. Include
+// releasing each batch in the time and sample memory after the last one.
+void temporary_paths(benchmark::State& state) {
+  const Path root = Path("temporary") / std::to_string(Path::component_count());
+  std::vector<PathString> names;
+  std::vector<Path> files;
+  files.reserve(k_interner_width);
+  for (std::size_t i = 0; i < k_interner_width; ++i) {
+    const std::string name = "source-" + std::to_string(i) + ".cpp";
+    names.emplace_back(name.begin(), name.end());
+  }
+  const std::size_t before = Path::component_count();
+  const long long memory = resident();
+  std::size_t batch = 0;
+  while (state.KeepRunningBatch(k_interner_width)) {
+    const Path dir = root / std::to_string(batch++);
+    for (const PathString& name : names) {
+      files.push_back(Path::intern(dir, name));
+    }
+    files.clear();
+  }
+  state.counters["retained_bytes"] = static_cast<double>(resident() - memory);
+  state.counters["retained_components"] =
+      static_cast<double>(Path::component_count() - before);
+  state.SetItemsProcessed(state.iterations());
+}
+
+void copy_path(benchmark::State& state) {
+  const Path path = "source/library/detail/header.hpp";
+  for (auto _ : state) {
+    Path copy = path;
+    benchmark::DoNotOptimize(copy);
+  }
 }
 
 // Run one batch per fixture so every output is built exactly once. Batch
@@ -135,7 +186,7 @@ void dependencies(benchmark::State& state) {
   const auto before = resident();
   std::size_t bytes = 0;
   while (state.KeepRunningBatch(k_outputs)) {
-    for (const Path name : names) {
+    for (const Path& name : names) {
       bytes += DirectoryTreeUtil::wait_read(
                    DirectoryTreeUtil::read_whole(tree, name))
                    .value()
@@ -174,13 +225,13 @@ struct Requests {
     for (Path at = base; !at.empty(); at = at.parent()) {
       parents.push_back(at);
     }
-    for (const Path parent : std::views::reverse(parents)) {
+    for (const Path& parent : std::views::reverse(parents)) {
       tree.make_directory(parent);
     }
-    for (const Path dir : dirs) {
+    for (const Path& dir : dirs) {
       tree.make_directory(dir);
     }
-    for (const Path file : files) {
+    for (const Path& file : files) {
       tree.write_file(file, "x");
     }
   }
@@ -263,7 +314,7 @@ void remove_subtrees(benchmark::State& state) {
   InMemoryDirectoryTree tree;
   requests.populate(tree);
   while (state.KeepRunningBatch(k_groups)) {
-    for (const Path dir : requests.dirs) {
+    for (const Path& dir : requests.dirs) {
       tree.remove(dir);
     }
   }
@@ -289,6 +340,12 @@ BENCHMARK_CAPTURE(interner, hit, Probe::hit)
 BENCHMARK_CAPTURE(interner, miss, Probe::miss)
     ->Iterations(k_interner_count)
     ->MeasureProcessCPUTime();
+BENCHMARK(temporary_paths)
+    ->Iterations(k_interner_count)
+    ->MeasureProcessCPUTime();
+BENCHMARK(copy_path)->Iterations(20'000'000)->MeasureProcessCPUTime();
+// Every thread updates the same reference count.
+BENCHMARK(copy_path)->Iterations(2'000'000)->Threads(8)->UseRealTime();
 BENCHMARK(dependencies)
     ->ArgName("headers")
     ->Arg(0)
@@ -307,6 +364,8 @@ BENCHMARK(index_lookup)
     ->MeasureProcessCPUTime();
 BENCHMARK(populate)->Iterations(k_files)->MeasureProcessCPUTime();
 BENCHMARK(status)->Iterations(k_files * 8)->MeasureProcessCPUTime();
+// Each thread has its own tree, but they share every path.
+BENCHMARK(status)->Iterations(k_files * 8)->Threads(8)->UseRealTime();
 BENCHMARK(list)->Iterations(k_files)->MeasureProcessCPUTime();
 BENCHMARK(remove_subtrees)->Iterations(k_groups)->MeasureProcessCPUTime();
 

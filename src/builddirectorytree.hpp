@@ -137,7 +137,7 @@ class BuildDirectoryTree : public DirectoryTree {
   // Pimpl not necessary but kind of nice to keep things rebuilding quickly
   class Impl;
   std::unique_ptr<Impl> m_impl;
-  [[nodiscard]] bool needs_lookup(Path prefix,
+  [[nodiscard]] bool needs_lookup(const Path& prefix,
                                   const OpenContext& context) const override;
 
   friend class BuildDirectoryTreeTestUtil;
@@ -256,13 +256,13 @@ class BuildDirectoryTree : public DirectoryTree {
   /// waiting for any hold - and so maybe as it was before what a hold waits
   /// for is built. Recorded as status() records it.
   [[nodiscard]] std::expected<EntryInfo, std::error_code> status_sync(
-      Path path,
+      const Path& path,
       const OpenContext& context = {}) const;
 
   /// The entries of the directory at @a path as they are now, as status_sync()
   /// is to status().
   [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls_sync(
-      Path path,
+      const Path& path,
       const OpenContext& context = {}) const;
 
   using DirectoryTree::open;

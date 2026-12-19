@@ -27,15 +27,15 @@ ForwardingTree::ForwardingTree(const DirectoryTree& inner) : m_inner(inner) {}
 
 StatusSender ForwardingTree::status(Path path,
                                     const OpenContext& context) const {
-  return m_inner.status(path, context);
+  return m_inner.status(std::move(path), context);
 }
 
 ListSender ForwardingTree::ls(Path path, const OpenContext& context) const {
-  return m_inner.ls(path, context);
+  return m_inner.ls(std::move(path), context);
 }
 
 OpenSender ForwardingTree::open(Path path, const OpenContext& context) const {
-  return m_inner.open(path, context);
+  return m_inner.open(std::move(path), context);
 }
 
 Subscription ForwardingTree::subscribe_to_changes(
@@ -241,7 +241,7 @@ void HoldingTree::hold() {
   m_state->released = false;
 }
 
-bool HoldingTree::holds_look(Path path,
+bool HoldingTree::holds_look(const Path& path,
                              bool listing,
                              const OpenContext& context) const {
   if (!m_holds.looks_beneath.has_value() || context.requester_pid == 0) {

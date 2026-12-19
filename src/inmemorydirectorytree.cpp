@@ -107,7 +107,7 @@ class InMemoryDirectoryTree::Impl {
       m_subscribers;
 
  public:
-  void write_file(Path path, StoredFile file) {
+  void write_file(const Path& path, StoredFile file) {
     assert(!path.empty() && "write_file() needs a path under the root");
 
     DirectoryTreeDiff diff;
@@ -131,7 +131,8 @@ class InMemoryDirectoryTree::Impl {
     notify_subscribers(diff);
   }
 
-  void make_directory(Path path, std::chrono::file_clock::time_point mtime) {
+  void make_directory(const Path& path,
+                      std::chrono::file_clock::time_point mtime) {
     assert(!path.empty() && "make_directory() needs a path under the root");
 
     DirectoryTreeDiff diff;
@@ -149,7 +150,7 @@ class InMemoryDirectoryTree::Impl {
     notify_subscribers(diff);
   }
 
-  void remove(Path path) {
+  void remove(const Path& path) {
     assert(!path.empty() && "remove() must not target the root");
 
     DirectoryTreeDiff diff;
@@ -180,14 +181,14 @@ class InMemoryDirectoryTree::Impl {
       siblings[index] = last;
       m_entries.at(last).child_index = index;
       siblings.pop_back();
-      for (const Path current : removed) {
+      for (const Path& current : removed) {
         m_entries.erase(current);
       }
     }
     notify_subscribers(diff);
   }
 
-  void set_mtime(Path path, std::chrono::file_clock::time_point mtime) {
+  void set_mtime(const Path& path, std::chrono::file_clock::time_point mtime) {
     DirectoryTreeDiff diff;
     {
       const std::unique_lock lock(m_mutex);
@@ -213,7 +214,7 @@ class InMemoryDirectoryTree::Impl {
   }
 
   [[nodiscard]] std::expected<EntryInfo, std::error_code> status(
-      Path path) const {
+      const Path& path) const {
     const std::shared_lock lock(m_mutex);
     const auto it = m_entries.find(path);
     if (it == m_entries.end()) {
@@ -224,7 +225,7 @@ class InMemoryDirectoryTree::Impl {
   }
 
   [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls(
-      Path path) const {
+      const Path& path) const {
     const std::shared_lock lock(m_mutex);
     const auto it = m_entries.find(path);
     const auto* directory = it == m_entries.end()
@@ -237,16 +238,16 @@ class InMemoryDirectoryTree::Impl {
 
     std::vector<TreeEntry> entries;
     entries.reserve(directory->children.size());
-    for (const Path child : directory->children) {
+    for (const Path& child : directory->children) {
       entries.push_back(
-          {.name = child.filename(), .info = m_entries.at(child).entry_info()});
+          {.path = child, .info = m_entries.at(child).entry_info()});
     }
     return entries;
   }
 
   [[nodiscard]] std::expected<std::shared_ptr<const OpenedFile>,
                               std::error_code>
-  open_file(Path path) const {
+  open_file(const Path& path) const {
     const std::shared_lock lock(m_mutex);
     const auto it = m_entries.find(path);
     if (it == m_entries.end()) {
@@ -271,7 +272,7 @@ class InMemoryDirectoryTree::Impl {
   }
 
  private:
-  void add_entry(Path key, Node node) {
+  void add_entry(const Path& key, Node node) {
     const auto parent = m_entries.find(key.parent());
     assert(parent != m_entries.end() &&
            std::holds_alternative<Directory>(parent->second.value) &&
@@ -310,7 +311,7 @@ InMemoryDirectoryTree::InMemoryDirectoryTree()
 InMemoryDirectoryTree::~InMemoryDirectoryTree() = default;
 
 void InMemoryDirectoryTree::write_file(
-    Path path,
+    const Path& path,
     std::string_view content,
     std::chrono::file_clock::time_point mtime) {
   m_impl->write_file(
@@ -318,57 +319,60 @@ void InMemoryDirectoryTree::write_file(
 }
 
 void InMemoryDirectoryTree::write_file(
-    Path path,
+    const Path& path,
     std::shared_ptr<const OpenedFile> content,
     FileInfo info) {
   m_impl->write_file(path, StoredFile(std::move(content), info));
 }
 
 void InMemoryDirectoryTree::make_directory(
-    Path path,
+    const Path& path,
     std::chrono::file_clock::time_point mtime) {
   m_impl->make_directory(path, mtime);
 }
 
-void InMemoryDirectoryTree::remove(Path path) {
+void InMemoryDirectoryTree::remove(const Path& path) {
   m_impl->remove(path);
 }
 
 void InMemoryDirectoryTree::set_mtime(
-    Path path,
+    const Path& path,
     std::chrono::file_clock::time_point mtime) {
   m_impl->set_mtime(path, mtime);
 }
 
 std::expected<EntryInfo, std::error_code> InMemoryDirectoryTree::status_sync(
-    Path path,
+    const Path& path,
     const OpenContext& /*context*/) const {
   return m_impl->status(path);
 }
 
 std::expected<std::vector<TreeEntry>, std::error_code>
-InMemoryDirectoryTree::ls_sync(Path path,
+InMemoryDirectoryTree::ls_sync(const Path& path,
                                const OpenContext& /*context*/) const {
   return m_impl->ls(path);
 }
 
 StatusSender InMemoryDirectoryTree::status(Path path,
                                            const OpenContext& context) const {
-  return stdexec::just() | stdexec::then([this, path, context] {
+  return stdexec::just() |
+         stdexec::then([this, path = std::move(path), context] {
            return status_sync(path, context);
          });
 }
 
 ListSender InMemoryDirectoryTree::ls(Path path,
                                      const OpenContext& context) const {
-  return stdexec::just() | stdexec::then([this, path, context] {
+  return stdexec::just() |
+         stdexec::then([this, path = std::move(path), context] {
            return ls_sync(path, context);
          });
 }
 
 OpenSender InMemoryDirectoryTree::open(Path path, const OpenContext&) const {
-  return stdexec::just() |
-         stdexec::then([this, path] { return m_impl->open_file(path); });
+  return stdexec::just() | stdexec::then([this, path = std::move(path)] {
+           return m_impl->open_file(path);
+         });
 }
 
 Subscription InMemoryDirectoryTree::subscribe_to_changes(

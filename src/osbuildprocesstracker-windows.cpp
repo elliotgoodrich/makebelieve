@@ -31,7 +31,7 @@ struct Record {
   Path output;
   HANDLE job;
 
-  Record(Path built, HANDLE handle) : output(built), job(handle) {}
+  Record(Path built, HANDLE handle) : output(std::move(built)), job(handle) {}
   Record(const Record&) = delete;
   Record& operator=(const Record&) = delete;
   Record(Record&&) = delete;
@@ -68,7 +68,7 @@ OsBuildProcessTracker::add(Path output, const ProcessHandle& process) {
   }
   const std::unique_lock lock(m_impl->mutex);
   const Token token = ++m_impl->last_token;
-  m_impl->records.try_emplace(token, output, job);
+  m_impl->records.try_emplace(token, std::move(output), job);
   return token;
 }
 

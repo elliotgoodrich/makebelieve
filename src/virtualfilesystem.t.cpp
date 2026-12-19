@@ -782,7 +782,7 @@ class FailingReadTree : public makebelieve::ForwardingTree {
       Path path,
       const makebelieve::OpenContext& context) const override {
     return TestSupportUtil::read_through(
-        ForwardingTree::open(path, context),
+        ForwardingTree::open(std::move(path), context),
         [error = m_error](const makebelieve::OpenedFile&, makebelieve::Offset,
                           std::size_t) -> makebelieve::ReadSender {
           return stdexec::just(error) |
@@ -815,7 +815,7 @@ class FailingStatusTree : public makebelieve::ForwardingTree {
           std::expected<makebelieve::EntryInfo, std::error_code>(
               std::unexpected(m_error)));
     }
-    return ForwardingTree::status(path, context);
+    return ForwardingTree::status(std::move(path), context);
   }
 };
 
@@ -837,7 +837,7 @@ class SettleOnOpenTree : public makebelieve::ForwardingTree {
       const makebelieve::OpenContext& context) const override {
     ++m_opens;
     m_inner.write_file(path, m_final);
-    return ForwardingTree::open(path, context);
+    return ForwardingTree::open(std::move(path), context);
   }
 };
 
@@ -846,11 +846,11 @@ class SettleOnOpenTree : public makebelieve::ForwardingTree {
 makebelieve::HoldingTree::Holds everything_held() {
   return {
       .opens =
-          [](Path path) {
+          [](const Path& path) {
             return std::format("{:f}", path).starts_with("park");
           },
       .reads =
-          [](Path path) {
+          [](const Path& path) {
             return std::format("{:f}", path).starts_with("readpark");
           },
       .looks_beneath = "held",
@@ -956,7 +956,7 @@ class InlineStopTree : public makebelieve::ForwardingTree {
       return InlineStopSender<std::shared_ptr<const makebelieve::OpenedFile>>{
           &started, m_stopped};
     }
-    return ForwardingTree::open(path, context);
+    return ForwardingTree::open(std::move(path), context);
   }
 };
 #endif
@@ -1790,7 +1790,7 @@ class CountingTree final : public ForwardingTree {
   [[nodiscard]] OpenSender open(Path path,
                                 const OpenContext& context) const override {
     return TestSupportUtil::read_through(
-        ForwardingTree::open(path, context),
+        ForwardingTree::open(std::move(path), context),
         [reads = m_reads](const OpenedFile& file, Offset offset,
                           std::size_t size) {
           ++*reads;
@@ -1829,7 +1829,7 @@ class SubtreeAnnouncingTree final : public makebelieve::ForwardingTree {
   explicit SubtreeAnnouncingTree(const makebelieve::DirectoryTree& inner)
       : ForwardingTree(inner) {}
 
-  void announce_subtree(Path path) const {
+  void announce_subtree(const Path& path) const {
     std::function<void(const makebelieve::DirectoryTreeDiff&)> callback;
     {
       const std::lock_guard lock(m_mutex);

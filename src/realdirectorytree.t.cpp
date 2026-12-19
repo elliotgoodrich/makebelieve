@@ -94,7 +94,8 @@ std::vector<std::string> sorted_names(
   std::vector<std::string> names;
   names.reserve(entries.size());
   for (const makebelieve::TreeEntry& entry : entries) {
-    names.push_back(std::format("{}", entry.name));
+    names.push_back(
+        std::format("{}", entry.path.relative_to(entry.path.parent())));
   }
   std::sort(names.begin(), names.end());
   return names;
@@ -348,15 +349,15 @@ TEST_F(RealDirectoryTree, LsAgreesWithStatusForEveryChild) {
 
   for (const makebelieve::TreeEntry& entry : *listing) {
     const std::expected<makebelieve::EntryInfo, std::error_code> direct =
-        tree().status_sync(entry.name);
+        tree().status_sync(entry.path);
     ASSERT_TRUE(direct.has_value())
-        << std::format("{}", entry.name) << ": " << direct.error().message();
+        << std::format("{}", entry.path) << ": " << direct.error().message();
     ASSERT_EQ(entry.info.index(), direct->index())
-        << std::format("{}", entry.name);
+        << std::format("{}", entry.path);
 
     if (const auto* file = std::get_if<makebelieve::FileInfo>(&entry.info)) {
       EXPECT_EQ(file->size, std::get<makebelieve::FileInfo>(*direct).size)
-          << std::format("{}", entry.name);
+          << std::format("{}", entry.path);
     }
   }
 }
@@ -624,7 +625,7 @@ class ChangeLog {
   }
 
   // Waits (bounded) until a diff names @a path itself, in any of its sets.
-  [[nodiscard]] bool wait_for_entry(Path path) {
+  [[nodiscard]] bool wait_for_entry(const Path& path) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
       return diff.everything_dirty || diff.changed_paths.contains(path) ||
              diff.changed_listings.contains(path) ||
@@ -633,21 +634,21 @@ class ChangeLog {
   }
 
   // Waits (bounded) until a diff names @a path as a file written.
-  [[nodiscard]] bool wait_for_write(Path path) {
+  [[nodiscard]] bool wait_for_write(const Path& path) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
       return diff.everything_dirty || diff.changed_paths.contains(path);
     });
   }
 
   // Waits (bounded) until a diff names @a path as having come or gone.
-  [[nodiscard]] bool wait_for_subtree(Path path) {
+  [[nodiscard]] bool wait_for_subtree(const Path& path) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
       return diff.everything_dirty || diff.changed_subtrees.contains(path);
     });
   }
 
   // Waits (bounded) until a diff names @a directory's entries as changed.
-  [[nodiscard]] bool wait_for_child_list(Path directory) {
+  [[nodiscard]] bool wait_for_child_list(const Path& directory) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
       return diff.everything_dirty || diff.changed_listings.contains(directory);
     });

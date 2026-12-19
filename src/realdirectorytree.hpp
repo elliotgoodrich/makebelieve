@@ -43,13 +43,13 @@ class RealDirectoryTree : public DirectoryTree {
   /// Returns entry at @a path, or an error_code when it is missing,
   /// unreachable.
   [[nodiscard]] std::expected<EntryInfo, std::error_code> status_sync(
-      Path path,
+      const Path& path,
       const OpenContext& context = {}) const;
 
   /// Returns the children of @a path, or an error_code when it cannot be
   /// listed. An existing but empty directory yields an empty vector.
   [[nodiscard]] std::expected<std::vector<TreeEntry>, std::error_code> ls_sync(
-      Path path,
+      const Path& path,
       const OpenContext& context = {}) const;
 
   /// status_sync(), as a sender, which completes as soon as it starts.

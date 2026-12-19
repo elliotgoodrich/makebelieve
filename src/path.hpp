@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <atomic>
 #include <compare>
 #include <concepts>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace makebelieve {
 
@@ -43,31 +45,66 @@ concept NativePathSource = requires(const T& path) {
 
 /// A canonical tree-relative path. Repeated and trailing separators and
 /// dot components are discarded. Parent steps resolve to their ancestor.
-/// Equal paths share one immutable entry for the
-/// lifetime of the process. Copying, hashing and equality take constant time.
+/// Equal live paths share an entry.
+/// Each handle and each child keep their segment and its ancestors alive.
 class Path {
   struct Segment {
     const Segment* parent;
     std::uint16_t length;
     std::uint16_t depth;
+    mutable std::atomic<std::uint32_t> references{0};
     // Followed by length native code units, without a terminator.
+    [[nodiscard]] PathName filename() const noexcept {
+      return {reinterpret_cast<const PathChar*>(this + 1), length};
+    }
+    void retain() const noexcept {
+      references.fetch_add(1, std::memory_order_relaxed);
+    }
   };
   const Segment* m_segment = nullptr;
 
-  explicit Path(const Segment* segment) : m_segment(segment) {}
-  [[nodiscard]] Path append(Path path) const;
+  explicit Path(const Segment* segment) noexcept : m_segment(segment) {
+    if (m_segment) {
+      m_segment->retain();
+    }
+  }
+  static void release_last(const Segment* segment) noexcept;
+  [[nodiscard]] const Segment* at_depth(std::uint32_t depth) const noexcept;
+  [[nodiscard]] Path append(const Path& path) const;
   struct Interner;
   static Interner& interner();
 
-  friend std::size_t hash_value(Path path) noexcept {
+  friend std::size_t hash_value(const Path& path) noexcept {
     return std::hash<const void*>{}(path.m_segment);
   }
 
  public:
   /// The empty path, the root of the whole tree.
   Path() = default;
+  Path(const Path& other) noexcept : Path(other.m_segment) {}
+  Path(Path&& other) noexcept
+      : m_segment(std::exchange(other.m_segment, nullptr)) {}
+  Path& operator=(Path other) noexcept {
+    std::swap(m_segment, other.m_segment);
+    return *this;
+  }
+  ~Path() {
+    if (!m_segment) {
+      return;
+    }
+    // Keep the final reference until lookup is excluded by the table lock.
+    std::uint32_t count = m_segment->references.load(std::memory_order_relaxed);
+    while (count != 1) {
+      if (m_segment->references.compare_exchange_weak(
+              count, count - 1, std::memory_order_release,
+              std::memory_order_relaxed)) {
+        return;
+      }
+    }
+    release_last(m_segment);
+  }
   bool operator==(const Path&) const = default;
-  std::strong_ordering operator<=>(Path other) const noexcept;
+  std::strong_ordering operator<=>(const Path& other) const noexcept;
 
   /// Parse UTF-8 from a manifest or command line. Reject rooted paths and
   /// attempts to step above the root.
@@ -82,7 +119,7 @@ class Path {
 
   /// Drops the prefix up to and including ancestor.
   /// @pre This path is within ancestor.
-  [[nodiscard]] Path relative_to(Path ancestor) const;
+  [[nodiscard]] Path relative_to(const Path& ancestor) const;
 
   /// Whether this is the root of the whole tree.
   [[nodiscard]] bool empty() const noexcept { return !m_segment; }
@@ -95,14 +132,13 @@ class Path {
   [[nodiscard]] std::uint32_t depth() const noexcept {
     return empty() ? 0 : m_segment->depth;
   }
-  /// The last component, empty only for the root.
+  /// The last component, empty only for the root. Keep a Path to this
+  /// component or a descendant alive while using the returned view.
   [[nodiscard]] PathName filename() const noexcept {
-    return empty() ? PathName{}
-                   : PathName(reinterpret_cast<const PathChar*>(m_segment + 1),
-                              m_segment->length);
+    return empty() ? PathName{} : m_segment->filename();
   }
   /// Whether this path is @a ancestor itself or lies beneath it.
-  [[nodiscard]] bool is_within(Path ancestor) const noexcept;
+  [[nodiscard]] bool is_within(const Path& ancestor) const noexcept;
 
   /// Returns an owning copy with native separators. Appends @a child if
   /// nonempty, so a lookup can try a filename without interning it.
@@ -117,7 +153,7 @@ class Path {
   // Only an existing Path takes this overload. Text must resolve parent
   // steps against this path before it is interned.
   template <std::same_as<Path> T>
-  [[nodiscard]] Path operator/(T path) const {
+  [[nodiscard]] Path operator/(const T& path) const {
     return append(path);
   }
   template <class Char, std::size_t N>
@@ -136,12 +172,13 @@ class Path {
   }
 
   /// Interns one nonempty component under parent.
-  [[nodiscard]] static Path intern(Path parent, PathName name);
+  [[nodiscard]] static Path intern(const Path& parent, PathName name);
   [[nodiscard]] static Path intern(PathName path) { return path; }
 
   /// Looks up a component or relative path without inserting anything.
   /// A hit says nothing about whether a particular tree contains this path.
-  [[nodiscard]] static std::optional<Path> find(Path parent, PathName name);
+  [[nodiscard]] static std::optional<Path> find(const Path& parent,
+                                                PathName name);
   [[nodiscard]] static std::optional<Path> find(PathName path);
   template <NativePathSource T>
   [[nodiscard]] static std::optional<Path> find(const T& path) {
@@ -155,7 +192,7 @@ class Path {
     return longest_prefix(path.native());
   }
 
-  /// Number of distinct (parent, name) pairs retained across the process.
+  /// Number of live components, including ancestors of live paths.
   [[nodiscard]] static std::size_t component_count();
 };
 
@@ -164,7 +201,7 @@ class Path {
 /// Hashes the identity of the interned entry. The hash is local to the process.
 template <>
 struct std::hash<makebelieve::Path> {
-  std::size_t operator()(makebelieve::Path path) const noexcept {
+  std::size_t operator()(const makebelieve::Path& path) const noexcept {
     return hash_value(path);
   }
 };
@@ -185,7 +222,7 @@ struct std::formatter<makebelieve::Path, char> {
     return it;
   }
 
-  std::format_context::iterator format(makebelieve::Path path,
+  std::format_context::iterator format(const makebelieve::Path& path,
                                        std::format_context& ctx) const;
 
  private:

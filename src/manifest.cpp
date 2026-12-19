@@ -583,7 +583,7 @@ constexpr std::string_view k_cwd_name = "%cwd";
 
 // @a text with every `@/` in it naming the directory @a prefix of `@/`
 // instead - as a command's are found, wherever they are.
-std::string with_prefix(std::string_view text, Path prefix) {
+std::string with_prefix(std::string_view text, const Path& prefix) {
   if (prefix.empty()) {
     return std::string(text);
   }

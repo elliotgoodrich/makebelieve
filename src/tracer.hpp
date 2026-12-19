@@ -60,7 +60,7 @@ class TraceText {
   }
 
   static void append(std::string& out, const std::filesystem::path& value);
-  static void append(std::string& out, Path value);
+  static void append(std::string& out, const Path& value);
   static void append(std::string& out, std::int64_t value);
 
   template <typename Value>
@@ -195,13 +195,13 @@ class Tracer {
   /// @link end. Spans on one lane must not overlap.
   void begin(TraceLane lane,
              std::string_view category,
-             Path name,
+             const Path& name,
              const TraceArgs& args = {}) noexcept;
 
   /// Ends the span @link begin started on @a lane.
   void end(TraceLane lane,
            std::string_view category,
-           Path name,
+           const Path& name,
            const TraceArgs& args = {}) noexcept;
 
   /// Records the start of a flow, drawn as an arrow out of the span @a lane
@@ -391,7 +391,7 @@ class TraceAsyncScope {
   /// @pre Called at most once. A tracer is installed, and it and @a pool
   /// outlive this scope.
   void open(TraceLanePool& pool, const TraceProcess& process, Path name) {
-    m_name = name;
+    m_name = std::move(name);
     m_pool = &pool;
     m_tracer = g_tracer;
     m_tracer->name_process(process.id, process.name);

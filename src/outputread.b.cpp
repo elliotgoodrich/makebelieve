@@ -39,6 +39,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -56,7 +57,7 @@ class SharedHandleTree final : public DirectoryTree {
  public:
   explicit SharedHandleTree(const DirectoryTree& tree) : m_tree(tree) {}
 
-  void share(Path path) {
+  void share(const Path& path) {
     auto opened = DirectoryTreeUtil::open(m_tree, path);
     if (!opened.has_value()) {
       throw std::system_error(opened.error(), "opening a fixture");
@@ -67,13 +68,13 @@ class SharedHandleTree final : public DirectoryTree {
   [[nodiscard]] StatusSender status(
       Path path,
       const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_tree.status(path);
+    return m_tree.status(std::move(path));
   }
 
   [[nodiscard]] ListSender ls(
       Path path,
       const makebelieve::OpenContext& /*context*/ = {}) const override {
-    return m_tree.ls(path);
+    return m_tree.ls(std::move(path));
   }
 
   [[nodiscard]] OpenSender open(Path path,
@@ -83,7 +84,7 @@ class SharedHandleTree final : public DirectoryTree {
           std::expected<std::shared_ptr<const OpenedFile>, std::error_code>(
               it->second));
     }
-    return m_tree.open(path, context);
+    return m_tree.open(std::move(path), context);
   }
 
   [[nodiscard]] Subscription subscribe_to_changes(

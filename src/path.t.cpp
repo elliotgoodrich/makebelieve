@@ -14,13 +14,14 @@
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace makebelieve {
 namespace {
 
 static_assert(sizeof(Path) == sizeof(void*));
-static_assert(std::is_trivially_copyable_v<Path>);
+static_assert(std::is_nothrow_move_constructible_v<Path>);
 static_assert(!std::is_convertible_v<std::filesystem::path, Path>);
 static_assert(std::is_convertible_v<std::string_view, Path>);
 static_assert(std::is_convertible_v<std::string, Path>);
@@ -32,8 +33,8 @@ TEST(Path, ImplicitTextConversionsAndJoinsUseTheSameEncoding) {
   const PathString native = std::filesystem::path(u8"資料/./file").native();
   const Path file = "資料/file";
   const Path base = "base";
-  for (const Path path : std::array<Path, 4>{text, std::string_view(text),
-                                             native, PathName(native)}) {
+  for (const Path& path : std::array<Path, 4>{text, std::string_view(text),
+                                              native, PathName(native)}) {
     EXPECT_EQ(path, file);
   }
   EXPECT_EQ(base / text, base / file);
@@ -256,11 +257,11 @@ TEST(Path, SharedParentsSurviveGrowth) {
   EXPECT_TRUE(file.is_within(file));
   EXPECT_FALSE(dir.is_within(file));
   EXPECT_TRUE(file.is_within({}));
-  // A repeated test run shares the same interner.
   const Path batch = dir / std::to_string(Path::component_count());
   const std::size_t before = Path::component_count();
+  std::vector<Path> children;
   for (int i = 0; i < 10000; ++i) {
-    (void)(batch / std::to_string(i));
+    children.push_back(batch / std::to_string(i));
   }
   EXPECT_EQ(Path::find(dir, file.filename()), file);
   EXPECT_EQ(Path::intern(native_text("src//dir/main")), file);
@@ -275,6 +276,8 @@ TEST(Path, SharedParentsSurviveGrowth) {
   EXPECT_EQ(Path::longest_prefix(native_text("src/dir/other/file")), dir);
   EXPECT_FALSE(Path::find(native_text("src/missing")));
   EXPECT_EQ(Path::component_count(), before + 10000U);
+  children.clear();
+  EXPECT_EQ(Path::component_count(), before);
 }
 
 TEST(Path, EquivalentSpellingsShareOneCanonicalPath) {
@@ -408,7 +411,7 @@ TEST(Path, NativeCodeUnitsRoundTrip) {
 TEST(Path, IndependentConstructionsShareIdentity) {
   std::map<Path, int> ordered;
   std::unordered_map<Path, int> hashed;
-  for (const Path path : {Path("dir/file"), Path("dir") / "file"}) {
+  for (const Path& path : {Path("dir/file"), Path("dir") / "file"}) {
     ++ordered[path];
     ++hashed[path];
   }
@@ -426,6 +429,63 @@ TEST(Path, OrderMatchesCanonicalRelativeFilesystemPaths) {
   }
 }
 
+TEST(Path, HandlesAndDescendantsKeepSegmentsAlive) {
+  const std::size_t before = Path::component_count();
+  const PathString directory = native_text("reference-test/dir");
+  const PathString filename = native_text("reference-test/dir/file");
+  {
+    Path owner = filename;
+    Path copy = owner;
+    Path moved = std::move(owner);
+    copy = Path{};
+    EXPECT_EQ(Path::find(filename), moved);
+    EXPECT_EQ(Path::find(directory), moved.parent());
+    EXPECT_EQ(Path::component_count(), before + 3);
+    Path sibling = moved.parent() / "sibling";
+    moved = sibling;
+    EXPECT_FALSE(Path::find(filename));
+    EXPECT_EQ(Path::find(directory), sibling.parent());
+    EXPECT_EQ(Path::component_count(), before + 3);
+  }
+  EXPECT_FALSE(Path::find(directory));
+  EXPECT_EQ(Path::component_count(), before);
+}
+
+TEST(Path, FailedJoinReleasesPartiallyInternedComponents) {
+  const Path base = "failed-join";
+  const std::size_t before = Path::component_count();
+  const PathString invalid = native_text("temporary/") + PathString(65536, 'x');
+  EXPECT_THROW((void)(base / invalid), std::length_error);
+  EXPECT_EQ(Path::component_count(), before);
+}
+
+TEST(Path, LookupCanRaceWithLastRelease) {
+  const Path parent = "racing";
+  const PathString child = native_text("child");
+  const PathString full = native_text("racing/child");
+  const PathString missing = native_text("racing/child/missing");
+  const std::size_t before = Path::component_count();
+  std::barrier start(4);
+  {
+    std::vector<std::jthread> threads;
+    for (int i = 0; i < 4; ++i) {
+      threads.emplace_back([&] {
+        start.arrive_and_wait();
+        for (int j = 0; j < 2000; ++j) {
+          if (const std::optional<Path> existing = Path::find(full)) {
+            EXPECT_EQ(*existing, Path::intern(parent, child));
+          }
+          const Path path = Path::intern(parent, child);
+          EXPECT_EQ(Path::find(parent, child), path);
+          EXPECT_FALSE(Path::find(missing));
+        }
+      });
+    }
+  }
+  EXPECT_FALSE(Path::find(full));
+  EXPECT_EQ(Path::component_count(), before);
+}
+
 TEST(Path, OneIdentityAcrossConcurrentFirstInsertions) {
   std::array<Path, 8> results;
   std::barrier start(static_cast<std::ptrdiff_t>(results.size()));
@@ -439,7 +499,7 @@ TEST(Path, OneIdentityAcrossConcurrentFirstInsertions) {
       });
     }
   }
-  for (const Path path : results) {
+  for (const Path& path : results) {
     EXPECT_EQ(path, results.front());
   }
 }

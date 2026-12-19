@@ -117,7 +117,7 @@ struct ProcessUtil {
                                 CaptureOptions options = {}) {
     return stdexec::write_env(
         run_task(io, std::move(working_directory), std::move(command), tracker,
-                 output, stop, std::move(options)),
+                 std::move(output), stop, std::move(options)),
         stdexec::prop{stdexec::get_stop_token, stdexec::never_stop_token{}});
   }
 

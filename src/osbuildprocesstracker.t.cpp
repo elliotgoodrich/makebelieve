@@ -19,6 +19,7 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -40,7 +41,7 @@ struct Forwarding final : BuildProcessTracker {
       Path output,
       const ProcessHandle& process) override {
     pid = process.pid;
-    return tracker->add(output, process);
+    return tracker->add(std::move(output), process);
   }
 
   void remove(Token token) noexcept override { tracker->remove(token); }
