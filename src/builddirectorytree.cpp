@@ -4,6 +4,7 @@
 #include "buildcache.hpp"
 #include "buildcoordinator.hpp"
 #include "buildpermits.hpp"
+#include "dependencyindex.hpp"
 #include "directorytreeutil.hpp"
 #include "filesystemutil.hpp"
 #include "inmemorydirectorytree.hpp"
@@ -843,12 +844,9 @@ class BuildDirectoryTree::Impl {
   // The rows builds are recorded on, one per build running at once.
   TraceLanePool m_build_lanes{"build"};
 
-  // The reverse of Output::dependencies: each input's
-  // FileSystemUtil::path_key mapped to the outputs that read it, and whether
-  // each listed it, matched against a change to find what to rebuild. Ordered,
-  // so that everything beneath a path is a run starting at it.
-  using Readers = boost::unordered_flat_map<Path, bool>;
-  PathMap<Readers> m_dependents;
+  // The inputs each output's last build read, matched against a change to find
+  // what to rebuild.
+  DependencyIndex m_dependencies;
 
   // Where builds are kept across runs; may be null.
   BuildCache* m_cache;
@@ -979,10 +977,6 @@ class BuildDirectoryTree::Impl {
     // waited on - with BuildMode::predicted, the start of the time it has to be
     // read in to go on being rebuilt unasked. Opening it clears it.
     std::optional<std::chrono::steady_clock::time_point> unread_since;
-
-    // The inputs its last build read. Kept so a rebuild can refresh
-    // m_dependents when they change.
-    std::vector<Path> dependencies;
 
     // The hash of its content as served, kept while there is a cache, so a
     // build that reads it can record what it read; otherwise empty. A `tracing`
@@ -2303,7 +2297,7 @@ class BuildDirectoryTree::Impl {
                         .mtime = mtime,
                         .generation = m_active_builds.at(output).generation};
           }
-          update_dependents(output, *built, result->inputs);
+          m_dependencies.replace(output, result->inputs);
         }
       }
       // Outside m_mutex: write_file notifies subscribers, who may read back
@@ -2344,7 +2338,7 @@ class BuildDirectoryTree::Impl {
         if (!result.has_value() && declared != nullptr) {
           add_reads(output, result.error().inputs);
           if (!result.error().inputs.empty()) {
-            update_dependents(output, *declared, result.error().inputs);
+            m_dependencies.replace(output, result.error().inputs);
           }
         }
         failure_report = record_outcome(
@@ -3256,7 +3250,7 @@ class BuildDirectoryTree::Impl {
         for (const BuildCache::Input& input : record.inputs) {
           inputs.emplace_back(input.path, stamps_listing(input));
         }
-        update_dependents(output, declared, inputs);
+        m_dependencies.replace(output, inputs);
       }
     }
     if (!final) {
@@ -3287,78 +3281,20 @@ class BuildDirectoryTree::Impl {
     return any;
   }
 
-  // Refreshes the reverse index for @a declared, the output at @a reader, with
-  // its new inputs.
-  // @pre m_mutex is held.
-  void update_dependents(const Path& reader,
-                         Output& declared,
-                         const std::vector<Input>& inputs) {
-    for (const Path& key : declared.dependencies) {
-      const auto it = m_dependents.find(key);
-      if (it != m_dependents.end()) {
-        it->second.erase(reader);
-        if (it->second.empty()) {
-          m_dependents.erase(it);
-        }
-      }
-    }
-    std::vector<Path> keys;
-    keys.reserve(inputs.size());
-    for (const Input& input : inputs) {
-      const Path key = FileSystemUtil::path_key(input.path);
-      auto [read, inserted] =
-          m_dependents[key].try_emplace(reader, input.listed);
-      if (inserted) {
-        keys.push_back(key);
-      } else {
-        read->second = read->second || input.listed;
-      }
-    }
-    declared.dependencies = std::move(keys);
-  }
-
-  // Adds to @a into every output that depends on what is at @a path: on its
-  // entries alone, if @a entries_only, as a change to them leaves the rest
-  // of what is there alone - so only one that listed it - or else on
-  // anything about it. @pre m_mutex is held.
-  void add_dependents(std::vector<Path>& into,
-                      const Path& path,
-                      bool entries_only) const {
-    const Path key = FileSystemUtil::path_key(path);
-    if (const auto readers = m_dependents.find(key);
-        readers != m_dependents.end()) {
-      for (const auto& [reader, listed] : readers->second) {
-        if (listed || !entries_only) {
-          into.push_back(reader);
-        }
-      }
-    }
-  }
-
-  // Adds readers of @a path or anything beneath it.
-  // @pre m_mutex is held.
-  void add_subtree_dependents(std::vector<Path>& into, const Path& path) const {
-    const Path key = FileSystemUtil::path_key(path);
-    for (const auto& [input, readers] : m_dependents.subtree(key)) {
-      for (const auto& [reader, listed] : readers) {
-        into.push_back(reader);
-      }
-    }
-  }
-
   // Adds to @a into every output that depends on something @a diff changes,
   // whose paths are as inputs name them: source paths, or `@/` and an output.
   // @pre m_mutex is held.
   void add_affected(std::vector<Path>& into,
                     const DirectoryTreeDiff& diff) const {
     for (const Path& path : diff.changed_paths) {
-      add_dependents(into, path, false);
+      m_dependencies.add_readers(into, path, false);
     }
+    // A change to a directory's entries leaves the rest of it alone.
     for (const Path& path : diff.changed_listings) {
-      add_dependents(into, path, true);
+      m_dependencies.add_readers(into, path, true);
     }
     for (const Path& path : diff.changed_subtrees) {
-      add_subtree_dependents(into, path);
+      m_dependencies.add_subtree_readers(into, path);
     }
   }
 
@@ -3570,7 +3506,7 @@ class BuildDirectoryTree::Impl {
           // A build under way that saw it is not among its dependents yet.
           changed.insert(changed.end(), declared.saw_out_of_date.begin(),
                          declared.saw_out_of_date.end());
-          update_dependents(output, declared, {});
+          m_dependencies.remove(output);
           m_outputs.erase(output);
         }
         for (const auto& [output, command] : commands) {
@@ -3879,9 +3815,9 @@ class BuildDirectoryTree::Impl {
         if (declared->command.directory_output) {
           // Whatever read anything inside it, as what changes there is not
           // known until it is built.
-          add_subtree_dependents(outputs, as_input(output));
+          m_dependencies.add_subtree_readers(outputs, as_input(output));
         } else {
-          add_dependents(outputs, as_input(output), false);
+          m_dependencies.add_readers(outputs, as_input(output), false);
         }
       }
     }
