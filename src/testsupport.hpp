@@ -123,6 +123,25 @@ class HoldingTree : public ForwardingTree {
                                 const OpenContext& context) const;
 };
 
+/// @class TemporaryDirectory
+/// A new, empty directory of a name no other run shares, removed with all it
+/// holds on destruction.
+class TemporaryDirectory {
+  std::filesystem::path m_path;
+
+ public:
+  /// @throws std::runtime_error if none could be created.
+  TemporaryDirectory();
+  ~TemporaryDirectory();
+
+  TemporaryDirectory(const TemporaryDirectory&) = delete;
+  TemporaryDirectory& operator=(const TemporaryDirectory&) = delete;
+  TemporaryDirectory(TemporaryDirectory&&) = delete;
+  TemporaryDirectory& operator=(TemporaryDirectory&&) = delete;
+
+  [[nodiscard]] const std::filesystem::path& path() const { return m_path; }
+};
+
 /// @class DeferredRunner
 /// A thread-safe runner that holds each build in flight until the test
 /// completes it. A build stopped while held completes stopped instead, from a

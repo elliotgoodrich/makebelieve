@@ -6,7 +6,9 @@
 #include "testsupport.hpp"
 
 #include <expected>
+#include <filesystem>
 #include <optional>
+#include <string>
 #include <system_error>
 #include <vector>
 
@@ -14,8 +16,10 @@
 
 namespace makebelieve {
 
+class InMemoryDirectoryTree;
+
 /// @class TestSupportUtil
-/// Provides a namespace for helpers that drive senders in tests.
+/// Provides a namespace for helpers shared between tests.
 struct TestSupportUtil {
   /// @a opened, with each file it opens read through @a read instead.
   [[nodiscard]] static OpenSender read_through(OpenSender opened,
@@ -41,6 +45,19 @@ struct TestSupportUtil {
   /// A build that has already finished with @a result, completing as soon as
   /// it is started.
   [[nodiscard]] static BuildSender finished(BuildResult result);
+
+  /// Adds to @a tree the content trees are compared over: `hello.txt`,
+  /// `empty.txt`, `binary.bin`, `sub/nested.txt` and the empty directory
+  /// `sub/deeper`.
+  static void write_sample(InMemoryDirectoryTree& tree);
+
+  /// As above, beneath the existing directory @a root.
+  /// @throws std::system_error if an entry cannot be written.
+  static void write_sample(const std::filesystem::path& root);
+
+  /// The names of @a entries in order, as a listing's own is unspecified.
+  [[nodiscard]] static std::vector<std::string> sorted_names(
+      const std::vector<TreeEntry>& entries);
 };
 
 }  // namespace makebelieve

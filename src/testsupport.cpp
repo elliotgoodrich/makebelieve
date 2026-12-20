@@ -13,9 +13,12 @@
 #include <condition_variable>
 #include <deque>
 #include <expected>
+#include <filesystem>
 #include <list>
 #include <mutex>
 #include <optional>
+#include <random>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -289,6 +292,29 @@ OpenSender HoldingTree::open(Path path, const OpenContext& context) const {
     return m_state->held_then(std::move(opened));
   }
   return opened;
+}
+
+TemporaryDirectory::TemporaryDirectory() {
+  std::random_device entropy;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    const std::filesystem::path candidate =
+        std::filesystem::temp_directory_path() /
+        ("makebelieve_test_" + std::to_string(entropy()) + "_" +
+         std::to_string(entropy()));
+    // False means the name already existed, which is the collision that must
+    // not be silently shared with another run.
+    std::error_code error;
+    if (std::filesystem::create_directory(candidate, error) && !error) {
+      m_path = candidate;
+      return;
+    }
+  }
+  throw std::runtime_error("could not create a temp directory");
+}
+
+TemporaryDirectory::~TemporaryDirectory() {
+  std::error_code ignored;
+  std::filesystem::remove_all(m_path, ignored);
 }
 
 // What a DeferredRunner and the builds it holds share.

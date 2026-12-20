@@ -2,6 +2,7 @@
 #include "inmemorydirectorytree.hpp"
 
 #include "directorytreeutil.hpp"
+#include "testsupportutil.hpp"
 
 #include <gtest/gtest.h>
 #include <stdexec/execution.hpp>
@@ -15,7 +16,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <thread>
 #include <variant>
@@ -23,32 +23,6 @@
 
 namespace {
 using makebelieve::Path;
-
-void expect_file(const makebelieve::EntryInfo& info,
-                 std::size_t expected_size) {
-  ASSERT_TRUE(std::holds_alternative<makebelieve::FileInfo>(info))
-      << "expected a file, got a directory";
-  EXPECT_EQ(std::get<makebelieve::FileInfo>(info).size, expected_size);
-}
-
-void expect_directory(const makebelieve::EntryInfo& info) {
-  EXPECT_TRUE(std::holds_alternative<makebelieve::DirectoryInfo>(info))
-      << "expected a directory, got a file";
-}
-
-// ls() order is unspecified, so every listing assertion goes through here
-// rather than indexing the raw vector.
-std::vector<std::string> sorted_names(
-    const std::vector<makebelieve::TreeEntry>& entries) {
-  std::vector<std::string> names;
-  names.reserve(entries.size());
-  for (const makebelieve::TreeEntry& entry : entries) {
-    names.push_back(
-        std::format("{}", entry.path.relative_to(entry.path.parent())));
-  }
-  std::sort(names.begin(), names.end());
-  return names;
-}
 
 // What @a diff names, in path order, as `<set> <path>`: the root as `.`.
 std::vector<std::string> described(const makebelieve::DirectoryTreeDiff& diff) {
@@ -76,256 +50,13 @@ std::vector<std::string> described(const makebelieve::DirectoryTreeDiff& diff) {
 // throughout this file.
 class InMemoryDirectoryTree : public ::testing::Test {
  protected:
-  void SetUp() override {
-    m_tree.write_file("hello.txt", "hello world");
-    m_tree.write_file("empty.txt", "");
-    m_tree.write_file("binary.bin",
-                      std::string{'\r', '\n', '\0', static_cast<char>(0xff)});
-    m_tree.make_directory("sub");
-    m_tree.write_file("sub/nested.txt", "nested");
-    m_tree.make_directory("sub/deeper");
-  }
+  void SetUp() override { makebelieve::TestSupportUtil::write_sample(m_tree); }
 
   makebelieve::InMemoryDirectoryTree& tree() { return m_tree; }
 
  private:
   makebelieve::InMemoryDirectoryTree m_tree;
 };
-
-// ---------------------------------------------------------------------------
-// Invalid external names must be rejected before the tree is consulted.
-struct EscapeCase {
-  std::string_view label;
-  std::filesystem::path input;
-};
-
-class EscapingPath : public InMemoryDirectoryTree,
-                     public ::testing::WithParamInterface<EscapeCase> {};
-
-TEST_P(EscapingPath, IsRejectedBeforeTreeAccess) {
-  const EscapeCase& c = GetParam();
-
-  EXPECT_THROW((void)tree().status_sync(c.input.native()),
-               std::invalid_argument);
-  EXPECT_THROW((void)tree().ls_sync(c.input.native()), std::invalid_argument);
-  EXPECT_THROW((void)makebelieve::DirectoryTreeUtil::read(
-                   tree(), c.input.native(), -1, 8),
-               std::invalid_argument);
-  EXPECT_THROW((void)makebelieve::DirectoryTreeUtil::read(
-                   tree(), c.input.native(), 0, 0),
-               std::invalid_argument);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    InMemoryDirectoryTree,
-    EscapingPath,
-    ::testing::Values(EscapeCase{"parent", ".."},
-                      EscapeCase{"parent_file", "../outside.txt"},
-                      EscapeCase{"through_a_directory",
-                                 "sub/../../outside.txt"},
-                      EscapeCase{"interior_segments_collapse", "sub/../.."},
-                      EscapeCase{"root_directory", "/absolute.txt"}),
-    [](const ::testing::TestParamInfo<EscapeCase>& info) {
-      return std::string(info.param.label);
-    });
-
-// ---------------------------------------------------------------------------
-// status()
-// ---------------------------------------------------------------------------
-
-enum class Kind { File, Directory, Error };
-
-struct StatusCase {
-  std::string_view label;
-  Path input;
-  Kind expected;
-  std::size_t size;
-};
-
-class StatusEntry : public InMemoryDirectoryTree,
-                    public ::testing::WithParamInterface<StatusCase> {};
-
-TEST_P(StatusEntry, MatchesExpectation) {
-  const StatusCase& c = GetParam();
-  const std::expected<makebelieve::EntryInfo, std::error_code> result =
-      tree().status_sync(c.input);
-
-  if (c.expected == Kind::Error) {
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), std::errc::no_such_file_or_directory);
-    return;
-  }
-
-  ASSERT_TRUE(result.has_value()) << result.error().message();
-  if (c.expected == Kind::Directory) {
-    expect_directory(*result);
-  } else {
-    expect_file(*result, c.size);
-  }
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    InMemoryDirectoryTree,
-    StatusEntry,
-    ::testing::Values(
-        StatusCase{"empty_is_the_root", "", Kind::Directory, 0},
-        StatusCase{"dot_is_the_root", ".", Kind::Directory, 0},
-        StatusCase{"up_from_a_directory", "sub/..", Kind::Directory, 0},
-        StatusCase{"up_from_a_missing_directory", "missing/..", Kind::Directory,
-                   0},
-        StatusCase{"file", "hello.txt", Kind::File, 11},
-        StatusCase{"empty_file", "empty.txt", Kind::File, 0},
-        StatusCase{"binary_file", "binary.bin", Kind::File, 4},
-        StatusCase{"directory", "sub", Kind::Directory, 0},
-        StatusCase{"nested_directory", "sub/deeper", Kind::Directory, 0},
-        StatusCase{"nested_file", "sub/nested.txt", Kind::File, 6},
-        StatusCase{"leading_dot", "./hello.txt", Kind::File, 11},
-        StatusCase{"round_trip", "sub/../hello.txt", Kind::File, 11},
-        // Accepted even though `missing` does not exist - the guard is
-        // purely lexical and never consults m_entries.
-        StatusCase{"round_trip_through_nothing", "missing/../hello.txt",
-                   Kind::File, 11},
-        StatusCase{"missing", "missing.txt", Kind::Error, 0},
-        StatusCase{"missing_under_a_directory", "sub/missing.txt", Kind::Error,
-                   0}),
-    [](const ::testing::TestParamInfo<StatusCase>& info) {
-      return std::string(info.param.label);
-    });
-
-// ---------------------------------------------------------------------------
-// ls()
-// ---------------------------------------------------------------------------
-
-struct LsCase {
-  std::string_view label;
-  Path input;
-  // nullopt means the call is expected to fail.
-  std::optional<std::vector<std::string>> expected;
-};
-
-class LsListing : public InMemoryDirectoryTree,
-                  public ::testing::WithParamInterface<LsCase> {};
-
-TEST_P(LsListing, MatchesExpectation) {
-  const LsCase& c = GetParam();
-  const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      result = tree().ls_sync(c.input);
-
-  if (!c.expected.has_value()) {
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), std::errc::no_such_file_or_directory);
-    return;
-  }
-
-  ASSERT_TRUE(result.has_value()) << result.error().message();
-  EXPECT_EQ(sorted_names(*result), *c.expected);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    InMemoryDirectoryTree,
-    LsListing,
-    ::testing::Values(LsCase{"root", "",
-                             std::vector<std::string>{"binary.bin", "empty.txt",
-                                                      "hello.txt", "sub"}},
-                      LsCase{"dot", ".",
-                             std::vector<std::string>{"binary.bin", "empty.txt",
-                                                      "hello.txt", "sub"}},
-                      LsCase{"subdirectory", "sub",
-                             std::vector<std::string>{"deeper", "nested.txt"}},
-                      LsCase{"round_trip_through_nothing", "missing/../sub",
-                             std::vector<std::string>{"deeper", "nested.txt"}},
-                      // An existing but empty directory succeeds with no
-                      // entries, which must stay distinguishable from an error.
-                      LsCase{"empty_directory", "sub/deeper",
-                             std::vector<std::string>{}},
-                      LsCase{"file", "hello.txt", std::nullopt},
-                      LsCase{"nested_file", "sub/nested.txt", std::nullopt},
-                      LsCase{"missing", "missing", std::nullopt}),
-    [](const ::testing::TestParamInfo<LsCase>& info) {
-      return std::string(info.param.label);
-    });
-
-// ---------------------------------------------------------------------------
-// read()
-// ---------------------------------------------------------------------------
-
-struct ReadCase {
-  std::string_view label;
-  Path input;
-  makebelieve::Offset offset;
-  std::size_t size;
-  std::string expected;
-};
-
-class ReadSlice : public InMemoryDirectoryTree,
-                  public ::testing::WithParamInterface<ReadCase> {};
-
-TEST_P(ReadSlice, ReturnsExpectedBytes) {
-  const ReadCase& c = GetParam();
-  const std::expected<std::string, std::error_code> result =
-      makebelieve::DirectoryTreeUtil::read(tree(), c.input, c.offset, c.size);
-  ASSERT_TRUE(result.has_value()) << result.error().message();
-  EXPECT_EQ(*result, c.expected);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    InMemoryDirectoryTree,
-    ReadSlice,
-    ::testing::Values(
-        ReadCase{"whole_file", "hello.txt", 0, 11, "hello world"},
-        ReadCase{"prefix", "hello.txt", 0, 5, "hello"},
-        ReadCase{"offset", "hello.txt", 6, 5, "world"},
-        ReadCase{"over_read", "hello.txt", 0, 64, "hello world"},
-        ReadCase{"offset_and_over_read", "hello.txt", 6, 64, "world"},
-        ReadCase{"offset_at_end", "hello.txt", 11, 8, ""},
-        ReadCase{"offset_past_end", "hello.txt", 64, 8, ""},
-        ReadCase{"empty_file", "empty.txt", 0, 8, ""},
-        ReadCase{"binary", "binary.bin", 0, 4,
-                 std::string{'\r', '\n', '\0', static_cast<char>(0xff)}},
-        ReadCase{"binary_offset", "binary.bin", 2, 2,
-                 std::string{'\0', static_cast<char>(0xff)}},
-        ReadCase{"nested", "sub/nested.txt", 0, 6, "nested"},
-        ReadCase{"round_trip_through_nothing", "missing/../hello.txt", 0, 5,
-                 "hello"}),
-    [](const ::testing::TestParamInfo<ReadCase>& info) {
-      return std::string(info.param.label);
-    });
-
-struct ReadFailureCase {
-  std::string_view label;
-  Path input;
-  makebelieve::Offset offset;
-  std::size_t size;
-  std::errc expected;
-};
-
-class ReadFailure : public InMemoryDirectoryTree,
-                    public ::testing::WithParamInterface<ReadFailureCase> {};
-
-TEST_P(ReadFailure, FailsAsExpected) {
-  const ReadFailureCase& c = GetParam();
-  const std::expected<std::string, std::error_code> result =
-      makebelieve::DirectoryTreeUtil::read(tree(), c.input, c.offset, c.size);
-
-  ASSERT_FALSE(result.has_value());
-  EXPECT_EQ(result.error(), c.expected);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    InMemoryDirectoryTree,
-    ReadFailure,
-    ::testing::Values(
-        ReadFailureCase{"missing", "missing.txt", 0, 8,
-                        std::errc::no_such_file_or_directory},
-        ReadFailureCase{"missing_under_a_directory", "sub/missing.txt", 0, 8,
-                        std::errc::no_such_file_or_directory},
-        ReadFailureCase{"missing_interior_directory", "missing/nested.txt", 0,
-                        8, std::errc::no_such_file_or_directory},
-        ReadFailureCase{"directory", "sub", 0, 8, std::errc::is_a_directory},
-        ReadFailureCase{"root", "", 0, 8, std::errc::is_a_directory}),
-    [](const ::testing::TestParamInfo<ReadFailureCase>& info) {
-      return std::string(info.param.label);
-    });
 
 // ---------------------------------------------------------------------------
 // Manipulators and the diffs they produce.
@@ -391,7 +122,7 @@ TEST_F(InMemoryDirectoryTreeChanges, WriteFileCreatesANewFile) {
   const std::expected<makebelieve::EntryInfo, std::error_code> status =
       tree().status_sync("new.txt");
   ASSERT_TRUE(status.has_value());
-  expect_file(*status, 7);
+  EXPECT_EQ(std::get<makebelieve::FileInfo>(*status).size, 7U);
   EXPECT_EQ(makebelieve::DirectoryTreeUtil::read(tree(), "new.txt", 0, 7),
             "content");
 
@@ -500,7 +231,7 @@ TEST_F(InMemoryDirectoryTree, ListingsTrackSubtreeRemovalAndRecreation) {
   tree().make_directory("sub/deeper");
   listing = tree().ls_sync("sub");
   ASSERT_TRUE(listing.has_value());
-  EXPECT_EQ(sorted_names(*listing),
+  EXPECT_EQ(makebelieve::TestSupportUtil::sorted_names(*listing),
             (std::vector<std::string>{"deeper", "deeper.txt", "nested.txt"}));
   const auto recreated = tree().ls_sync("sub/deeper");
   ASSERT_TRUE(recreated.has_value());

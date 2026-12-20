@@ -1,13 +1,21 @@
 // SPDX-License-Identifier: MIT
 #include "testsupportutil.hpp"
 
+#include "filesystemutil.hpp"
+#include "inmemorydirectorytree.hpp"
+
 #include <stdexec/execution.hpp>
 
+#include <algorithm>
 #include <concepts>
 #include <exception>
 #include <expected>
+#include <filesystem>
+#include <format>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -59,6 +67,27 @@ bool completes_at_once_any(FileSender<T> look) {
   return completed;
 }
 
+struct SampleEntry {
+  std::string_view path;
+  // nullopt for a directory.
+  std::optional<std::string> contents;
+};
+
+// Each directory before what is in it.
+const std::vector<SampleEntry>& sample() {
+  static const std::vector<SampleEntry> entries{
+      {"hello.txt", "hello world"},
+      {"empty.txt", ""},
+      // Byte by byte rather than from a literal: the embedded nul and the 0xff
+      // both need to survive, and 0xff is not portably a char.
+      {"binary.bin", std::string{'\r', '\n', '\0', static_cast<char>(0xff)}},
+      {"sub", std::nullopt},
+      {"sub/nested.txt", "nested"},
+      {"sub/deeper", std::nullopt},
+  };
+  return entries;
+}
+
 }  // namespace
 
 std::optional<std::expected<EntryInfo, std::error_code>>
@@ -95,6 +124,40 @@ OpenSender TestSupportUtil::read_through(OpenSender opened,
            }
            return std::make_shared<const WrappedFile>(std::move(*file), read);
          });
+}
+
+void TestSupportUtil::write_sample(InMemoryDirectoryTree& tree) {
+  for (const SampleEntry& entry : sample()) {
+    if (entry.contents.has_value()) {
+      tree.write_file(entry.path, *entry.contents);
+    } else {
+      tree.make_directory(entry.path);
+    }
+  }
+}
+
+void TestSupportUtil::write_sample(const std::filesystem::path& root) {
+  for (const SampleEntry& entry : sample()) {
+    const std::filesystem::path path = root / entry.path;
+    if (!entry.contents.has_value()) {
+      std::filesystem::create_directory(path);
+    } else if (const std::error_code error =
+                   FileSystemUtil::write_file(path, *entry.contents)) {
+      throw std::system_error(error, std::string(entry.path));
+    }
+  }
+}
+
+std::vector<std::string> TestSupportUtil::sorted_names(
+    const std::vector<TreeEntry>& entries) {
+  std::vector<std::string> names;
+  names.reserve(entries.size());
+  for (const TreeEntry& entry : entries) {
+    names.push_back(
+        std::format("{}", entry.path.relative_to(entry.path.parent())));
+  }
+  std::ranges::sort(names);
+  return names;
 }
 
 }  // namespace makebelieve

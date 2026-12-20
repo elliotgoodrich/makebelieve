@@ -4,6 +4,8 @@
 #include "directorytreeutil.hpp"
 #include "inmemorydirectorytree.hpp"
 #include "iocontext.hpp"
+#include "testsupport.hpp"
+#include "testsupportutil.hpp"
 
 #include <gtest/gtest.h>
 #include <stdexec/execution.hpp>
@@ -19,7 +21,6 @@
 #include <future>
 #include <mutex>
 #include <optional>
-#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -36,69 +37,11 @@ makebelieve::IoContext& io() {
   return context;
 }
 
-std::filesystem::path platform_absolute_path() {
-#ifdef _WIN32
-  return std::filesystem::path("C:\\Windows");
-#else
-  return std::filesystem::path("/etc");
-#endif
-}
-
-// Binary content built byte by byte rather than from a literal: the embedded
-// nul and the 0xff both need to survive, and 0xff is not portably a char.
-std::string binary_contents() {
-  return std::string{'\r', '\n', '\0', static_cast<char>(0xff)};
-}
-
-// Returns an empty path on failure so the caller can ASSERT - create_directory
-// returning false means the name already existed, which is the collision we
-// must not silently share with another run.
-std::filesystem::path make_temp_directory() {
-  std::random_device entropy;
-  for (int attempt = 0; attempt < 5; ++attempt) {
-    const std::filesystem::path candidate =
-        std::filesystem::temp_directory_path() /
-        ("makebelieve_rdt_" + std::to_string(entropy()) + "_" +
-         std::to_string(entropy()));
-    std::error_code error;
-    if (std::filesystem::create_directory(candidate, error) && !error) {
-      return candidate;
-    }
-  }
-  return {};
-}
-
 void write_file(const std::filesystem::path& path, std::string_view contents) {
   std::ofstream out(path, std::ios::binary);
   out.write(contents.data(), static_cast<std::streamsize>(contents.size()));
   out.close();
   ASSERT_TRUE(out) << "could not write " << path.string();
-}
-
-void expect_file(const makebelieve::EntryInfo& info,
-                 std::size_t expected_size) {
-  ASSERT_TRUE(std::holds_alternative<makebelieve::FileInfo>(info))
-      << "expected a file, got a directory";
-  EXPECT_EQ(std::get<makebelieve::FileInfo>(info).size, expected_size);
-}
-
-void expect_directory(const makebelieve::EntryInfo& info) {
-  EXPECT_TRUE(std::holds_alternative<makebelieve::DirectoryInfo>(info))
-      << "expected a directory, got a file";
-}
-
-// ls() order is unspecified on both platforms, so every listing assertion goes
-// through here rather than indexing the raw vector.
-std::vector<std::string> sorted_names(
-    const std::vector<makebelieve::TreeEntry>& entries) {
-  std::vector<std::string> names;
-  names.reserve(entries.size());
-  for (const makebelieve::TreeEntry& entry : entries) {
-    names.push_back(
-        std::format("{}", entry.path.relative_to(entry.path.parent())));
-  }
-  std::sort(names.begin(), names.end());
-  return names;
 }
 
 // Named for the type under test so TEST_F reads as RealDirectoryTree.<case>.
@@ -107,169 +50,35 @@ std::vector<std::string> sorted_names(
 class RealDirectoryTree : public ::testing::Test {
  protected:
   void SetUp() override {
-    m_root = make_temp_directory();
-    ASSERT_FALSE(m_root.empty()) << "could not create a temp directory";
-
-    write_file(m_root / "hello.txt", "hello world");
-    write_file(m_root / "empty.txt", "");
-    write_file(m_root / "binary.bin", binary_contents());
-    ASSERT_TRUE(std::filesystem::create_directory(m_root / "sub"));
-    write_file(m_root / "sub" / "nested.txt", "nested");
-    ASSERT_TRUE(std::filesystem::create_directory(m_root / "sub" / "deeper"));
-
-    m_tree.emplace(m_root, io());
-  }
-
-  void TearDown() override {
-    m_tree.reset();
-    std::error_code ignored;
-    std::filesystem::remove_all(m_root, ignored);
+    makebelieve::TestSupportUtil::write_sample(root());
+    m_tree.emplace(root(), io());
   }
 
   const makebelieve::RealDirectoryTree& tree() const { return *m_tree; }
-  const std::filesystem::path& root() const { return m_root; }
+  const std::filesystem::path& root() const { return m_root.path(); }
 
  private:
-  std::filesystem::path m_root;
+  makebelieve::TemporaryDirectory m_root;
   // Neither copyable nor movable, so it is emplaced once the tree is on disk.
   std::optional<makebelieve::RealDirectoryTree> m_tree;
 };
 
 // Cross-checks the fixture's on-disk tree against a hand-built
-// InMemoryDirectoryTree describing the same content via DirectoryTreeUtil.
+// InMemoryDirectoryTree holding the same content via DirectoryTreeUtil.
 // This is the primary check that every entry in the fixture has the right
 // kind, size and content, at every path DirectoryTreeUtil actually walks
 // (i.e. the canonical spelling ls() itself returns). The parameterized
-// suites below exist for what a whole-tree diff can't exercise: unusual
-// path spellings that still resolve to the same entry, and error handling.
+// suites in directorytree.t.cpp exist for what a whole-tree diff can't
+// exercise: unusual path spellings that still resolve to the same entry, and
+// error handling.
 TEST_F(RealDirectoryTree, MatchesAnEquivalentInMemoryDirectoryTree) {
   makebelieve::InMemoryDirectoryTree expected;
-  expected.write_file("hello.txt", "hello world");
-  expected.write_file("empty.txt", "");
-  expected.write_file("binary.bin", binary_contents());
-  expected.make_directory("sub");
-  expected.write_file("sub/nested.txt", "nested");
-  expected.make_directory("sub/deeper");
+  makebelieve::TestSupportUtil::write_sample(expected);
 
   const std::string diff =
       makebelieve::DirectoryTreeUtil::diff(tree(), expected);
   EXPECT_TRUE(diff.empty()) << diff;
 }
-
-// ---------------------------------------------------------------------------
-// Invalid external names must be rejected before the tree is consulted.
-struct EscapeCase {
-  std::string_view label;
-  std::filesystem::path input;
-};
-
-class EscapingPath : public RealDirectoryTree,
-                     public ::testing::WithParamInterface<EscapeCase> {};
-
-TEST_P(EscapingPath, IsRejectedBeforeTreeAccess) {
-  const EscapeCase& c = GetParam();
-
-  EXPECT_THROW((void)tree().status_sync(c.input.native()),
-               std::invalid_argument);
-  EXPECT_THROW((void)tree().ls_sync(c.input.native()), std::invalid_argument);
-  EXPECT_THROW((void)makebelieve::DirectoryTreeUtil::read(
-                   tree(), c.input.native(), -1, 8),
-               std::invalid_argument);
-  EXPECT_THROW((void)makebelieve::DirectoryTreeUtil::read(
-                   tree(), c.input.native(), 0, 0),
-               std::invalid_argument);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    RealDirectoryTree,
-    EscapingPath,
-    ::testing::Values(EscapeCase{"parent", ".."},
-                      EscapeCase{"parent_file", "../outside.txt"},
-                      EscapeCase{"through_a_real_directory",
-                                 "sub/../../outside.txt"},
-                      EscapeCase{"interior_segments_collapse", "sub/../.."},
-                      EscapeCase{"root_directory", "/absolute.txt"},
-                      EscapeCase{"absolute", platform_absolute_path()}),
-    [](const ::testing::TestParamInfo<EscapeCase>& info) {
-      return std::string(info.param.label);
-    });
-
-// ---------------------------------------------------------------------------
-// status()
-// ---------------------------------------------------------------------------
-
-enum class Kind { File, Directory, Error };
-
-// What the OS reports for a path that runs through a file as if it were a
-// directory, and for listing a file.
-#ifdef _WIN32
-constexpr std::errc k_through_a_file = std::errc::no_such_file_or_directory;
-// ERROR_DIRECTORY, which has no portable equivalent.
-const std::error_condition k_listing_a_file(267, std::system_category());
-#else
-constexpr std::errc k_through_a_file = std::errc::not_a_directory;
-const std::error_condition k_listing_a_file = std::errc::not_a_directory;
-#endif
-
-struct StatusCase {
-  std::string_view label;
-  Path input;
-  Kind expected;
-  std::size_t size;
-  std::errc error = std::errc::no_such_file_or_directory;
-};
-
-class StatusEntry : public RealDirectoryTree,
-                    public ::testing::WithParamInterface<StatusCase> {};
-
-TEST_P(StatusEntry, MatchesExpectation) {
-  const StatusCase& c = GetParam();
-  const std::expected<makebelieve::EntryInfo, std::error_code> result =
-      tree().status_sync(c.input);
-
-  if (c.expected == Kind::Error) {
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), c.error) << result.error().message();
-    return;
-  }
-
-  ASSERT_TRUE(result.has_value()) << result.error().message();
-  if (c.expected == Kind::Directory) {
-    expect_directory(*result);
-  } else {
-    expect_file(*result, c.size);
-  }
-}
-
-// Content-matching coverage (kind and size for every entry actually in the
-// fixture) lives in MatchesAnEquivalentInMemoryDirectoryTree above; these
-// cases are for path spellings and error conditions a whole-tree diff never
-// exercises, since it only ever looks up the canonical spelling ls() itself
-// returns.
-INSTANTIATE_TEST_SUITE_P(
-    RealDirectoryTree,
-    StatusEntry,
-    ::testing::Values(
-        StatusCase{"dot_is_the_root", ".", Kind::Directory, 0},
-        StatusCase{"up_from_a_real_directory", "sub/..", Kind::Directory, 0},
-        StatusCase{"up_from_a_missing_directory", "missing/..", Kind::Directory,
-                   0},
-        // Normalisation that lands back on a real file.
-        StatusCase{"leading_dot", "./hello.txt", Kind::File, 11},
-        StatusCase{"round_trip", "sub/../hello.txt", Kind::File, 11},
-        // Accepted even though `missing` does not exist - the guard is purely
-        // lexical and never consults the disk.
-        StatusCase{"round_trip_through_nothing", "missing/../hello.txt",
-                   Kind::File, 11},
-        // A failure is reported as the OS gave it.
-        StatusCase{"missing", "missing.txt", Kind::Error, 0},
-        StatusCase{"missing_under_a_directory", "sub/missing.txt", Kind::Error,
-                   0},
-        StatusCase{"file_used_as_a_directory", "hello.txt/nested", Kind::Error,
-                   0, k_through_a_file}),
-    [](const ::testing::TestParamInfo<StatusCase>& info) {
-      return std::string(info.param.label);
-    });
 
 TEST_F(RealDirectoryTree, MTimeMatchesTheFileSystem) {
   // Both alternatives carry an mtime, and the Windows backend fills them from
@@ -292,55 +101,6 @@ TEST_F(RealDirectoryTree, MTimeMatchesTheFileSystem) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// ls()
-// ---------------------------------------------------------------------------
-
-struct LsCase {
-  std::string_view label;
-  Path input;
-  // nullopt means the call is expected to fail, with `error`.
-  std::optional<std::vector<std::string>> expected;
-  std::error_condition error = std::errc::no_such_file_or_directory;
-};
-
-class LsListing : public RealDirectoryTree,
-                  public ::testing::WithParamInterface<LsCase> {};
-
-TEST_P(LsListing, MatchesExpectation) {
-  const LsCase& c = GetParam();
-  const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
-      result = tree().ls_sync(c.input);
-
-  if (!c.expected.has_value()) {
-    ASSERT_FALSE(result.has_value());
-    EXPECT_EQ(result.error(), c.error) << result.error().message();
-    return;
-  }
-
-  ASSERT_TRUE(result.has_value()) << result.error().message();
-  EXPECT_EQ(sorted_names(*result), *c.expected);
-}
-
-// Same split as StatusEntry above: content-matching listings (root, sub, the
-// empty sub/deeper) are covered by MatchesAnEquivalentInMemoryDirectoryTree;
-// these cases are for a normalising path spelling and for the error paths a
-// whole-tree diff never reaches (it only calls ls() on paths whose status()
-// already reported a directory).
-INSTANTIATE_TEST_SUITE_P(
-    RealDirectoryTree,
-    LsListing,
-    ::testing::Values(
-        LsCase{"round_trip_through_nothing", "missing/../sub",
-               std::vector<std::string>{"deeper", "nested.txt"}},
-        // Listing a file is an error, as is listing what is not there.
-        LsCase{"file", "hello.txt", std::nullopt, k_listing_a_file},
-        LsCase{"nested_file", "sub/nested.txt", std::nullopt, k_listing_a_file},
-        LsCase{"missing", "missing", std::nullopt}),
-    [](const ::testing::TestParamInfo<LsCase>& info) {
-      return std::string(info.param.label);
-    });
-
 TEST_F(RealDirectoryTree, LsAgreesWithStatusForEveryChild) {
   const std::expected<std::vector<makebelieve::TreeEntry>, std::error_code>
       listing = tree().ls_sync("");
@@ -361,106 +121,6 @@ TEST_F(RealDirectoryTree, LsAgreesWithStatusForEveryChild) {
     }
   }
 }
-
-// ---------------------------------------------------------------------------
-// read()
-// ---------------------------------------------------------------------------
-
-struct ReadCase {
-  std::string_view label;
-  Path input;
-  makebelieve::Offset offset;
-  std::size_t size;
-  std::string expected;
-};
-
-class ReadSlice : public RealDirectoryTree,
-                  public ::testing::WithParamInterface<ReadCase> {};
-
-TEST_P(ReadSlice, ReturnsExpectedBytes) {
-  const ReadCase& c = GetParam();
-  const std::expected<std::string, std::error_code> result =
-      makebelieve::DirectoryTreeUtil::read(tree(), c.input, c.offset, c.size);
-  ASSERT_TRUE(result.has_value()) << result.error().message();
-  EXPECT_EQ(*result, c.expected);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    RealDirectoryTree,
-    ReadSlice,
-    ::testing::Values(
-        // Whole file, a prefix, and an interior slice.
-        ReadCase{"whole_file", "hello.txt", 0, 11, "hello world"},
-        ReadCase{"prefix", "hello.txt", 0, 5, "hello"},
-        ReadCase{"offset", "hello.txt", 6, 5, "world"},
-        // Asking for more than there is okay.
-        ReadCase{"over_read", "hello.txt", 0, 64, "hello world"},
-        ReadCase{"offset_and_over_read", "hello.txt", 6, 64, "world"},
-        ReadCase{"offset_at_end", "hello.txt", 11, 8, ""},
-        ReadCase{"offset_past_end", "hello.txt", 64, 8, ""},
-        ReadCase{"empty_file", "empty.txt", 0, 8, ""},
-        // Bytes pass through untranslated: \r\n survives, so does an embedded
-        // nul, so does 0xff.
-        ReadCase{"binary", "binary.bin", 0, 4,
-                 std::string{'\r', '\n', '\0', static_cast<char>(0xff)}},
-        ReadCase{"binary_offset", "binary.bin", 2, 2,
-                 std::string{'\0', static_cast<char>(0xff)}},
-        ReadCase{"nested", "sub/nested.txt", 0, 6, "nested"},
-        ReadCase{"round_trip_through_nothing", "missing/../hello.txt", 0, 5,
-                 "hello"}),
-    [](const ::testing::TestParamInfo<ReadCase>& info) {
-      return std::string(info.param.label);
-    });
-
-struct ReadFailureCase {
-  std::string_view label;
-  Path input;
-  makebelieve::Offset offset;
-  std::size_t size;
-  // nullopt where the platforms report different conditions.
-  std::optional<std::errc> expected;
-};
-
-class ReadFailure : public RealDirectoryTree,
-                    public ::testing::WithParamInterface<ReadFailureCase> {};
-
-TEST_P(ReadFailure, FailsAsExpected) {
-  const ReadFailureCase& c = GetParam();
-  const std::expected<std::string, std::error_code> result =
-      makebelieve::DirectoryTreeUtil::read(tree(), c.input, c.offset, c.size);
-
-  ASSERT_FALSE(result.has_value());
-  if (c.expected.has_value()) {
-    EXPECT_EQ(result.error(), *c.expected);
-  } else {
-    EXPECT_TRUE(static_cast<bool>(result.error()))
-        << "expected a real error code, got a default-constructed one";
-  }
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    RealDirectoryTree,
-    ReadFailure,
-    ::testing::Values(
-        // A missing leaf and a missing interior directory report different raw
-        // values on Windows, but map to the same condition - which is why these
-        // compare conditions and never .value().
-        ReadFailureCase{"missing", "missing.txt", 0, 8,
-                        std::errc::no_such_file_or_directory},
-        ReadFailureCase{"missing_under_a_directory", "sub/missing.txt", 0, 8,
-                        std::errc::no_such_file_or_directory},
-        ReadFailureCase{"missing_interior_directory", "missing/nested.txt", 0,
-                        8, std::errc::no_such_file_or_directory},
-        // Reading a directory fails on both, but as EISDIR on Linux and
-        // ERROR_ACCESS_DENIED on Windows, which are different conditions.
-        ReadFailureCase{"directory", "sub", 0, 8, std::nullopt},
-        ReadFailureCase{"root", "", 0, 8, std::nullopt},
-        // ENOTDIR against ERROR_PATH_NOT_FOUND, likewise.
-        ReadFailureCase{"file_used_as_a_directory", "hello.txt/nested", 0, 8,
-                        std::nullopt}),
-    [](const ::testing::TestParamInfo<ReadFailureCase>& info) {
-      return std::string(info.param.label);
-    });
 
 std::string read_range(
     const std::shared_ptr<const makebelieve::OpenedFile>& file,
@@ -741,9 +401,8 @@ TEST_F(RealDirectoryTree, ReportsADirectoryAnEntryIsAddedToAsEntriesChanged) {
 // A directory moved in whole is named as a subtree, which stands for all it
 // brought with it, however much that is.
 TEST_F(RealDirectoryTree, ReportsADirectoryMovedInAsASubtree) {
-  const std::filesystem::path staging = make_temp_directory();
-  ASSERT_FALSE(staging.empty());
-  const std::filesystem::path outside = staging / "arriving";
+  const makebelieve::TemporaryDirectory staging;
+  const std::filesystem::path outside = staging.path() / "arriving";
   ASSERT_TRUE(std::filesystem::create_directories(outside / "inner"));
   write_file(outside / "inner" / "deep.txt", "deep");
   write_file(outside / "top.txt", "top");
@@ -760,9 +419,6 @@ TEST_F(RealDirectoryTree, ReportsADirectoryMovedInAsASubtree) {
   // And what lands in it afterwards is seen as usual: it is watched.
   write_file(root() / arrived.native() / "inner" / "later.txt", "later");
   EXPECT_TRUE(log.wait_for_entry(arrived / "inner" / "later.txt"));
-
-  std::error_code ignored;
-  std::filesystem::remove_all(staging, ignored);
 }
 
 // Every subscriber hears of a change, and one that has gone hears of no more.
@@ -790,23 +446,11 @@ TEST_F(RealDirectoryTree, NotifiesEverySubscriberUntilItUnsubscribes) {
 
 class RealDirectoryTreeWithAMissingRoot : public ::testing::Test {
  protected:
-  void SetUp() override {
-    const std::filesystem::path parent = make_temp_directory();
-    ASSERT_FALSE(parent.empty()) << "could not create a temp directory";
-    m_parent = parent;
-    m_root = parent / "never_created";
-  }
-
-  void TearDown() override {
-    std::error_code ignored;
-    std::filesystem::remove_all(m_parent, ignored);
-  }
-
   const std::filesystem::path& root() const { return m_root; }
 
  private:
-  std::filesystem::path m_parent;
-  std::filesystem::path m_root;
+  makebelieve::TemporaryDirectory m_parent;
+  std::filesystem::path m_root = m_parent.path() / "never_created";
 };
 
 TEST_F(RealDirectoryTreeWithAMissingRoot, ConstructionSucceeds) {
