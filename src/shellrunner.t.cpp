@@ -290,15 +290,6 @@ TEST_F(ShellRunnerTest, LeavesWhatItBuiltInTheScratchDirectoryAndNothingElse) {
   }
 }
 
-TEST_F(ShellRunnerTest, ProducesWhatARunCommandWroteToOut) {
-  write_input("input.txt", "written");
-  const Built built = build({.output = "output.txt",
-                             .action = Manifest::Action::Run,
-                             .text = "cmake -E copy input.txt %out"});
-  ASSERT_TRUE(built.result.has_value());
-  EXPECT_EQ(built.bytes, "written");
-}
-
 // A run command that leaves nothing at %out has not built its output, so it
 // fails rather than producing an empty one - and not with the scratch file's
 // own error, which would read as the output not existing.
@@ -483,15 +474,6 @@ TEST_F(ShellRunnerTest, KeepsWhatASucceedingCommandWarnedOutOfItsOutput) {
   EXPECT_EQ(built.bytes, "built");
 }
 
-TEST_F(ShellRunnerTest, ProducesWhatACaptureCommandWroteToStandardOutput) {
-  write_input("input.txt", "captured");
-  const Built built = build({.output = "output.txt",
-                             .action = Manifest::Action::Capture,
-                             .text = "cmake -E cat input.txt"});
-  ASSERT_TRUE(built.result.has_value());
-  EXPECT_EQ(built.bytes, "captured");
-}
-
 // The scratch file `%out` names has the file name of the output being built,
 // so a tool that picks its format from the extension (pandoc and friends)
 // needs no extra flag. `cmake -E echo` prints the path it was handed under
@@ -634,10 +616,11 @@ TEST_F(ShellRunnerTest, FailsACopyOfAMissingFile) {
   EXPECT_EQ(built.result.error().inputs, std::vector<Input>{"missing.txt"});
 }
 
-// The execution requirement: a build's synchronous steps run on the given
-// scheduler, and it completes there too, whether or not it ran a command -
-// never on the thread that started it.
-TEST_F(ShellRunnerTest, RunsAndCompletesEachBuildOnItsScheduler) {
+// Each action produces what it names: the file copied, what was written to %out
+// or what went to standard output. The execution requirement: a build's
+// synchronous steps run on the given scheduler, and it completes there too,
+// whether or not it ran a command - never on the thread that started it.
+TEST_F(ShellRunnerTest, ProducesEachActionsContentOnItsScheduler) {
   write_input("input.txt", "text");
   const std::thread::id scheduler_thread = thread_of(context.get_scheduler());
   ASSERT_NE(scheduler_thread, std::this_thread::get_id());
@@ -654,6 +637,7 @@ TEST_F(ShellRunnerTest, RunsAndCompletesEachBuildOnItsScheduler) {
                 .text = "cmake -E cat input.txt"}}) {
     const Built built = build(command);
     ASSERT_TRUE(built.result.has_value()) << command.text;
+    EXPECT_EQ(built.bytes, "text") << command.text;
     EXPECT_EQ(built.completed_on, scheduler_thread) << command.text;
   }
 }
@@ -666,8 +650,8 @@ TEST_F(ShellRunnerTest, RunsOnAThreadPool) {
   const ShellRunner run(work, mountpoint, scratch, scratch / "directories", io,
                         BuildProcessTracker::none(), pool.get_scheduler());
   const Built built = build(run, {.output = "output.txt",
-                                  .action = Manifest::Action::Capture,
-                                  .text = "cmake -E cat input.txt"});
+                                  .action = Manifest::Action::Copy,
+                                  .text = "input.txt"});
   ASSERT_TRUE(built.result.has_value());
   EXPECT_EQ(built.bytes, "pooled");
   EXPECT_EQ(built.completed_on, thread_of(pool.get_scheduler()));

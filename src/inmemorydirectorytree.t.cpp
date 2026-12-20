@@ -279,7 +279,6 @@ INSTANTIATE_TEST_SUITE_P(
         ReadCase{"offset_and_over_read", "hello.txt", 6, 64, "world"},
         ReadCase{"offset_at_end", "hello.txt", 11, 8, ""},
         ReadCase{"offset_past_end", "hello.txt", 64, 8, ""},
-        ReadCase{"zero_size", "hello.txt", 3, 0, ""},
         ReadCase{"empty_file", "empty.txt", 0, 8, ""},
         ReadCase{"binary", "binary.bin", 0, 4,
                  std::string{'\r', '\n', '\0', static_cast<char>(0xff)}},
@@ -287,10 +286,7 @@ INSTANTIATE_TEST_SUITE_P(
                  std::string{'\0', static_cast<char>(0xff)}},
         ReadCase{"nested", "sub/nested.txt", 0, 6, "nested"},
         ReadCase{"round_trip_through_nothing", "missing/../hello.txt", 0, 5,
-                 "hello"},
-        // A zero-size read succeeds even against a missing file, per the
-        // interface contract: it returns before the entry is looked up.
-        ReadCase{"zero_size_of_a_missing_file", "missing.txt", 0, 0, ""}),
+                 "hello"}),
     [](const ::testing::TestParamInfo<ReadCase>& info) {
       return std::string(info.param.label);
     });
@@ -325,12 +321,6 @@ INSTANTIATE_TEST_SUITE_P(
                         std::errc::no_such_file_or_directory},
         ReadFailureCase{"missing_interior_directory", "missing/nested.txt", 0,
                         8, std::errc::no_such_file_or_directory},
-        ReadFailureCase{"negative_offset", "hello.txt", -1, 8,
-                        std::errc::invalid_argument},
-        ReadFailureCase{"negative_offset_of_a_missing_file", "missing.txt", -1,
-                        8, std::errc::invalid_argument},
-        ReadFailureCase{"negative_offset_and_zero_size", "hello.txt", -1, 0,
-                        std::errc::invalid_argument},
         ReadFailureCase{"directory", "sub", 0, 8, std::errc::is_a_directory},
         ReadFailureCase{"root", "", 0, 8, std::errc::is_a_directory}),
     [](const ::testing::TestParamInfo<ReadFailureCase>& info) {

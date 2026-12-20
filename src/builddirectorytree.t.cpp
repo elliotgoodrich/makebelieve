@@ -215,8 +215,8 @@ TEST_F(BuildDirectoryTreeTest, NoManifestAtStartupThrows) {
   EXPECT_EQ(runs, 0);
 }
 
-// Only open() builds; until then an output reports size 1.
-TEST_F(BuildDirectoryTreeTest, OnlyOpenBuilds) {
+// Only open() builds, and only the first; until then an output reports size 1.
+TEST_F(BuildDirectoryTreeTest, OnlyTheFirstOpenBuilds) {
   write_manifest("@/output.txt = run anything %out\n");
 
   int runs = 0;
@@ -239,6 +239,10 @@ TEST_F(BuildDirectoryTreeTest, OnlyOpenBuilds) {
   EXPECT_EQ(DirectoryTreeUtil::wait_read((*opened)->read(0, 5)).value(),
             "built");
   EXPECT_EQ(runs, 1);
+
+  EXPECT_EQ(output_size(tree, "output.txt"), 5U);
+  EXPECT_EQ(read_output(tree, "output.txt"), "built");
+  EXPECT_EQ(runs, 1);  // not rebuilt
 }
 
 TEST_F(BuildDirectoryTreeTest, OpenOfAnythingButAnOutputIsNotABuild) {
@@ -254,18 +258,21 @@ TEST_F(BuildDirectoryTreeTest, OpenOfAnythingButAnOutputIsNotABuild) {
   EXPECT_EQ(runs, 0);
 }
 
-TEST_F(BuildDirectoryTreeTest, ReadHandsTheRawCommandToTheRunner) {
-  write_manifest("@/output.txt = run cp input.txt %out\n");
+// The runner is handed the command as written, `%out` being its concern, and
+// the output being built, so it can give its scratch file the same name.
+TEST_F(BuildDirectoryTreeTest, ReadHandsTheRawCommandAndOutputToTheRunner) {
+  write_manifest("@/out/report.pdf = run cp input.txt %out\n");
 
-  std::vector<std::string> commands;
+  std::vector<Command> commands;
   const BuildDirectoryTree tree(source, [&commands](Command command) {
-    commands.push_back(std::move(command.text));
+    commands.push_back(std::move(command));
     return TestSupportUtil::finished(built("result"));
   });
 
-  EXPECT_EQ(read_output(tree, "output.txt"), "result");
+  EXPECT_EQ(read_output(tree, "out/report.pdf"), "result");
   ASSERT_EQ(commands.size(), 1U);
-  EXPECT_EQ(commands[0], "cp input.txt %out");  // %out is the runner's concern
+  EXPECT_EQ(commands[0].text, "cp input.txt %out");
+  EXPECT_EQ(commands[0].output, Path("out/report.pdf"));
 }
 
 // A `copy` rule reaches the runner as an action and the path it names, with
@@ -415,39 +422,6 @@ TEST_F(BuildDirectoryTreeTest, RemovingAnOutputRebuildsWhatReadIt) {
   EXPECT_EQ(read_output(tree, "second.txt"), "second");
   write_manifest("@/second.txt = run second %out\n");
   EXPECT_EQ(second_runs, 2);
-}
-
-// A command also names the output it is building, so a runner can give the
-// scratch file it hands to `%out` the same name.
-TEST_F(BuildDirectoryTreeTest, ReadHandsTheOutputBeingBuiltToTheRunner) {
-  write_manifest("@/out/report.pdf = run build %out\n");
-
-  std::vector<Command> commands;
-  const BuildDirectoryTree tree(source, [&commands](Command command) {
-    commands.push_back(std::move(command));
-    return TestSupportUtil::finished(built("result"));
-  });
-
-  EXPECT_EQ(read_output(tree, "out/report.pdf"), "result");
-  ASSERT_EQ(commands.size(), 1U);
-  EXPECT_EQ(commands[0].output, Path("out/report.pdf"));
-}
-
-TEST_F(BuildDirectoryTreeTest, BuildsLazilyAndOncePerOutputOnSuccess) {
-  write_manifest("@/output.txt = run build %out\n");
-
-  int runs = 0;
-  const BuildDirectoryTree tree(source, [&runs](Command) {
-    ++runs;
-    return TestSupportUtil::finished(built("hello world"));
-  });
-
-  EXPECT_EQ(runs, 0);
-  EXPECT_EQ(read_output(tree, "output.txt"), "hello world");
-  EXPECT_EQ(output_size(tree, "output.txt"), 11U);
-  EXPECT_EQ(runs, 1);
-  EXPECT_EQ(read_output(tree, "output.txt"), "hello world");
-  EXPECT_EQ(runs, 1);  // not rebuilt
 }
 
 TEST_F(BuildDirectoryTreeTest, RetriesAfterAFailedBuild) {
@@ -804,7 +778,8 @@ TEST_F(BuildDirectoryTreeTest, RemovingWhatHeldThemLetsLooksThrough) {
 // ---------------------------------------------------------------------------
 
 // Once an output has been read, a change to one of the inputs its build traced
-// rebuilds it unasked - the new content is in place before anyone reads again.
+// rebuilds it unasked - the new content is in place before anyone reads again,
+// and the tree's own subscribers are told of it.
 TEST_F(BuildDirectoryTreeTest, RebuildsAReadOutputWhenATracedInputChanges) {
   source.write_file("input.txt", "v1");
   write_manifest("@/output.txt = run build input.txt %out\n");
@@ -817,37 +792,20 @@ TEST_F(BuildDirectoryTreeTest, RebuildsAReadOutputWhenATracedInputChanges) {
   EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
   EXPECT_EQ(runs, 1);
 
-  // Changing that input rebuilds the output without a new read...
-  source.write_file("input.txt", "v2");
-  EXPECT_EQ(runs, 2);
-
-  // ...and the fresh content is already in place for the next read.
-  EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
-  EXPECT_EQ(runs, 2);  // that read did not trigger yet another build
-}
-
-// The unasked rebuild's new content reaches the tree's own subscribers, so a
-// downstream watcher learns the output changed.
-TEST_F(BuildDirectoryTreeTest, AnUnaskedRebuildNotifiesSubscribers) {
-  source.write_file("input.txt", "v1");
-  write_manifest("@/output.txt = run build input.txt %out\n");
-
-  int runs = 0;
-  const BuildDirectoryTree tree(source,
-                                counting_with_inputs(runs, {"input.txt"}));
-  read_output(tree, "output.txt");  // build and materialise it
-
   std::vector<Path> changed;
   const Subscription subscription =
       tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
         append_named(changed, diff);
       });
 
-  source.write_file("input.txt", "v2");  // rebuild -> notification
-
+  // Changing that input rebuilds the output without a new read...
+  source.write_file("input.txt", "v2");
   EXPECT_EQ(runs, 2);
-  ASSERT_EQ(changed.size(), 1U);
-  EXPECT_EQ(changed[0], Path("output.txt"));
+  EXPECT_EQ(changed, std::vector<Path>{"output.txt"});
+
+  // ...and the fresh content is already in place for the next read.
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
+  EXPECT_EQ(runs, 2);  // that read did not trigger yet another build
 }
 
 // A change to a file the output never read leaves it alone.

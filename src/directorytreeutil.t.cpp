@@ -5,8 +5,11 @@
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <filesystem>
+#include <format>
 #include <string>
+#include <system_error>
 
 namespace {
 using makebelieve::Path;
@@ -113,6 +116,22 @@ TEST_F(DirectoryTreeUtil, DifferenceIsFoundInsideAMatchingDirectory) {
 
   EXPECT_EQ(makebelieve::DirectoryTreeUtil::diff(a, b),
             "sub/nested.txt: content differs (9 bytes in a, 9 bytes in b)");
+}
+
+// The range is checked before the file is opened, so a bad offset is refused
+// and nothing is read of a file whether or not it is there.
+TEST_F(DirectoryTreeUtil, ReadChecksTheRangeBeforeOpening) {
+  using makebelieve::DirectoryTreeUtil;
+  a.write_file("hello.txt", "hello world");
+  for (const Path& path : {Path("hello.txt"), Path("missing.txt")}) {
+    EXPECT_EQ(DirectoryTreeUtil::read(a, path, 3, 0), "")
+        << std::format("{}", path);
+    for (const std::size_t size : {std::size_t{0}, std::size_t{8}}) {
+      EXPECT_EQ(DirectoryTreeUtil::read(a, path, -1, size).error(),
+                std::errc::invalid_argument)
+          << std::format("{}", path) << ", size " << size;
+    }
+  }
 }
 
 TEST_F(DirectoryTreeUtil, NormalizesPathsUnderTheRootAndRejectsOthers) {
