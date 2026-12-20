@@ -38,6 +38,7 @@ add_library(makebelieve_core STATIC
   builddirectorytree.cpp
   consoleinterrupthandler-${MAKEBELIEVE_PLATFORM}.cpp
   dependencygraph.cpp
+  dependencyindex.cpp
   directorytreeutil.cpp
   filesystemutil.cpp
   inmemorydirectorytree.cpp
@@ -178,6 +179,7 @@ if(BUILD_TESTING)
   makebelieve_add_test(buildcoordinator)
   makebelieve_add_test(builddirectorytree)
   makebelieve_add_test(dependencygraph)
+  makebelieve_add_test(dependencyindex)
   makebelieve_add_test(filesystemutil)
   makebelieve_add_test(manifest)
   makebelieve_add_test(osbuildprocesstracker)
