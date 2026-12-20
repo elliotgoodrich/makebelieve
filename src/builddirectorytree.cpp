@@ -813,6 +813,11 @@ class BuildDirectoryTree::Impl {
     // Outputs opened, looked up or listed through us, mapped to whether they
     // were listed. Tracing sees only the source.
     std::unordered_map<Path, bool> reads;
+
+    // Outputs it looked up while they were out of date that have been built
+    // since, and that it has not opened since looking. Any left once it is done
+    // leaves what it built out of date.
+    std::unordered_set<Path> saw_replaced;
   };
 
   // Builds from claim to completion, in path order for status reports. An
@@ -994,8 +999,9 @@ class BuildDirectoryTree::Impl {
 
     // The builds under way, or finished since, that looked it up through the
     // mount while it was unbuilt, out of date or building: they saw what it was
-    // before, and so go out of date once it is built. A build that goes on to
-    // open it waits for it to be up to date, and so is dropped.
+    // before, and so go out of date once it is built - or, if still under way
+    // then, once they end, through ActiveBuild::saw_replaced. A build that goes
+    // on to open it waits for it to be up to date, and so is dropped.
     std::unordered_set<Path> saw_out_of_date;
 
     // For a directory output, what it serves, or null before it is built.
@@ -2046,6 +2052,7 @@ class BuildDirectoryTree::Impl {
     if (const auto active = m_active_builds.find(reader);
         active != m_active_builds.end()) {
       active->second.reads.try_emplace(as_input(output), false);
+      active->second.saw_replaced.erase(output);
     }
     // It reads the output once up to date, whatever it saw before.
     if (Output* const declared = find_output(output)) {
@@ -2219,6 +2226,18 @@ class BuildDirectoryTree::Impl {
   void finish_build(const Path& output,
                     std::optional<TraceLane> lane,
                     Outcome result) {
+    // It can no longer open what it saw out of date. Before anything is
+    // published, so that whatever waits on it goes on to the next build. One
+    // stopped built nothing, and may have been as the tree is going.
+    const bool saw_replaced = [&] {
+      const std::lock_guard lock(m_mutex);
+      return !m_active_builds.at(output).saw_replaced.empty();
+    }();
+    if (saw_replaced &&
+        (result.has_value() ||
+         result.error().error != std::errc::operation_canceled)) {
+      invalidate({output});
+    }
     bool abandoned = false;
     {
       const std::lock_guard lock(m_mutex);
@@ -2242,9 +2261,10 @@ class BuildDirectoryTree::Impl {
     }
     // What to keep in the cache once waiters are released, if anything.
     std::optional<Keep> keep;
-    // What saw the output before this build, and is out of date once it is
-    // in place.
-    std::vector<Path> saw_before;
+    // What saw the output before this build and has ended, so is out of date
+    // once it is in place - and the output itself, if another that its own
+    // build saw was built as that ended.
+    std::vector<Path> outdated;
     if (result.has_value()) {
       const LayoutLock layout(m_layout_mutex, this);
       bool declared = false;
@@ -2333,9 +2353,16 @@ class BuildDirectoryTree::Impl {
       // Only now it is in place, and under the lock that ends its being in
       // flight, so that a look at it finds it up to date or is taken here.
       if (result.has_value() && declared != nullptr) {
-        saw_before.assign(declared->saw_out_of_date.begin(),
-                          declared->saw_out_of_date.end());
-        declared->saw_out_of_date.clear();
+        for (const Path& reader :
+             std::exchange(declared->saw_out_of_date, {})) {
+          // One under way may yet open it.
+          if (const auto active = m_active_builds.find(reader);
+              active != m_active_builds.end()) {
+            active->second.saw_replaced.insert(output);
+          } else {
+            outdated.push_back(reader);
+          }
+        }
       }
       ActiveBuild ended = std::move(m_active_builds.extract(output).mapped());
       attempt = std::move(ended.attempt);
@@ -2363,6 +2390,9 @@ class BuildDirectoryTree::Impl {
         const bool stopped =
             !result.has_value() &&
             result.error().error == std::errc::operation_canceled;
+        if (!changed && !stopped && !ended.saw_replaced.empty()) {
+          outdated.push_back(output);
+        }
         // Nothing has changed since it started that a retry would see.
         if (m_mode == BuildMode::once && !abandoned && !changed && !stopped &&
             declared->failure.has_value()) {
@@ -2419,8 +2449,8 @@ class BuildDirectoryTree::Impl {
     }
 
     // Once nothing is held, as an unasked rebuild of one may start here.
-    if (!saw_before.empty()) {
-      invalidate(std::move(saw_before));
+    if (!outdated.empty()) {
+      invalidate(std::move(outdated));
     }
 
     if (next.has_value()) {

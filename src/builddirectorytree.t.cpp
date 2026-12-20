@@ -4305,6 +4305,59 @@ TEST_F(BuildDirectoryTreeMountLookupTest,
   EXPECT_EQ(runs, 2);
 }
 
+// One that opens an output it looked up reads it up to date, so is not out of
+// date for having looked, though the output was built between the two.
+TEST_F(BuildDirectoryTreeMountLookupTest,
+       AnOutputBuiltBetweenALookupAndAnOpenDoesNotRebuild) {
+  write_manifest("@/reader.txt = run read %out\n@/other.txt = run o %out\n");
+  const BuildDirectoryTree mounted(
+      source,
+      [this](const Command& command) {
+        if (command.output != "reader.txt") {
+          return TestSupportUtil::finished(built("other"));
+        }
+        ++runs;
+        const OpenContext context{.requester_pid = k_reader_pid};
+        static_cast<void>(tree->status_sync("other.txt", context));
+        EXPECT_EQ(read_output(*tree, "other.txt"), "other");
+        const auto opened =
+            stdexec::sync_wait(tree->open("other.txt", context));
+        EXPECT_TRUE(opened.has_value() && std::get<0>(*opened).has_value());
+        return TestSupportUtil::finished(
+            built("build " + std::to_string(runs)));
+      },
+      coordinator);
+  tree = &mounted;
+  EXPECT_EQ(read_output(mounted, "reader.txt"), "build 1");
+
+  EXPECT_EQ(read_output(mounted, "reader.txt"), "build 1");
+  EXPECT_EQ(runs, 1);
+}
+
+// One that never opens it is out of date, and what waits on it gets the build
+// that replaces it.
+TEST_F(BuildDirectoryTreeMountLookupTest,
+       AnOutputBuiltAfterALookupMidBuildRebuildsBeforeItIsRead) {
+  write_manifest("@/reader.txt = run read %out\n@/other.txt = run o %out\n");
+  const BuildDirectoryTree mounted(
+      source,
+      [this](const Command& command) {
+        if (command.output != "reader.txt") {
+          return TestSupportUtil::finished(built("other"));
+        }
+        ++runs;
+        static_cast<void>(tree->status_sync(
+            "other.txt", OpenContext{.requester_pid = k_reader_pid}));
+        EXPECT_EQ(read_output(*tree, "other.txt"), "other");
+        return TestSupportUtil::finished(
+            built("build " + std::to_string(runs)));
+      },
+      coordinator);
+  tree = &mounted;
+  EXPECT_EQ(read_output(mounted, "reader.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
 // A lookup from no build of ours - a person at a shell, say - records nothing.
 TEST_F(BuildDirectoryTreeMountLookupTest, ALookupFromNoBuildIsNotAnInput) {
   write_manifest("@/reader.txt = run read %out\n");
