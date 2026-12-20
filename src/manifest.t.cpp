@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <optional>
 #include <set>
@@ -1089,6 +1090,42 @@ TEST(ManifestLink, ChecksCopiesAcrossFiles) {
   ASSERT_EQ(rules.size(), 2U);
   EXPECT_EQ(rules[1].output, Path("blog/style.css"));
   EXPECT_EQ(rules[1].command, "@/style.css");
+}
+
+// Only patterns over outputs can make a cycle, so thousands of other rules
+// cost nothing to check and leave the cycle's errors as they were.
+TEST(ManifestLink, FindsACycleAmongThousandsOfRules) {
+  constexpr std::size_t k_literals = 5000;
+  std::string input = "@/a/$n.x = copy @/b/*{n}.y\n";
+  for (std::size_t i = 0; i < k_literals; ++i) {
+    input += std::format("@/x{} = run cc %out\n", i);
+  }
+  input +=
+      "@/b/$n.y = copy @/a/*{n}.x\n"
+      "@/c/$n.z = copy @/a/*{n}.x\n"
+      "@/a/src/$n.x = copy src/*{n}.x\n";
+  const makebelieve::Manifest manifest =
+      makebelieve::Manifest::parse(input, makebelieve::Manifest::Context{});
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  std::vector<makebelieve::Manifest::Rule> rules(manifest.rules().begin(),
+                                                 manifest.rules().end());
+  ASSERT_EQ(rules.size(), k_literals + 4);
+
+  const std::vector<makebelieve::Manifest::Error> errors =
+      makebelieve::Manifest::link(rules);
+  ASSERT_EQ(errors.size(), 2U);
+  EXPECT_EQ(errors[0].line, 1U);
+  EXPECT_EQ(errors[0].message,
+            "`@/a/${n}.x` could produce its own sources, so its outputs would "
+            "never end");
+  EXPECT_EQ(errors[1].line, k_literals + 2);
+  EXPECT_EQ(errors[1].message,
+            "`@/b/${n}.y` could produce its own sources, so its outputs would "
+            "never end");
+  ASSERT_EQ(rules.size(), k_literals + 2);
+  EXPECT_EQ(rules.front().output, Path("x0"));
+  EXPECT_EQ(rules[k_literals].output, Path("c/${n}.z"));
+  EXPECT_EQ(rules[k_literals + 1].output, Path("a/src/${n}.x"));
 }
 
 // A trailing `/**` makes the output a directory whose command writes it.

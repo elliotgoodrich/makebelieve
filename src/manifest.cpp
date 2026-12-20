@@ -1718,41 +1718,45 @@ std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
   }
 
   // A pattern over outputs must not be able to feed its own sources, directly
-  // or through others, or its outputs would never end: `feeds[a][b]` once
-  // something rule `a` could produce is something rule `b` could match, then
-  // closed over every chain of such rules.
-  const std::span<const Rule> rules = rules_in;
-  std::vector<std::vector<GlobStep>> produces(rules.size());
-  std::vector<std::vector<GlobStep>> matches(rules.size());
-  for (std::size_t i = 0; i < rules.size(); ++i) {
-    if (const Pattern* pattern = rules[i].pattern.get()) {
-      produces[i] = glob_steps(pattern->output, pattern->crosses_directories);
-      matches[i] = glob_steps(pattern->pieces, pattern->crosses_directories);
+  // or through others, or its outputs would never end. Nothing feeds any other
+  // rule, so every such chain is made of these alone.
+  std::vector<std::size_t> over_outputs;  // Ascending indices into `rules_in`.
+  std::vector<std::vector<GlobStep>> produces;
+  std::vector<std::vector<GlobStep>> matches;
+  for (std::size_t index = 0; index < rules_in.size(); ++index) {
+    const Pattern* pattern = rules_in[index].pattern.get();
+    if (pattern != nullptr && pattern->over_outputs) {
+      over_outputs.push_back(index);
+      produces.push_back(
+          glob_steps(pattern->output, pattern->crosses_directories));
+      matches.push_back(
+          glob_steps(pattern->pieces, pattern->crosses_directories));
     }
   }
-  std::vector<std::vector<bool>> feeds(rules.size(),
-                                       std::vector<bool>(rules.size()));
-  for (std::size_t a = 0; a < rules.size(); ++a) {
-    for (std::size_t b = 0; b < rules.size(); ++b) {
-      feeds[a][b] = rules[a].is_pattern() && rules[b].is_pattern() &&
-                    rules[b].pattern->over_outputs &&
-                    overlaps(produces[a], matches[b]);
+  // `feeds[a][b]` once something `over_outputs[a]` could produce is something
+  // `over_outputs[b]` could match, then closed over every chain of such rules.
+  const std::size_t count = over_outputs.size();
+  std::vector<std::vector<bool>> feeds(count, std::vector<bool>(count));
+  for (std::size_t a = 0; a < count; ++a) {
+    for (std::size_t b = 0; b < count; ++b) {
+      feeds[a][b] = overlaps(produces[a], matches[b]);
     }
   }
-  for (std::size_t via = 0; via < rules.size(); ++via) {
-    for (std::size_t a = 0; a < rules.size(); ++a) {
-      for (std::size_t b = 0; b < rules.size(); ++b) {
+  for (std::size_t via = 0; via < count; ++via) {
+    for (std::size_t a = 0; a < count; ++a) {
+      for (std::size_t b = 0; b < count; ++b) {
         feeds[a][b] = feeds[a][b] || (feeds[a][via] && feeds[via][b]);
       }
     }
   }
-  for (std::size_t rule = 0; rule < rules.size(); ++rule) {
-    if (feeds[rule][rule]) {
-      reject(rules[rule],
+  for (std::size_t i = 0; i < count; ++i) {
+    if (feeds[i][i]) {
+      const Rule& rule = rules_in[over_outputs[i]];
+      reject(rule,
              std::format("`@/{}` could produce its own sources, so its outputs "
                          "would never end",
-                         rules[rule].output));
-      dropped.insert(rule);
+                         rule.output));
+      dropped.insert(over_outputs[i]);
     }
   }
 
