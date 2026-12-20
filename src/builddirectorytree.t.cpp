@@ -4250,6 +4250,31 @@ TEST_F(BuildDirectoryTreeMountLookupTest,
   EXPECT_EQ(runs, 2);
 }
 
+// One still building when the rule of an output it looked up goes saw what is
+// no longer there.
+TEST_F(BuildDirectoryTreeMountLookupTest,
+       AnOutputRemovedAfterALookupMidBuildRebuilds) {
+  write_manifest("@/reader.txt = run read %out\n@/other.txt = run o %out\n");
+  const BuildDirectoryTree mounted(
+      source,
+      [this](const Command&) {
+        ++runs;
+        static_cast<void>(tree->status_sync(
+            "other.txt", OpenContext{.requester_pid = k_reader_pid}));
+        if (runs == 1) {
+          write_manifest("@/reader.txt = run read %out\n");
+        }
+        return TestSupportUtil::finished(
+            built("build " + std::to_string(runs)));
+      },
+      coordinator);
+  tree = &mounted;
+  read_output(mounted, "reader.txt");
+
+  EXPECT_EQ(read_output(mounted, "reader.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
 // One that looks an output up in the moment before its build puts it in place
 // sees it as it was, however late in that build it looks.
 TEST_F(BuildDirectoryTreeMountLookupTest,
