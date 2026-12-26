@@ -462,9 +462,8 @@ class VirtualFileSystem::Impl {
         .FileSystemName = L"makebelieve",
     };
 
-    // FspFileSystemCreate takes a mutable pointer it never writes through, so
-    // the name is spelled as a string rather than cast from a literal.
-    std::wstring device(L"" FSP_FSCTL_DISK_DEVICE_NAME);
+    // FspFileSystemCreate requires a mutable pointer to the device name.
+    auto device = std::to_array(L"" FSP_FSCTL_DISK_DEVICE_NAME);
     if (const NTSTATUS status = FspFileSystemCreate(
             device.data(), &params, &interface_table(), &m_filesystem);
         !NT_SUCCESS(status)) {
