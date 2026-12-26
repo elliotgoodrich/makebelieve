@@ -4,7 +4,6 @@
 #include "directorytreeutil.hpp"
 #include "filesystemutil.hpp"
 #include "openedfileutil.hpp"
-#include "scopeguard.hpp"
 
 #include <gtest/gtest.h>
 
@@ -332,13 +331,12 @@ TEST_F(BuildCacheTest, ARecordIsReadWholeWhileBeingWritten) {
   cache.store(run("out", "c"), "0", k_built, inputs);
 
   std::atomic<bool> done = false;
-  std::thread writer([&] {
+  const std::jthread writer([&] {
     for (int i = 1; i <= 200; ++i) {
       cache.store(run("out", "c"), std::to_string(i), k_built, inputs);
     }
     done = true;
   });
-  const ScopeGuard join([&writer] { writer.join(); });
   while (!done) {
     const std::vector<BuildCache::Record> records =
         BuildCache::read_records(directory);

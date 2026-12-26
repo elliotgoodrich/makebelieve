@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <random>
+#include <stop_token>
 #include <system_error>
 #include <thread>
 #include <tuple>
@@ -175,13 +176,12 @@ TEST(IoContext, SchedulerRunsWorkOnTheContextsThread) {
 TEST(IoContext, WaitCompletesOnceTheHandleIsReady) {
   IoContext io;
   const Signal signal;
-  std::thread setter([&signal] {
+  const std::jthread setter([&signal] {
     std::this_thread::sleep_for(50ms);
     signal.set();
   });
   std::thread::id completed_on;
   EXPECT_EQ(wait_on(io, signal, {}, &completed_on), Outcome::ready);
-  setter.join();
   EXPECT_EQ(completed_on, context_thread(io));
 }
 
@@ -646,7 +646,7 @@ TEST(IoContext, StressRacesReadinessAgainstStops) {
   constexpr int k_threads = 8;
   constexpr int k_iterations = 500;
   std::atomic<int> wrong = 0;
-  std::vector<std::thread> workers;
+  std::vector<std::jthread> workers;
   for (int t = 0; t < k_threads; ++t) {
     workers.emplace_back([&io, &wrong, t] {
       std::mt19937 rng(t);
@@ -709,9 +709,7 @@ TEST(IoContext, StressRacesReadinessAgainstStops) {
       }
     });
   }
-  for (std::thread& worker : workers) {
-    worker.join();
-  }
+  workers.clear();  // Joins them.
   EXPECT_EQ(wrong.load(), 0);
 
   background_stop.request_stop();
@@ -742,10 +740,9 @@ TEST(IoContext, StressRacesWatchesAgainstStops) {
         },
         fail_watch);
   }
-  std::atomic<bool> done = false;
-  std::thread background_setter([&] {
+  std::jthread background_setter([&](const std::stop_token& stop) {
     std::mt19937 rng(1234);
-    while (!done) {
+    while (!stop.stop_requested()) {
       background_signals[rng() % k_background]->set();
       jitter(rng);
     }
@@ -754,7 +751,7 @@ TEST(IoContext, StressRacesWatchesAgainstStops) {
   constexpr int k_threads = 8;
   constexpr int k_iterations = 300;
   std::atomic<int> wrong = 0;
-  std::vector<std::thread> workers;
+  std::vector<std::jthread> workers;
   for (int t = 0; t < k_threads; ++t) {
     workers.emplace_back([&io, &wrong, t] {
       std::mt19937 rng(t);
@@ -814,12 +811,10 @@ TEST(IoContext, StressRacesWatchesAgainstStops) {
       }
     });
   }
-  for (std::thread& worker : workers) {
-    worker.join();
-  }
+  workers.clear();  // Joins them.
   EXPECT_EQ(wrong.load(), 0);
 
-  done = true;
+  background_setter.request_stop();
   background_setter.join();
   background.request_stop();
   ex::sync_wait(background.join());
