@@ -4,10 +4,14 @@
 #include "buildcache.hpp"
 #include "buildcoordinator.hpp"
 #include "buildpermits.hpp"
+#include "cacherestorer.hpp"
 #include "dependencyindex.hpp"
+#include "directorysnapshot.hpp"
 #include "directorytreeutil.hpp"
 #include "filesystemutil.hpp"
 #include "inmemorydirectorytree.hpp"
+#include "input.hpp"
+#include "inputstamper.hpp"
 #include "manifest.hpp"
 #include "openedfileutil.hpp"
 #include "path.hpp"
@@ -134,12 +138,6 @@ class ScratchFile {
   }
 };
 
-// How close to being copied out of a directory output a file may have been
-// written for a later write to keep its mtime, on a filesystem whose clock
-// ticks coarsely - two seconds, on FAT. Within it, the next build compares
-// what the file holds rather than trust its mtime and size.
-constexpr std::chrono::seconds k_racy_window(2);
-
 // How many builds of an output in a row may be abandoned because it changed
 // while something waited on them. The next is let finish whatever happens,
 // so an output that changes faster than it builds is still served.
@@ -217,24 +215,6 @@ class LayoutLock {
   LayoutLock(LayoutLock&&) = delete;
   LayoutLock& operator=(LayoutLock&&) = delete;
 };
-
-const Path& output_root() {
-  static const Path root = "@";
-  return root;
-}
-
-// @a output as an input of the builds that read it, kept apart from source
-// files by its `@/`.
-Path as_input(const Path& output) {
-  return output_root() / output;
-}
-
-// Whether @a error says there is nothing at a path: neither it nor, perhaps,
-// a directory on the way to it.
-bool is_missing(const std::error_code& error) {
-  return error == std::errc::no_such_file_or_directory ||
-         error == std::errc::not_a_directory;
-}
 
 // The content of a `tracing` output: the trace so far, or an empty one when
 // nothing is being traced.
@@ -903,34 +883,6 @@ class BuildDirectoryTree::Impl {
   // it fills, which looks at and in wait for it. Guarded by m_mutex.
   std::map<Path, std::set<Path>> m_generated;
 
-  // One file of a directory output as its last build left it: when the
-  // command last wrote it, and its size, as it was in the directory the
-  // command wrote - which tell whether a later build left it alone - and the
-  // copy of it that is served, with the size and mtime it is served with.
-  struct SnapshotFile {
-    std::filesystem::file_time_type written;
-    std::uintmax_t written_size = 0;
-    std::shared_ptr<const OpenedFile> file;
-    FileInfo served;
-
-    // The hash of its content, worked out only while there is a cache.
-    std::string hash;
-
-    // Whether it was written so close to when it was copied that a later
-    // write might keep its mtime - as a filesystem's clock ticks coarsely -
-    // so the next build compares its content rather than trust its stamp.
-    bool racy = false;
-  };
-
-  // What a directory output's last build left in it: each file, and each
-  // directory, by its path within the output - and when it was taken, which
-  // is when each file it copied is served as written.
-  struct Snapshot {
-    std::unordered_map<Path, SnapshotFile> files;
-    std::set<Path> directories;
-    std::chrono::file_clock::time_point taken;
-  };
-
   // Why an output's last build failed: how its command went wrong, and an
   // output it read that had failed, if one did - which for a copy of that
   // output is the reason enough, but for a command may not be, as it may have
@@ -989,7 +941,7 @@ class BuildDirectoryTree::Impl {
     std::optional<Failure> failure;
 
     // For a directory output, what its last build left in it.
-    std::optional<Snapshot> snapshot;
+    std::optional<DirectorySnapshot> snapshot;
 
     // The builds under way, or finished since, that looked it up through the
     // mount while it was unbuilt, out of date or building: they saw what it was
@@ -999,7 +951,7 @@ class BuildDirectoryTree::Impl {
     std::unordered_set<Path> saw_out_of_date;
 
     // For a directory output, what it serves, or null before it is built.
-    [[nodiscard]] const Snapshot* served() const {
+    [[nodiscard]] const DirectorySnapshot* served() const {
       return serves_snapshot && snapshot.has_value() ? &*snapshot : nullptr;
     }
   };
@@ -1522,7 +1474,7 @@ class BuildDirectoryTree::Impl {
     ScratchFile scratch;
 
     // For a directory output, what it serves instead of `file`.
-    std::optional<Snapshot> snapshot;
+    std::optional<DirectorySnapshot> snapshot;
 
     std::vector<Input> inputs;
   };
@@ -1544,7 +1496,7 @@ class BuildDirectoryTree::Impl {
     };
     if (const auto* const directory =
             std::get_if<DirectoryContent>(&result->content)) {
-      std::expected<Snapshot, std::error_code> snapshot =
+      std::expected<DirectorySnapshot, std::error_code> snapshot =
           take_snapshot(output, directory->path);
       if (!snapshot.has_value()) {
         return fail(snapshot.error());
@@ -1592,10 +1544,10 @@ class BuildDirectoryTree::Impl {
   // one. A symbolic link is taken for the file it names, but not followed into
   // a directory. Fails if @a root cannot
   // be walked, or a file in it copied.
-  [[nodiscard]] std::expected<Snapshot, std::error_code> take_snapshot(
+  [[nodiscard]] std::expected<DirectorySnapshot, std::error_code> take_snapshot(
       const Path& output,
       const std::filesystem::path& root) {
-    Snapshot previous;
+    DirectorySnapshot previous;
     {
       const std::lock_guard lock(m_mutex);
       if (const Output* const declared = find_output(output);
@@ -1604,7 +1556,7 @@ class BuildDirectoryTree::Impl {
       }
     }
     const auto now = std::chrono::file_clock::now();
-    Snapshot snapshot{.files = {}, .directories = {}, .taken = now};
+    DirectorySnapshot snapshot{.files = {}, .directories = {}, .taken = now};
     std::error_code error;
     Path parent = output;
     for (std::filesystem::recursive_directory_iterator it(root, error), end;
@@ -1639,7 +1591,7 @@ class BuildDirectoryTree::Impl {
       if (error) {
         break;
       }
-      const bool racy = written + k_racy_window > now;
+      const bool racy = written + DirectorySnapshot::k_racy_window > now;
       // Trust an unchanged stamp unless it was racy, and otherwise compare
       // bytes, so a tool that rewrites a file with what it held before does
       // not make it look changed.
@@ -1647,7 +1599,7 @@ class BuildDirectoryTree::Impl {
           kept != previous.files.end() && kept->second.written_size == size &&
           ((kept->second.written == written && !kept->second.racy) ||
            same_content(entry.path(), *kept->second.file))) {
-        SnapshotFile& reused =
+        DirectorySnapshot::File& reused =
             snapshot.files.emplace(path, kept->second).first->second;
         reused.written = written;
         reused.racy = racy;
@@ -1672,13 +1624,13 @@ class BuildDirectoryTree::Impl {
         hash = std::move(*hashed);
       }
       snapshot.files.emplace(
-          path,
-          SnapshotFile{.written = written,
-                       .written_size = size,
-                       .file = std::move(*copy),
-                       .served = FileInfo{.size = info->size, .mtime = now},
-                       .hash = std::move(hash),
-                       .racy = racy});
+          path, DirectorySnapshot::File{
+                    .written = written,
+                    .written_size = size,
+                    .file = std::move(*copy),
+                    .served = FileInfo{.size = info->size, .mtime = now},
+                    .hash = std::move(hash),
+                    .racy = racy});
     }
     if (error) {
       return std::unexpected(error);
@@ -2286,7 +2238,8 @@ class BuildDirectoryTree::Impl {
             // finds the hash of what it read - for a directory output, which
             // has none, in each file of the snapshot published below.
             auto mtime = built_at;
-            if (const std::optional<Snapshot>& snapshot = result->snapshot;
+            if (const std::optional<DirectorySnapshot>& snapshot =
+                    result->snapshot;
                 snapshot.has_value()) {
               mtime = snapshot->taken;
             } else {
@@ -2306,7 +2259,7 @@ class BuildDirectoryTree::Impl {
         if (const std::function<void()> hook = take_before_publish()) {
           hook();
         }
-        if (const std::optional<Snapshot>& snapshot = result->snapshot;
+        if (const std::optional<DirectorySnapshot>& snapshot = result->snapshot;
             snapshot.has_value()) {
           publish_snapshot(output, *snapshot);
         } else {
@@ -2457,8 +2410,8 @@ class BuildDirectoryTree::Impl {
   // it made, and each file written that is new or not the copy it was.
   // Whatever is left alone is not touched, so its subscribers hear only of
   // what changed. @pre m_layout_mutex is held, and not m_mutex.
-  void publish_snapshot(const Path& output, const Snapshot& snapshot) {
-    Snapshot previous;
+  void publish_snapshot(const Path& output, const DirectorySnapshot& snapshot) {
+    DirectorySnapshot previous;
     {
       const std::lock_guard lock(m_mutex);
       Output& declared = m_outputs.at(output);
@@ -2756,95 +2709,6 @@ class BuildDirectoryTree::Impl {
     return outputs;
   }
 
-  // The stamp of @a input, a path with nothing at it, or a directory listing
-  // @a entries - or nothing if those could not be had.
-  static std::optional<BuildCache::Input> stamp_listing_or_missing(
-      const Path& input,
-      const std::expected<std::vector<TreeEntry>, std::error_code>& entries) {
-    if (entries.has_value()) {
-      return BuildCache::Input{.path = input,
-                               .kind = BuildCache::Input::Kind::listing,
-                               .hash = BuildCache::hash_entries(*entries)};
-    }
-    if (is_missing(entries.error())) {
-      return BuildCache::Input{.path = input,
-                               .kind = BuildCache::Input::Kind::missing};
-    }
-    return std::nullopt;
-  }
-
-  // The stamp of a directory at @a input that was only looked at.
-  static BuildCache::Input stamp_directory(Path input) {
-    return BuildCache::Input{.path = std::move(input),
-                             .kind = BuildCache::Input::Kind::directory};
-  }
-
-  // Whether @a stamp is of a directory that was listed.
-  static bool stamps_listing(const BuildCache::Input& stamp) {
-    return stamp.kind == BuildCache::Input::Kind::listing;
-  }
-
-  // The stamp of whatever is at the source path @a path now - a file's mtime
-  // and size, standing in for its content; a directory's entries, if
-  // @a listed, or else that a directory is there; or that nothing is there -
-  // or nothing if it cannot be had.
-  [[nodiscard]] std::optional<BuildCache::Input> stamp_source(
-      const Path& path,
-      bool listed) const {
-    const std::expected<EntryInfo, std::error_code> info =
-        DirectoryTreeUtil::status(m_source, path);
-    if (info.has_value()) {
-      if (const auto* const file = std::get_if<FileInfo>(&*info)) {
-        return BuildCache::Input{.path = path,
-                                 .kind = BuildCache::Input::Kind::file,
-                                 .mtime = BuildCache::raw_mtime(file->mtime),
-                                 .size = static_cast<std::int64_t>(file->size)};
-      }
-      return listed ? stamp_listing_or_missing(
-                          path, DirectoryTreeUtil::ls(m_source, path))
-                    : stamp_directory(path);
-    }
-    return stamp_listing_or_missing(path, std::unexpected(info.error()));
-  }
-
-  // The stamp of whatever is at the output path @a input (`@/` and the path)
-  // in m_structure now: a directory's entries, if @a listed, or else that a
-  // directory is there; that nothing is there; or, given @a hash - the hash
-  // of the output's content, if it has one - a file. Nothing if it is a file
-  // with no hash, or if it cannot be had.
-  [[nodiscard]] std::optional<BuildCache::Input>
-  stamp_output(const Path& input, const std::string* hash, bool listed) const {
-    const std::optional<Path> output = output_named_by(input);
-    if (!output.has_value()) {
-      return std::nullopt;
-    }
-    const std::expected<EntryInfo, std::error_code> info =
-        m_structure.status_sync(*output);
-    if (!info.has_value()) {
-      return stamp_listing_or_missing(input, std::unexpected(info.error()));
-    }
-    if (std::holds_alternative<DirectoryInfo>(*info)) {
-      return listed
-                 ? stamp_listing_or_missing(input, m_structure.ls_sync(*output))
-                 : stamp_directory(input);
-    }
-    if (hash == nullptr) {
-      return std::nullopt;
-    }
-    return BuildCache::Input{
-        .path = input, .kind = BuildCache::Input::Kind::output, .hash = *hash};
-  }
-
-  // The output @a input names, if it names one - or a directory of them -
-  // rather than a source path: `@` for the root of the outputs, or `@/` and
-  // the path.
-  static std::optional<Path> output_named_by(const Path& input) {
-    if (!input.is_within(output_root())) {
-      return std::nullopt;
-    }
-    return input.relative_to(output_root());
-  }
-
   // The hash of what is served at the output path @a path - an output, or a
   // file in a directory output - or null if it has none.
   // @pre m_mutex is held.
@@ -2856,7 +2720,7 @@ class BuildDirectoryTree::Impl {
     if (!directory.has_value()) {
       return nullptr;
     }
-    const Snapshot* const served = m_outputs.at(*directory).served();
+    const DirectorySnapshot* const served = m_outputs.at(*directory).served();
     if (served == nullptr) {
       return nullptr;
     }
@@ -2881,6 +2745,7 @@ class BuildDirectoryTree::Impl {
   // whose record this must not touch. If an input it read cannot be stamped,
   // the output is left with no record.
   void keep_in_cache(const Path& output, Built& built, const Keep& keep) {
+    const InputStamper stamper(m_source, m_structure);
     std::vector<BuildCache::Input> stamps;
     // The hash of each output it read that has one, as served.
     std::unordered_map<Path, std::string> hashes;
@@ -2907,15 +2772,9 @@ class BuildDirectoryTree::Impl {
       if (!keepable) {
         break;
       }
-      std::optional<BuildCache::Input> stamp;
-      if (output_named_by(input.path).has_value()) {
-        const auto hash = hashes.find(input.path);
-        stamp = stamp_output(input.path,
-                             hash == hashes.end() ? nullptr : &hash->second,
-                             input.listed);
-      } else {
-        stamp = stamp_source(input.path, input.listed);
-      }
+      const auto hash = hashes.find(input.path);
+      std::optional<BuildCache::Input> stamp =
+          stamper.stamp(input, hash == hashes.end() ? nullptr : &hash->second);
       keepable = stamp.has_value();
       if (keepable) {
         stamps.push_back(std::move(*stamp));
@@ -2979,225 +2838,10 @@ class BuildDirectoryTree::Impl {
     }
   }
 
-  // What restore_from_cache works out as it goes.
-  struct Restoring {
-    // Every record, by the output it is of.
-    std::unordered_map<Path, const BuildCache::Record*> records;
-    // The rules in force.
-    std::unordered_map<Path, Command> commands;
-    // Whether each output's record holds, worked out once each.
-    enum class Check : std::uint8_t { checking, holds, stale };
-    std::unordered_map<Path, Check> checked;
-    // The content of every output whose record holds, opened, and its size -
-    // or, for a directory output, what it holds.
-    std::unordered_map<
-        Path,
-        std::pair<std::shared_ptr<const OpenedFile>, std::size_t>>
-        contents;
-    std::unordered_map<Path, Snapshot> snapshots;
-  };
-
-  // The directory output in @a restoring that @a path - an output path - is,
-  // or lies within, and the path within it (empty for itself), if there is
-  // one.
-  std::optional<Path> within_directory_output(
-      const Path& path,
-      const Restoring& restoring) const {
-    for (Path output = path; !output.empty(); output = output.parent()) {
-      if (const auto command = restoring.commands.find(output);
-          command != restoring.commands.end() &&
-          command->second.directory_output) {
-        return output;
-      }
-    }
-    return std::nullopt;
-  }
-
-  // What stamp_output would take of @a input once @a snapshot is served as
-  // the directory output it lies within, at @a relative in it.
-  BuildCache::Input stamp_in_snapshot(const BuildCache::Input& input,
-                                      const Snapshot& snapshot,
-                                      const Path& directory,
-                                      const Path& path_read) const {
-    if (const auto file = snapshot.files.find(path_read);
-        file != snapshot.files.end()) {
-      return BuildCache::Input{.path = input.path,
-                               .kind = BuildCache::Input::Kind::output,
-                               .hash = file->second.hash};
-    }
-    if (path_read != directory && !snapshot.directories.contains(path_read)) {
-      return BuildCache::Input{.path = input.path,
-                               .kind = BuildCache::Input::Kind::missing};
-    }
-    if (!stamps_listing(input)) {
-      return stamp_directory(input.path);
-    }
-    std::vector<TreeEntry> entries;
-    for (const Path& path : snapshot.directories) {
-      if (path.parent() == path_read) {
-        entries.push_back(TreeEntry{.path = path, .info = DirectoryInfo{}});
-      }
-    }
-    for (const auto& [path, file] : snapshot.files) {
-      if (path.parent() == path_read) {
-        entries.push_back(TreeEntry{.path = path, .info = FileInfo{}});
-      }
-    }
-    return BuildCache::Input{.path = input.path,
-                             .kind = BuildCache::Input::Kind::listing,
-                             .hash = BuildCache::hash_entries(entries)};
-  }
-
-  // What the directory output @a record is of held when it was built, its
-  // content opened from the cache - or nothing if any of that is missing.
-  [[nodiscard]] std::optional<Snapshot> restored_snapshot(
-      const Path& output,
-      const BuildCache::Record& record) {
-    Snapshot snapshot{.files = {}, .directories = {}, .taken = record.mtime};
-    for (const BuildCache::Entry& entry : record.entries) {
-      const Path path = output / entry.path;
-      if (entry.hash.empty()) {
-        snapshot.directories.insert(path);
-        continue;
-      }
-      std::expected<std::shared_ptr<const OpenedFile>, std::error_code> file =
-          m_cache->open(entry.hash);
-      if (!file.has_value()) {
-        return std::nullopt;
-      }
-      const std::expected<FileInfo, std::error_code> info = (*file)->stat();
-      if (!info.has_value()) {
-        return std::nullopt;
-      }
-      snapshot.files.emplace(
-          path,
-          SnapshotFile{
-              .written = entry.written,
-              .written_size = static_cast<std::uintmax_t>(entry.written_size),
-              .file = std::move(*file),
-              .served = FileInfo{.size = info->size, .mtime = entry.mtime},
-              .hash = entry.hash,
-              // As take_snapshot worked it out when this was taken.
-              .racy = entry.written + k_racy_window > record.mtime});
-    }
-    return snapshot;
-  }
-
-  // Whether @a output's record in @a restoring holds: its rule is unchanged,
-  // every source file it read is stamped as it is now, every output it read
-  // holds too with the content it read, and its own content is intact. An
-  // output on a cycle finds its own record does not.
-  // NOLINTNEXTLINE(misc-no-recursion): through what it read; `checked` ends it
-  bool record_holds(const Path& output, Restoring& restoring) {
-    using Check = Restoring::Check;
-    if (const auto it = restoring.checked.find(output);
-        it != restoring.checked.end()) {
-      return it->second == Check::holds;
-    }
-    restoring.checked.emplace(output, Check::checking);
-    const bool holds = check_record(output, restoring);
-    restoring.checked.insert_or_assign(output,
-                                       holds ? Check::holds : Check::stale);
-    return holds;
-  }
-
-  // Works out, once, what record_holds says of @a output, keeping its
-  // content in @a restoring if so.
-  // NOLINTNEXTLINE(misc-no-recursion): see record_holds
-  bool check_record(const Path& output, Restoring& restoring) {
-    const auto record = restoring.records.find(output);
-    const auto command = restoring.commands.find(output);
-    if (record == restoring.records.end() ||
-        command == restoring.commands.end() ||
-        Manifest::is_report(command->second.action) ||
-        record->second->command != command->second) {
-      return false;
-    }
-    for (const BuildCache::Input& input : record->second->inputs) {
-      if (const std::optional<Path> read = output_named_by(input.path)) {
-        // Whatever is in a directory output is as it was, once that holds -
-        // as nothing is served in it yet, its record says what will be.
-        if (const auto within = within_directory_output(*read, restoring)) {
-          const Path& directory = *within;
-          if (!record_holds(directory, restoring) ||
-              stamp_in_snapshot(input, restoring.snapshots.at(directory),
-                                directory, *read) != input) {
-            return false;
-          }
-          continue;
-        }
-        // An output holds, with the content that was read; a directory of
-        // outputs, or nothing, is as it was.
-        if (input.kind == BuildCache::Input::Kind::output) {
-          if (!record_holds(*read, restoring) ||
-              restoring.records.at(*read)->hash != input.hash) {
-            return false;
-          }
-        } else if (stamp_output(input.path, nullptr, stamps_listing(input)) !=
-                   input) {
-          return false;
-        }
-      } else if (stamp_source(input.path, stamps_listing(input)) != input) {
-        return false;
-      }
-    }
-    if (command->second.directory_output) {
-      std::optional<Snapshot> snapshot =
-          restored_snapshot(output, *record->second);
-      if (!snapshot.has_value()) {
-        return false;
-      }
-      restoring.snapshots.emplace(output, std::move(*snapshot));
-      return true;
-    }
-    std::expected<std::shared_ptr<const OpenedFile>, std::error_code> file =
-        m_cache->open(record->second->hash);
-    if (!file.has_value()) {
-      return false;
-    }
-    const std::expected<FileInfo, std::error_code> info = (*file)->stat();
-    if (!info.has_value()) {
-      return false;
-    }
-    restoring.contents.emplace(output, std::pair(std::move(*file), info->size));
-    return true;
-  }
-
   // Serves every output whose cached build still holds as built, and - if
   // @a final - drops every other record: until then a record may yet be of an
   // output a generated manifest restored since declares. Called from the
   // constructor, with source changes held off.
-  // Keeps, unserved, what each directory output still declared but not
-  // restored - its record in @a records does not hold, by @a restoring - held
-  // when it was last built, so its next build can tell which files it left
-  // as they were. Called before those records, and the content only they
-  // name, are dropped: what is opened here reads on regardless.
-  void keep_baselines(const std::vector<BuildCache::Record>& records,
-                      const Restoring& restoring) {
-    std::unordered_map<Path, Snapshot> baselines;
-    for (const BuildCache::Record& record : records) {
-      const Path output = record.command.output;
-      const auto command = restoring.commands.find(output);
-      if (!record.command.directory_output ||
-          restoring.snapshots.contains(output) ||
-          command == restoring.commands.end() ||
-          !command->second.directory_output) {
-        continue;
-      }
-      if (std::optional<Snapshot> snapshot =
-              restored_snapshot(output, record)) {
-        baselines.emplace(output, std::move(*snapshot));
-      }
-    }
-    const std::lock_guard lock(m_mutex);
-    for (auto& [output, snapshot] : baselines) {
-      if (Output* const declared = find_output(output);
-          declared != nullptr && !declared->serves_snapshot) {
-        declared->snapshot = std::move(snapshot);
-      }
-    }
-  }
-
   void restore_from_cache(bool final) {
     std::vector<BuildCache::Record> records;
     try {
@@ -3205,26 +2849,25 @@ class BuildDirectoryTree::Impl {
     } catch (...) {
       return;  // as if empty: everything builds afresh
     }
-    Restoring restoring;
-    for (const BuildCache::Record& record : records) {
-      restoring.records.emplace(record.command.output, &record);
-    }
+    std::unordered_map<Path, Command> commands;
     {
       const std::lock_guard lock(m_mutex);
       for (const auto& [output, declared] : m_outputs) {
-        restoring.commands.emplace(output, declared.command);
+        commands.emplace(output, declared.command);
       }
     }
+    const InputStamper stamper(m_source, m_structure);
+    CacheRestorer restorer(*m_cache, stamper, records, std::move(commands));
 
     std::vector<Path> dropped;
     {
       const LayoutLock layout(m_layout_mutex, this);
       for (const BuildCache::Record& record : records) {
-        const Path output = record.command.output;
-        if (!record_holds(output, restoring)) {
-          if (final) {
-            dropped.push_back(output);
-          }
+        const Path& output = record.command.output;
+        const CacheRestorer::Restored* const restored =
+            restorer.restore(output);
+        if (restored == nullptr) {
+          dropped.push_back(output);
           continue;
         }
         if (const std::lock_guard lock(m_mutex); !m_outputs.at(output).stale) {
@@ -3232,35 +2875,51 @@ class BuildDirectoryTree::Impl {
         }
         // Its placeholder is already in place, so its directories are too.
         // Served from the cache's own files, which are never rewritten.
-        if (record.command.directory_output) {
-          publish_snapshot(output, restoring.snapshots.at(output));
+        if (const auto* const snapshot =
+                std::get_if<DirectorySnapshot>(restored)) {
+          publish_snapshot(output, *snapshot);
         } else {
-          const auto& [file, size] = restoring.contents.at(output);
-          m_structure.write_file(output, file,
-                                 FileInfo{.size = size, .mtime = record.mtime});
+          const auto& [file, served] = std::get<CacheRestorer::File>(*restored);
+          m_structure.write_file(output, file, served);
         }
         const std::lock_guard lock(m_mutex);
         Output& declared = m_outputs.at(output);
         declared.stale = false;
-        if (!record.command.directory_output) {
-          declared.hash = record.hash;
-        }
-        std::vector<Input> inputs;
-        inputs.reserve(record.inputs.size());
-        for (const BuildCache::Input& input : record.inputs) {
-          inputs.emplace_back(input.path, stamps_listing(input));
-        }
-        m_dependencies.replace(output, inputs);
+        declared.hash = record.hash;
+        m_dependencies.replace(
+            output, record.inputs |
+                        std::views::transform(InputStamper::input_of) |
+                        std::ranges::to<std::vector>());
       }
     }
     if (!final) {
       return;
     }
-    keep_baselines(records, restoring);
+    // Before those records, and the content only they name, are dropped: what
+    // is opened here reads on regardless.
+    keep_baselines(dropped, restorer);
     try {
       m_cache->forget(dropped);
       m_cache->collect_garbage();
     } catch (...) {  // NOLINT(bugprone-empty-catch): best-effort, as above
+    }
+  }
+
+  // Keeps, unserved, what each directory output in @a outputs - whose cached
+  // builds do not hold - held when it was last built, so its next build can
+  // tell which files it left as they were.
+  void keep_baselines(const std::vector<Path>& outputs,
+                      CacheRestorer& restorer) {
+    for (const Path& output : outputs) {
+      std::optional<DirectorySnapshot> snapshot = restorer.baseline(output);
+      if (!snapshot.has_value()) {
+        continue;
+      }
+      const std::lock_guard lock(m_mutex);
+      if (Output* const declared = find_output(output);
+          declared != nullptr && !declared->serves_snapshot) {
+        declared->snapshot = std::move(snapshot);
+      }
     }
   }
 
@@ -3749,7 +3408,7 @@ class BuildDirectoryTree::Impl {
       const std::lock_guard lock(m_mutex);
       for (const Path& output : outputs) {
         const Output* const declared = find_output(output);
-        const Snapshot* const served =
+        const DirectorySnapshot* const served =
             declared == nullptr ? nullptr : declared->served();
         if (served == nullptr) {
           paths.push_back(output);

@@ -36,12 +36,14 @@ add_library(makebelieve_core STATIC
   buildcoordinator.cpp
   buildpermits.cpp
   builddirectorytree.cpp
+  cacherestorer.cpp
   consoleinterrupthandler-${MAKEBELIEVE_PLATFORM}.cpp
   dependencygraph.cpp
   dependencyindex.cpp
   directorytreeutil.cpp
   filesystemutil.cpp
   inmemorydirectorytree.cpp
+  inputstamper.cpp
   iocontext.cpp
   nativehandlepoller-${MAKEBELIEVE_PLATFORM}.cpp
   manifest.cpp
@@ -178,6 +180,7 @@ if(BUILD_TESTING)
   makebelieve_add_test(buildcache)
   makebelieve_add_test(buildcoordinator)
   makebelieve_add_test(builddirectorytree)
+  makebelieve_add_test(cacherestorer)
   makebelieve_add_test(dependencygraph)
   makebelieve_add_test(dependencyindex)
   makebelieve_add_test(filesystemutil)
@@ -191,6 +194,7 @@ if(BUILD_TESTING)
   makebelieve_add_test(shellrunner)
   makebelieve_add_test(tracer)
   makebelieve_add_test(inmemorydirectorytree)
+  makebelieve_add_test(inputstamper)
   makebelieve_add_test(buildqueue)
   makebelieve_add_test(iocontext)
   makebelieve_add_test(linkednode)

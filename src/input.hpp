@@ -7,6 +7,7 @@
 #include <compare>
 #include <concepts>
 #include <filesystem>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -50,6 +51,28 @@ struct BasicInput {
 
 using Input = BasicInput<Path>;
 using ProcessInput = BasicInput<std::filesystem::path>;
+
+/// The directory outputs are named under as inputs, which keeps them apart from
+/// source files.
+[[nodiscard]] inline const Path& output_root() {
+  static const Path root = "@";
+  return root;
+}
+
+/// @a output as an input of the builds that read it: `@/` and its path.
+[[nodiscard]] inline Path as_input(const Path& output) {
+  return output_root() / output;
+}
+
+/// The output @a input names, if it names one - or a directory of them -
+/// rather than a source path: `@` for the root of the outputs, or `@/` and
+/// the path.
+[[nodiscard]] inline std::optional<Path> output_named_by(const Path& input) {
+  if (!input.is_within(output_root())) {
+    return std::nullopt;
+  }
+  return input.relative_to(output_root());
+}
 
 /// Sorts @a inputs by path and leaves each path once, listed if any of its
 /// entries was.
