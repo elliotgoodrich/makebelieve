@@ -424,18 +424,17 @@ TEST(TracerTest, RecordsFromManyThreadsAtOnce) {
   constexpr int k_threads = 4;
   constexpr int k_events = 1000;
   Tracer tracer;
-  std::vector<std::thread> threads;
-  for (int t = 0; t < k_threads; ++t) {
-    threads.emplace_back([&tracer] {
-      tracer.name_thread("recorder");
-      const Tracer::Clock::time_point now = Tracer::Clock::now();
-      for (int i = 0; i < k_events; ++i) {
-        tracer.complete("test", "event", now, now);
-      }
-    });
-  }
-  for (std::thread& thread : threads) {
-    thread.join();
+  {
+    std::vector<std::jthread> threads;
+    for (int t = 0; t < k_threads; ++t) {
+      threads.emplace_back([&tracer] {
+        tracer.name_thread("recorder");
+        const Tracer::Clock::time_point now = Tracer::Clock::now();
+        for (int i = 0; i < k_events; ++i) {
+          tracer.complete("test", "event", now, now);
+        }
+      });
+    }
   }
 
   const std::string trace = tracer.snapshot();

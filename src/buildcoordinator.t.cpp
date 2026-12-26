@@ -298,12 +298,11 @@ class FakeCommands {
       const std::lock_guard lock(m_mutex);
       ++m_runs[run.output];
     }
-    std::vector<std::thread> threads;
-    for (const std::string& steps : split(script, "|")) {
-      threads.emplace_back([this, &run, steps] { run_thread(run, steps); });
-    }
-    for (std::thread& thread : threads) {
-      thread.join();
+    {
+      std::vector<std::jthread> threads;
+      for (const std::string& steps : split(script, "|")) {
+        threads.emplace_back([this, &run, steps] { run_thread(run, steps); });
+      }
     }
     const std::lock_guard lock(m_mutex);
     if (run.failed) {
@@ -492,8 +491,9 @@ class Fixture {
     std::mutex m_mutex;
     std::condition_variable m_done;
     std::optional<std::string> m_outcome;
-    // Last, so everything the thread touches exists before it starts.
-    std::thread m_thread;
+    // Last, so everything the thread touches exists before it starts, and
+    // until it is joined.
+    std::jthread m_thread;
 
    public:
     Opening(Fixture& fixture, std::string output)
@@ -511,11 +511,7 @@ class Fixture {
     Opening(Opening&&) = delete;
     Opening& operator=(Opening&&) = delete;
 
-    ~Opening() {
-      if (m_thread.joinable()) {
-        m_thread.join();
-      }
-    }
+    ~Opening() = default;
 
     // The outcome, waiting (bounded) for it.
     std::string get() {
