@@ -656,9 +656,9 @@ TEST_F(BuildDirectoryTreeTest, MountMissIsRetainedOnlyWhenABuildCanProvideIt) {
   }
 }
 
-// A look in a generated manifest's directory of outputs - or at it - waits for
-// the manifest, building it once for all of them, then answers with what is
-// there; one anywhere else, and nobody's look, do not.
+// A look in a generated manifest's directory of outputs waits for the manifest,
+// building it once for all of them, then answers with what is there; one
+// anywhere else - at the directory itself, say - and nobody's look, do not.
 TEST_F(BuildDirectoryTreeTest, HeldLooksWaitForTheOutputToBeBuilt) {
   write_manifest(k_holding);
   const DeferredRunner builds;
@@ -667,6 +667,8 @@ TEST_F(BuildDirectoryTreeTest, HeldLooksWaitForTheOutputToBeBuilt) {
   EXPECT_TRUE(
       TestSupportUtil::completes_at_once(tree.status("gen.txt", k_somebody)));
   EXPECT_TRUE(TestSupportUtil::completes_at_once(tree.ls("", k_somebody)));
+  EXPECT_TRUE(
+      TestSupportUtil::completes_at_once(tree.status("sub", k_somebody)));
   EXPECT_TRUE(TestSupportUtil::completes_at_once(tree.status("sub/a.txt")));
   EXPECT_TRUE(TestSupportUtil::completes_at_once(tree.ls("sub")));
   EXPECT_EQ(builds.runs(), 0);
@@ -675,15 +677,10 @@ TEST_F(BuildDirectoryTreeTest, HeldLooksWaitForTheOutputToBeBuilt) {
     return TestSupportUtil::await_look(tree.status("sub/a.txt", k_somebody));
   });
   ASSERT_TRUE(builds.wait_for_runs(1));
-  auto directory = std::async(std::launch::async, [&] {
-    return TestSupportUtil::await_look(tree.status("sub", k_somebody));
-  });
   auto listed = std::async(std::launch::async, [&] {
     return TestSupportUtil::await_look(tree.ls("sub", k_somebody));
   });
   EXPECT_EQ(looked.wait_for(std::chrono::milliseconds(50)),
-            std::future_status::timeout);
-  EXPECT_EQ(directory.wait_for(std::chrono::milliseconds(0)),
             std::future_status::timeout);
   EXPECT_EQ(listed.wait_for(std::chrono::milliseconds(0)),
             std::future_status::timeout);
@@ -693,10 +690,6 @@ TEST_F(BuildDirectoryTreeTest, HeldLooksWaitForTheOutputToBeBuilt) {
   ASSERT_TRUE(status.has_value());
   ASSERT_TRUE(status->has_value());
   EXPECT_TRUE(std::holds_alternative<FileInfo>(**status));
-  const auto there = directory.get();
-  ASSERT_TRUE(there.has_value());
-  ASSERT_TRUE(there->has_value());
-  EXPECT_TRUE(std::holds_alternative<DirectoryInfo>(**there));
   const auto listing = listed.get();
   ASSERT_TRUE(listing.has_value());
   ASSERT_TRUE(listing->has_value());
@@ -4968,13 +4961,11 @@ TEST_F(BuildDirectoryTreeTest, ServesAGeneratedManifestOnceBuilt) {
   Generator generator;
   generator.set("@/a.txt = run a %out\n@/b.txt = copy @/a.txt\n");
   const BuildDirectoryTree tree(source, generator.runner());
-  EXPECT_FALSE(tree.status_sync("blog").has_value());
+  EXPECT_FALSE(tree.status_sync("blog/a.txt").has_value());
   EXPECT_EQ(generator.runs(), 0);
 
-  // The directory itself is not there until it is built.
-  EXPECT_TRUE(found(tree, "blog"));
-  EXPECT_EQ(generator.runs(), 1);
   EXPECT_TRUE(found(tree, "blog/a.txt"));
+  EXPECT_EQ(generator.runs(), 1);
   EXPECT_EQ(read_output(tree, "blog/a.txt"), "ran a %out in @/gen");
   EXPECT_EQ(read_output(tree, "blog/b.txt"), "ran a %out in @/gen");
 
@@ -4984,6 +4975,224 @@ TEST_F(BuildDirectoryTreeTest, ServesAGeneratedManifestOnceBuilt) {
   EXPECT_EQ(generator.runs(), 2);
   EXPECT_FALSE(tree.status_sync("blog/a.txt").has_value());
   EXPECT_EQ(read_output(tree, "blog/c.txt"), "ran c %out in @/gen");
+}
+
+// The names a listing of @a path, as through the mount, gives, sorted, or
+// nothing if it cannot be listed.
+std::optional<std::vector<std::string>> listed(const BuildDirectoryTree& tree,
+                                               const Path& path) {
+  const auto entries = TestSupportUtil::await_look(tree.ls(path, k_somebody));
+  if (!entries.has_value() || !entries->has_value()) {
+    return std::nullopt;
+  }
+  std::vector<std::string> names;
+  for (const TreeEntry& entry : **entries) {
+    names.push_back(std::format("{}", entry.path.relative_to(path)));
+  }
+  std::ranges::sort(names);
+  return names;
+}
+
+// The directory a generated manifest is imported to is there from the start,
+// with those on the way to it, so whatever walks the tree finds it. Only
+// looking inside it builds the manifest, not listing its parent or looking at
+// the directory itself.
+TEST_F(BuildDirectoryTreeTest,
+       ListsAGeneratedManifestsDirectoryBeforeItIsBuilt) {
+  using Names = std::vector<std::string>;
+  source.write_file("gen.txt", "v1");
+  write_manifest(
+      "@/gen/blog.makebelieve = run gen %out\n"
+      "@/a/b/ = import @/gen/blog.makebelieve\n");
+  Generator generator;
+  generator.set("@/a.txt = run a %out\n");
+  const BuildDirectoryTree tree(source, generator.runner());
+  EXPECT_EQ(listed(tree, {}), (Names{"a", "gen"}));
+  EXPECT_EQ(listed(tree, "a"), Names{"b"});
+  EXPECT_TRUE(found(tree, "a/b"));
+  EXPECT_EQ(generator.runs(), 0);
+
+  std::vector<Path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+  EXPECT_EQ(listed(tree, "a/b"), Names{"a.txt"});
+  EXPECT_EQ(generator.runs(), 1);
+  // Its entries changed, but it did not itself come.
+  EXPECT_TRUE(std::ranges::contains(changed, Path("a/b")));
+  EXPECT_TRUE(std::ranges::contains(changed, Path("a/b/a.txt")));
+  EXPECT_FALSE(std::ranges::contains(changed, Path("a")));
+}
+
+// A runner that builds each output holding what @a contents maps it to, or
+// fails if that is empty, counting its runs in @a runs.
+CommandRunner building(std::map<Path, std::string> contents, int& runs) {
+  return [contents = std::move(contents), &runs](const Command& command) {
+    ++runs;
+    const std::string& content = contents.at(command.output);
+    if (content.empty()) {
+      return TestSupportUtil::finished(std::unexpected(
+          BuildFailure(std::make_error_code(std::errc::io_error))));
+    }
+    return TestSupportUtil::finished(built(content));
+  };
+}
+
+constexpr std::string_view k_chained =
+    "@/gen.makebelieve = run gen %out\n"
+    "@/a/ = import @/z/inner.makebelieve\n"
+    "@/z/ = import @/gen.makebelieve\n";
+
+// A generated manifest may be declared by another, which a look in the
+// directory the first fills then waits for as well, however it looks.
+TEST_F(BuildDirectoryTreeTest, LooksWaitForTheManifestDeclaringTheirs) {
+  write_manifest(k_chained);
+  const std::map<Path, std::string> contents = {
+      {"gen.makebelieve", "@/inner.makebelieve = run inner %out\n"},
+      {"z/inner.makebelieve", "@/x.txt = run x %out\n"},
+      {"a/x.txt", "x"}};
+  {
+    int runs = 0;
+    const BuildDirectoryTree tree(source, building(contents, runs));
+    EXPECT_EQ(listed(tree, {}),
+              (std::vector<std::string>{"a", "gen.makebelieve", "z"}));
+    EXPECT_EQ(runs, 0);
+    EXPECT_EQ(listed(tree, "a"), std::vector<std::string>{"x.txt"});
+    EXPECT_EQ(runs, 2);
+  }
+  {
+    int runs = 0;
+    const BuildDirectoryTree tree(source, building(contents, runs));
+    EXPECT_TRUE(found(tree, "a/x.txt"));
+    EXPECT_EQ(runs, 2);
+  }
+  {
+    int runs = 0;
+    const BuildDirectoryTree tree(source, building(contents, runs));
+    EXPECT_EQ(read_output(tree, "a/x.txt"), "x");
+    EXPECT_EQ(runs, 3);
+  }
+}
+
+// So does a look in a directory only a generated manifest's import, or
+// directory output, gives.
+TEST_F(BuildDirectoryTreeTest, LooksWaitForWhatAGeneratedManifestImports) {
+  write_manifest(
+      "@/gen.makebelieve = run gen %out\n@/z/ = import @/gen.makebelieve\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, building({{"gen.makebelieve",
+                         "@/inner.makebelieve = run inner %out\n"
+                         "@/sub/ = import @/inner.makebelieve\n"},
+                        {"z/inner.makebelieve", "@/x.txt = run x %out\n"},
+                        {"z/sub/x.txt", "x"}},
+                       runs));
+  EXPECT_TRUE(found(tree, "z/sub/x.txt"));
+  EXPECT_EQ(runs, 2);
+}
+
+// One in a chain that fails leaves what it would have filled empty, and is
+// built only once for a look; and manifests that only each other would declare
+// hold nothing.
+TEST_F(BuildDirectoryTreeTest, LooksEndWhereAChainOfManifestsDoes) {
+  write_manifest(k_chained);
+  {
+    int runs = 0;
+    const BuildDirectoryTree tree(source,
+                                  building({{"gen.makebelieve", ""}}, runs));
+    EXPECT_EQ(listed(tree, "a"), std::vector<std::string>{});
+    EXPECT_EQ(runs, 1);
+  }
+  write_manifest(
+      "@/a/ = import @/z/a.makebelieve\n@/z/ = import @/a/z.makebelieve\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(source, building({}, runs));
+  EXPECT_EQ(listed(tree, "a"), std::vector<std::string>{});
+  EXPECT_FALSE(found(tree, "z/x.txt"));
+  EXPECT_EQ(runs, 0);
+}
+
+// That directory stays, empty, while the manifest fails to build or declares
+// nothing, and goes with the import.
+TEST_F(BuildDirectoryTreeTest, AGeneratedManifestsDirectoryStaysWhileImported) {
+  using Names = std::vector<std::string>;
+  source.write_file("gen.txt", "v1");
+  write_manifest(k_generating);
+  Generator generator;
+  generator.set("", true);
+  const BuildDirectoryTree tree(source, generator.runner());
+  EXPECT_EQ(listed(tree, "blog"), Names{});
+  EXPECT_EQ(generator.runs(), 1);
+  EXPECT_EQ(listed(tree, {}), (Names{"blog", "gen"}));
+
+  generator.set("@/a.txt = run a %out\n");
+  source.write_file("gen.txt", "v2");
+  EXPECT_EQ(listed(tree, "blog"), Names{"a.txt"});
+
+  generator.set("");
+  source.write_file("gen.txt", "v3");
+  EXPECT_EQ(listed(tree, "blog"), Names{});
+  EXPECT_EQ(listed(tree, {}), (Names{"blog", "gen"}));
+
+  write_manifest("@/gen/blog.makebelieve = run gen %out\n");
+  EXPECT_EQ(listed(tree, {}), Names{"gen"});
+
+  write_manifest(k_generating);
+  EXPECT_EQ(listed(tree, {}), (Names{"blog", "gen"}));
+}
+
+// An output can take the place of a generated manifest's directory, and give
+// it back.
+TEST_F(BuildDirectoryTreeTest, AnOutputCanReplaceAGeneratedManifestsDirectory) {
+  source.write_file("gen.txt", "v1");
+  write_manifest(k_generating);
+  Generator generator;
+  generator.set("");
+  const BuildDirectoryTree tree(source, generator.runner());
+
+  write_manifest(std::string(k_generating) + "@/blog = run b %out\n");
+  EXPECT_TRUE(std::holds_alternative<FileInfo>(*tree.status_sync("blog")));
+  EXPECT_EQ(read_output(tree, "blog"), "ran b %out in ");
+
+  write_manifest(k_generating);
+  EXPECT_TRUE(std::holds_alternative<DirectoryInfo>(*tree.status_sync("blog")));
+
+  write_manifest(std::string(k_generating) + "@/blog/** = run b %out\n");
+  EXPECT_TRUE(std::holds_alternative<DirectoryInfo>(*tree.status_sync("blog")));
+
+  write_manifest(k_generating);
+  EXPECT_TRUE(std::holds_alternative<DirectoryInfo>(*tree.status_sync("blog")));
+}
+
+// A build that listed the directory a generated manifest's directory is in is
+// rebuilt when the import goes, but not when the manifest is built.
+TEST_F(BuildDirectoryTreeTest, AGeneratedManifestsDirectoryIsAnInput) {
+  source.write_file("gen.txt", "v1");
+  const std::string importing =
+      std::string(k_generating) + "@/list.txt = run list %out\n";
+  write_manifest(importing);
+  Generator generator;
+  generator.set("@/a.txt = run a %out\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, [&](const Command& command) -> BuildSender {
+        if (command.output != "list.txt") {
+          return generator.runner()(command);
+        }
+        ++runs;
+        return TestSupportUtil::finished(BuildOutput{
+            .content = std::string("listed"), .inputs = {Input("@/", true)}});
+      });
+  EXPECT_EQ(read_output(tree, "list.txt"), "listed");
+  EXPECT_TRUE(found(tree, "blog/a.txt"));
+  EXPECT_EQ(read_output(tree, "list.txt"), "listed");
+  EXPECT_EQ(runs, 1);
+
+  write_manifest(
+      "@/gen/blog.makebelieve = run gen %out\n@/list.txt = run list %out\n");
+  EXPECT_EQ(read_output(tree, "list.txt"), "listed");
+  EXPECT_EQ(runs, 2);
 }
 
 // Building only what is opened, a generated manifest is still rebuilt as soon

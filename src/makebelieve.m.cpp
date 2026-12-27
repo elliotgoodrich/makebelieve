@@ -448,10 +448,11 @@ struct CopyWork {
 // and adds what is in it to @a found - but for each output built only when
 // opened, which is not asked for here. Makes it at the same place beneath @a to
 // if it holds a file that is, or nothing at all, as only a directory output's
-// can: one that holds only outputs left out, or directories of them, is left
-// out too. Each directory that cannot be listed or made is reported, unless a
-// stop is requested on @a stop, and counted; returns the count. A listing that
-// waits on an output - such as a directory output - waits here.
+// or a generated manifest's can: one that holds only outputs left out, or
+// directories of them, is left out too. Each directory that cannot be listed or
+// made is reported, unless a stop is requested on @a stop, and counted; returns
+// the count. A listing that waits on an output - such as a directory output -
+// waits here.
 std::size_t list_directory(const BuildDirectoryTree& tree,
                            const std::filesystem::path& from,
                            const std::filesystem::path& to,

@@ -566,8 +566,13 @@ Its working directory is the directory it is in, among the outputs -
 commands run in that directory of the mount; `%cwd` gives it a source
 directory instead. It has no rules until it is built, and looking in its
 directory of outputs - `@/blog/` - waits for that, building it if need
-be. It is rebuilt as soon as anything it read changes, and looks wait
-for that too, so what is there always follows what it last built.
+be. The directory itself is there for as long as the import is, empty if
+the manifest declares nothing, so listing the directory it is in shows it
+without building the manifest. The manifest is rebuilt as soon as
+anything it read changes, and looks wait for that too, so what is there
+always follows what it last built. One generated manifest may declare
+another, for it or any other manifest to import, and looking in the
+directory the second fills waits for both.
 
 A generated manifest whose build fails, or which has problems of its
 own, keeps the rules it last had - or none, if it never had any - and
@@ -820,6 +825,9 @@ applies here too:
 - `all` outputs start building when the mount comes up, before anything opens
   them, and are copied as any other.
 - `predicted` outputs are opened and copied as if they had no `%build`.
+
+A [generated manifest](#generated-manifests) is built whatever its `%build`,
+to find the outputs it declares, but a `requested` one is not itself copied.
 
 `<outdir>` is created if it does not exist, must be empty if it does, and
 must not overlap the source directory or `<directory>`. `-j <builds>`

@@ -86,14 +86,17 @@ void ensure_parent_directories(InMemoryDirectoryTree& tree,
 }
 
 // Removes @a output from @a tree along with any directories that removing it
-// leaves empty, undoing ensure_parent_directories().
+// leaves empty, undoing ensure_parent_directories() - but for those in
+// @a kept, which stay.
 void remove_with_empty_parents(InMemoryDirectoryTree& tree,
-                               const Path& output) {
+                               const Path& output,
+                               const std::set<Path>& kept) {
   if (!tree.status_sync(output).has_value()) {
     return;
   }
   tree.remove(output);
-  for (Path directory = output.parent(); !directory.empty();
+  for (Path directory = output.parent();
+       !directory.empty() && !kept.contains(directory);
        directory = directory.parent()) {
     const auto children = tree.ls_sync(directory);
     if (!children.has_value() || !children->empty()) {
@@ -921,8 +924,13 @@ class BuildDirectoryTree::Impl {
   std::unordered_map<Path, std::string> m_generated_texts;
 
   // Every output imported as a manifest, mapped to the directories of outputs
-  // it fills, which looks at and in wait for it. Guarded by m_mutex.
+  // it fills, which looks in wait for it. Guarded by m_mutex.
   std::map<Path, std::set<Path>> m_generated;
+
+  // Those of the directories in m_generated that are kept in m_structure
+  // whether or not anything is in them, so whatever walks the tree finds them
+  // before the manifests that fill them are built. Guarded by m_mutex.
+  std::set<Path> m_generated_directories;
 
   // One file of a directory output as its last build left it: when the
   // command last wrote it, and its size, as it was in the directory the
@@ -1205,52 +1213,46 @@ class BuildDirectoryTree::Impl {
   // held_outputs() gives them, is up to date - at once for nobody's look.
   [[nodiscard]] StatusSender status(const Path& path,
                                     const OpenContext& context) {
-    std::vector<Path> outputs;
-    if (context.requester_pid != 0) {
-      outputs = held_outputs(path, false);
-    }
-    if (outputs.empty()) {
+    if (context.requester_pid == 0 || held_outputs(path, false).empty()) {
       return stdexec::just() | stdexec::then([this, path, context] {
                return status_sync(path, context);
              });
     }
     // Inline, as for open(): its continuations run wherever the coordinator
     // completes them.
-    return stdexec::write_env(status_after(std::move(outputs), path, context),
+    return stdexec::write_env(status_after(path, context),
                               stdexec::prop{stdexec::get_start_scheduler,
                                             stdexec::inline_scheduler{}});
   }
 
   // As status(), for ls_sync().
   [[nodiscard]] ListSender ls(const Path& path, const OpenContext& context) {
-    std::vector<Path> outputs;
-    if (context.requester_pid != 0) {
-      outputs = held_outputs(path, true);
-    }
-    if (outputs.empty()) {
+    if (context.requester_pid == 0 || held_outputs(path, true).empty()) {
       return stdexec::just() | stdexec::then([this, path, context] {
                return ls_sync(path, context);
              });
     }
-    return stdexec::write_env(ls_after(std::move(outputs), path, context),
+    return stdexec::write_env(ls_after(path, context),
                               stdexec::prop{stdexec::get_start_scheduler,
                                             stdexec::inline_scheduler{}});
   }
 
-  exec::task<std::expected<EntryInfo, std::error_code>>
-  status_after(std::vector<Path> outputs, Path path, OpenContext context) {
+  exec::task<std::expected<EntryInfo, std::error_code>> status_after(
+      Path path,
+      OpenContext context) {
     if (const std::expected<void, std::error_code> held =
-            co_await wait_for_holds(std::move(outputs), context);
+            co_await wait_for_holds(path, false, context);
         !held.has_value()) {
       co_return std::unexpected(held.error());
     }
     co_return status_sync(path, context);
   }
 
-  exec::task<std::expected<std::vector<TreeEntry>, std::error_code>>
-  ls_after(std::vector<Path> outputs, Path path, OpenContext context) {
+  exec::task<std::expected<std::vector<TreeEntry>, std::error_code>> ls_after(
+      Path path,
+      OpenContext context) {
     if (const std::expected<void, std::error_code> held =
-            co_await wait_for_holds(std::move(outputs), context);
+            co_await wait_for_holds(path, true, context);
         !held.has_value()) {
       co_return std::unexpected(held.error());
     }
@@ -1424,10 +1426,9 @@ class BuildDirectoryTree::Impl {
     }
     // Beneath a hold, the file may not be there - or not be what it will be -
     // until its output is.
-    if (std::vector<Path> outputs = held_outputs(path, false);
-        !outputs.empty()) {
+    if (!held_outputs(path, false).empty()) {
       if (const std::expected<void, std::error_code> held =
-              co_await wait_for_holds(std::move(outputs), context);
+              co_await wait_for_holds(path, false, context);
           !held.has_value()) {
         co_return std::unexpected(held.error());
       }
@@ -1909,30 +1910,52 @@ class BuildDirectoryTree::Impl {
 
   // The outputs that hold a look at @a path - or, if @a listing, a listing of
   // it - as what is there is not known until they are built: a directory
-  // output, for what is in it, and a generated manifest, for the directory of
-  // outputs it fills and what is in that. Outermost first, leaving out each
-  // that is up to date, and so nothing to wait for.
+  // output, for what is in it, and a generated manifest, for what is in the
+  // directory of outputs it fills - and for that directory itself, unless it
+  // is known to be there. What holds a look at such an output holds this too,
+  // as it may be what declares it. Each comes after those that hold it, and
+  // otherwise outermost first, leaving out each that is up to date, and so
+  // nothing to wait for - or not declared, though it may be once those before
+  // it are built.
   [[nodiscard]] std::vector<Path> held_outputs(const Path& path, bool listing) {
-    std::vector<std::pair<std::size_t, Path>> held;
-    const auto hold = [&](const Path& directory, const Path& output) {
-      if (awaits_build(output) && !passed_over_locked(output)) {
-        held.emplace_back(directory.depth(), output);
-      }
-    };
+    std::vector<Path> held;
+    std::unordered_set<Path> seen;
     const std::lock_guard lock(m_mutex);
+    add_held(held, seen, path, listing);
+    return held;
+  }
+
+  // Adds to @a held what held_outputs() gives, but for what is in @a seen, to
+  // which it adds every output it considers. @pre m_mutex is held.
+  // NOLINTNEXTLINE(misc-no-recursion): ends, as each output is seen once
+  void add_held(std::vector<Path>& held,
+                std::unordered_set<Path>& seen,
+                const Path& path,
+                bool listing) const {
+    std::vector<std::pair<std::size_t, Path>> holding;
+    const bool known = !listing && m_generated_directories.contains(path);
     for (const auto& [output, directories] : m_generated) {
       for (const Path& directory : directories) {
-        if (path.is_within(directory)) {
-          hold(directory, output);
+        if (path.is_within(directory) && !(known && path == directory)) {
+          holding.emplace_back(directory.depth(), output);
         }
       }
     }
     if (const std::optional<Path> output =
             directory_output_of(listing ? path : path.parent())) {
-      hold(*output, *output);
+      holding.emplace_back(output->depth(), *output);
     }
-    std::ranges::stable_sort(held, {}, &decltype(held)::value_type::first);
-    return held | std::views::values | std::ranges::to<std::vector>();
+    std::ranges::stable_sort(holding, {},
+                             &decltype(holding)::value_type::first);
+    for (const Path& output : holding | std::views::values) {
+      if (!seen.insert(output).second) {
+        continue;
+      }
+      add_held(held, seen, output, false);
+      if (awaits_build(output) && !passed_over_locked(output)) {
+        held.push_back(output);
+      }
+    }
   }
 
   // Whether an open of @a output would wait, or fail, rather than serve what
@@ -1949,30 +1972,40 @@ class BuildDirectoryTree::Impl {
            (declared->stale || m_active_builds.contains(output));
   }
 
-  // Brings each of @a outputs up to date in turn, as an open of it for
-  // @a context would, and fails as the first that fails does - except for the
-  // output whose own build asks, which would only be waiting on itself.
-  exec::task<std::expected<void, std::error_code>> wait_for_holds(
-      std::vector<Path> outputs,
-      OpenContext context) {
+  // Brings each output that holds a look at @a path, as held_outputs() gives
+  // them for @a listing, up to date in turn, as an open of it for @a context
+  // would, and fails as the first that fails does - except for the output whose
+  // own build asks, which would only be waiting on itself. Building one may
+  // declare another that holds the look, which is waited for in turn, but none
+  // is waited for twice, so one that keeps changing does not hold it forever.
+  exec::task<std::expected<void, std::error_code>>
+  wait_for_holds(Path path, bool listing, OpenContext context) {
     std::optional<Path> requester;
     if (context.requester_pid != 0) {
       // Unlocked: it may read /proc.
       requester = m_coordinator->resolve(context.requester_pid);
     }
-    for (const Path& output : outputs) {
-      if (requester == output) {
-        continue;
+    std::unordered_set<Path> waited;
+    if (requester.has_value()) {
+      waited.insert(*requester);
+    }
+    while (true) {
+      // Asked again after each, as its build may change what holds the look.
+      const std::vector<Path> outputs = held_outputs(path, listing);
+      const auto next = std::ranges::find_if(outputs, [&](const Path& output) {
+        return !waited.contains(output);
+      });
+      if (next == outputs.end()) {
+        co_return std::expected<void, std::error_code>{};
       }
+      const Path& output = *next;
+      waited.insert(output);
       if (const std::error_code error =
-              co_await build_as(output, requester, context.trace_lane)) {
-        if (passed_over(output)) {
-          continue;
-        }
+              co_await build_as(output, requester, context.trace_lane);
+          error && !passed_over(output)) {
         co_return std::unexpected(error);
       }
     }
-    co_return std::expected<void, std::error_code>{};
   }
 
   // Whether @a output is a generated manifest whose last build failed, and is
@@ -3523,6 +3556,27 @@ class BuildDirectoryTree::Impl {
     apply_rules(expand_rules(m_source, m_rules));
   }
 
+  // The directories generated manifests fill that can be there whatever else
+  // is: not the root, which always is, nor one where a file is declared, on
+  // the way to it or in its place, nor one in a directory output, or that is
+  // one, as that says what is there.
+  // @pre m_mutex is held.
+  [[nodiscard]] std::set<Path> generated_directories() const {
+    std::set<Path> found;
+    for (const auto& [output, directories] : m_generated) {
+      for (const Path& directory : directories) {
+        bool vacant = !directory.empty();
+        for (Path at = directory; vacant && !at.empty(); at = at.parent()) {
+          vacant = !m_outputs.contains(at) && !m_conflicts.contains(at);
+        }
+        if (vacant) {
+          found.insert(directory);
+        }
+      }
+    }
+    return found;
+  }
+
   // Brings the declared outputs in line with @a expansion: a new rule's output
   // appears unbuilt, a removed rule's output disappears, and an output whose
   // command changed goes stale (rebuilt unasked as rebuilds_unasked() says).
@@ -3533,6 +3587,8 @@ class BuildDirectoryTree::Impl {
   // A path that more than one rule claims is shown, with its placeholder, but
   // has no command: it is removed as an output, if it was one, and added again
   // once only one rule claims it.
+  //
+  // The directories generated manifests fill come and go with their imports.
   // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void apply_rules(Expansion expansion) {
     const std::map<Path, Expansion::Declaration>& declarations =
@@ -3555,6 +3611,9 @@ class BuildDirectoryTree::Impl {
     // Directories of outputs that may come or go with the outputs that do,
     // mapped to whether each was there before; then only those that did.
     std::unordered_map<Path, bool> directories;
+    // Those generated manifests fill, as they were and as they are now.
+    std::set<Path> generated_before;
+    std::set<Path> generated;
     // What a `status` output that is new shows from the start.
     std::string report;
     {
@@ -3649,18 +3708,26 @@ class BuildDirectoryTree::Impl {
         if (!now_status.empty()) {
           report = status_report_locked();
         }
+        generated = generated_directories();
+        generated_before = std::exchange(m_generated_directories, generated);
       }
 
+      const auto note_directories = [&](Path directory) {
+        for (; !directory.empty(); directory = directory.parent()) {
+          directories.try_emplace(
+              directory, m_structure.status_sync(directory).has_value());
+        }
+      };
       for (const std::vector<Path>* outputs :
            {&removed, &added, &now_conflicting, &unclaimed}) {
         for (const Path& output : *outputs) {
-          for (Path directory = output.parent(); !directory.empty();
-               directory = directory.parent()) {
-            directories.try_emplace(
-                directory, m_structure.status_sync(directory).has_value());
-          }
+          note_directories(output.parent());
         }
       }
+      std::vector<Path> generated_changed;
+      std::ranges::set_symmetric_difference(
+          generated_before, generated, std::back_inserter(generated_changed));
+      std::ranges::for_each(generated_changed, note_directories);
 
       // Removals first, so a new output can take the place of a directory that
       // only removed outputs occupied. A `status` output holds what it shows
@@ -3668,11 +3735,27 @@ class BuildDirectoryTree::Impl {
       // not what it was built as.
       for (const Path& output : removed) {
         if (!m_conflicts.contains(output)) {
-          remove_with_empty_parents(m_structure, output);
+          remove_with_empty_parents(m_structure, output, generated);
         }
       }
       for (const Path& output : unclaimed) {
-        remove_with_empty_parents(m_structure, output);
+        remove_with_empty_parents(m_structure, output, generated);
+      }
+      for (const Path& directory : generated_before) {
+        if (generated.contains(directory)) {
+          continue;
+        }
+        if (const auto children = m_structure.ls_sync(directory);
+            children.has_value() && children->empty()) {
+          remove_with_empty_parents(m_structure, directory, generated);
+        }
+      }
+      // All of them, as one may have gone with a directory output in its place.
+      for (const Path& directory : generated) {
+        if (!m_structure.status_sync(directory).has_value()) {
+          ensure_parent_directories(m_structure, directory);
+          m_structure.make_directory(directory);
+        }
       }
       for (const Path& output : added) {
         ensure_parent_directories(m_structure, output);
