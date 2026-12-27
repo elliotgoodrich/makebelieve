@@ -16,15 +16,14 @@
 #include <stdexec/execution.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
-#include <cassert>
 #include <cerrno>
 #include <chrono>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <expected>
 #include <filesystem>
 #include <format>
@@ -33,7 +32,6 @@
 #include <mutex>
 #include <new>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -66,6 +64,24 @@ int to_errno(const std::error_code& error) {
   return EIO;
 }
 
+// The error errno holds, or an I/O error if a failure left it unset.
+std::error_code last_error() {
+  return {errno != 0 ? errno : EIO, std::system_category()};
+}
+
+// Replies to @a req with the errno for the exception being handled.
+void reply_current_exception(fuse_req_t req) noexcept {
+  try {
+    throw;
+  } catch (const std::bad_alloc&) {
+    fuse_reply_err(req, ENOMEM);
+  } catch (const std::system_error& e) {
+    fuse_reply_err(req, to_errno(e.code()));
+  } catch (...) {
+    fuse_reply_err(req, EIO);
+  }
+}
+
 // The process the thread @a thread belongs to, read from `/proc`, or why it
 // could not be read: `std::errc::no_such_file_or_directory`, or
 // `std::errc::no_such_process` mid-read, if the thread has gone. FUSE names the
@@ -78,20 +94,13 @@ std::expected<std::uint32_t, std::error_code> process_of_thread(
   if (!contents.has_value()) {
     return std::unexpected(contents.error());
   }
-  std::istringstream status(*contents);
-  std::string line;
-  while (std::getline(status, line)) {
-    constexpr std::string_view k_field = "Tgid:";
-    if (!line.starts_with(k_field)) {
-      continue;
-    }
-    const std::size_t start = line.find_first_not_of(" \t", k_field.size());
-    if (start != std::string::npos) {
-      return static_cast<std::uint32_t>(
-          std::strtoul(line.c_str() + start, nullptr, 10));
-    }
+  constexpr std::string_view k_field = "\nTgid:";
+  const std::size_t field = contents->find(k_field);
+  if (field == std::string::npos) {
+    return std::unexpected(std::make_error_code(std::errc::bad_message));
   }
-  return std::unexpected(std::make_error_code(std::errc::bad_message));
+  return static_cast<std::uint32_t>(
+      std::strtoul(contents->c_str() + field + k_field.size(), nullptr, 10));
 }
 
 // As above, remembering each answer: a thread belongs to the same process for
@@ -144,18 +153,40 @@ bool same(const FileInfo& a, const FileInfo& b) {
   return a.size == b.size && a.mtime == b.mtime;
 }
 
+bool is_directory(const EntryInfo& entry) {
+  return std::holds_alternative<DirectoryInfo>(entry);
+}
+
 // Converts an EntryInfo mtime to the timespec a struct stat carries.
 timespec to_timespec(std::chrono::file_clock::time_point time) {
-  const auto system_time =
-      std::chrono::clock_cast<std::chrono::system_clock>(time);
-  const auto since_epoch = system_time.time_since_epoch();
+  const auto since_epoch =
+      std::chrono::clock_cast<std::chrono::system_clock>(time)
+          .time_since_epoch();
   const auto seconds = std::chrono::floor<std::chrono::seconds>(since_epoch);
-  const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(
-      since_epoch - seconds);
   return {
       .tv_sec = static_cast<time_t>(seconds.count()),
-      .tv_nsec = static_cast<long>(nanoseconds.count()),
+      .tv_nsec = static_cast<long>(
+          std::chrono::nanoseconds(since_epoch - seconds).count()),
   };
+}
+
+// What the kernel is told of @a entry, served as inode @a ino.
+struct stat attributes(const EntryInfo& entry, fuse_ino_t ino) {
+  struct stat out {};
+  out.st_ino = ino;
+  if (const auto* file = std::get_if<FileInfo>(&entry)) {
+    out.st_mode = k_file_mode;
+    out.st_nlink = 1;
+    out.st_size = static_cast<off_t>(file->size);
+  } else {
+    out.st_mode = S_IFDIR | 0555;
+    out.st_nlink = 2;
+  }
+  out.st_mtim = to_timespec(
+      std::visit([](const auto& info) { return info.mtime; }, entry));
+  out.st_atim = out.st_mtim;
+  out.st_ctim = out.st_mtim;
+  return out;
 }
 
 // The device FUSE talks to the kernel through.
@@ -214,49 +245,6 @@ void create_mountpoint(const std::filesystem::path& mountpoint) {
   }
 }
 
-// Removes a mountpoint this provider created, once the filesystem is unmounted.
-// Not recursive: if the unmount silently failed we must not delete through the
-// live mount. Don't throw as this is called from our destructors.
-void remove_mountpoint(const std::filesystem::path& mountpoint) noexcept {
-  std::error_code error;
-  std::filesystem::remove(mountpoint, error);
-}
-
-constexpr std::string_view k_fake_write_contents{"\0", 1};
-
-// How a change is announced. An addition dominates a modification when the two
-// coalesce: a watcher that never heard of the new name only makes sense of an
-// IN_CREATE.
-enum class ChangeKind : std::uint8_t { modified, added };
-
-using Changes = std::unordered_map<Path, ChangeKind>;
-
-// What @a diff asks to be announced: a path that came or went as added -
-// which of the two settled when it is announced, by whether it still exists -
-// and a written file as modified. A directory whose entries changed is not
-// announced at all: a watcher on it learns of that from the entry's own
-// event.
-Changes to_changes(const DirectoryTreeDiff& diff) {
-  Changes changes;
-  for (const Path& path : diff.changed_subtrees) {
-    changes.emplace(path, ChangeKind::added);
-  }
-  for (const Path& path : diff.changed_paths) {
-    changes.emplace(path, ChangeKind::modified);
-  }
-  return changes;
-}
-
-// Folds @a from into @a into, keeping the dominant kind for a repeated path.
-void merge_changes(Changes& into, const Changes& from) {
-  for (const auto& [path, kind] : from) {
-    const auto [it, inserted] = into.try_emplace(path, kind);
-    if (!inserted && kind == ChangeKind::added) {
-      it->second = ChangeKind::added;
-    }
-  }
-}
-
 }  // namespace
 
 // libfuse provider over a DirectoryTree.
@@ -271,29 +259,28 @@ class VirtualFileSystem::Impl {
 
   // Where notifier passes run.
   exec::static_thread_pool::scheduler m_scheduler;
-  fuse_args m_args{};
   fuse_session* m_fuse = nullptr;
+  std::thread m_loop;
   stdexec::inplace_stop_source m_request_stop;
   stdexec::counting_scope m_requests;
   IoContext m_file_io;
-  struct FileHandle {
-    Path path;
-    std::vector<std::string> names;
-    // Set for a file opened to be read, and what all its reads are served
-    // from.
+
+  // What the kernel holds open: a file, which all its reads are served from, or
+  // the names listed in a directory. Owned here, as an unmount may discard
+  // kernel handles without sending release callbacks.
+  struct Handle {
     std::shared_ptr<const OpenedFile> file;
+    std::vector<std::string> names;
   };
-  // Unmount may discard kernel handles without sending release callbacks.
   std::mutex m_handle_mutex;
   std::uint64_t m_last_handle = 0;
-  std::unordered_map<std::uint64_t, std::unique_ptr<FileHandle>> m_handles;
+  std::unordered_map<std::uint64_t, Handle> m_handles;
+
   // Each name's inode as of its latest lookup. A file's inode becomes one
   // version of it once an open has read it, as a file a build replaces on disk
   // is: when the file moves on, its name gets a new inode, and the old one
   // serves its version to whoever still has it - a running program, a mapping,
   // a reader part way through - until the kernel forgets it.
-  std::mutex m_inode_mutex;
-  std::unordered_map<Path, fuse_ino_t> m_ids{{Path{}, FUSE_ROOT_ID}};
   struct Node {
     Path path;
     std::uint64_t lookups = 0;
@@ -304,11 +291,11 @@ class VirtualFileSystem::Impl {
     std::uint64_t generation = 0;
     std::weak_ptr<const OpenedFile> file;
   };
-  std::unordered_map<fuse_ino_t, Node> m_paths{
+  std::mutex m_inode_mutex;
+  fuse_ino_t m_last_inode = FUSE_ROOT_ID;
+  std::unordered_map<Path, fuse_ino_t> m_ids{{Path{}, FUSE_ROOT_ID}};
+  std::unordered_map<fuse_ino_t, Node> m_nodes{
       {FUSE_ROOT_ID, Node{.path = {}, .lookups = 1}}};
-  fuse_ino_t m_next_inode = FUSE_ROOT_ID;
-
-  std::thread m_loop;
 
   // Entries the kernel has seen through us, by lookup or in a listing, each
   // mapped to whether it is a directory. A watch on a directory covers children
@@ -336,59 +323,31 @@ class VirtualFileSystem::Impl {
   Path m_pretence_path;
   Pretence m_pretence = Pretence::none;
 
-  // The queue on_tree_changed hands the notifier, and whether a pass of it is
-  // under way. m_pending coalesces: a path repeated across diffs is announced
-  // once per pass, and m_everything_dirty supersedes the lot.
+  // Guards everything from here to m_held_opens.
   std::mutex m_notify_mutex;
 
-  // Change numbers used for inode selection and notification ordering.
-  // Accessed under m_notify_mutex.
+  // The number of the latest change to each path, its generation. A change to a
+  // directory is one to all beneath it, so a change to everything is one to the
+  // root.
   std::uint64_t m_clock = 0;
-  std::uint64_t m_everything_generation = 0;
   std::unordered_map<Path, std::uint64_t> m_generations;
+  // The newest generation of each path the notifier has announced.
+  std::unordered_map<Path, std::uint64_t> m_announced;
 
-  // The newest of @a path's own entry in @a numbers and those of the
-  // directories above it, as a change to a directory is one to all beneath it.
-  [[nodiscard]] static std::uint64_t newest_at_or_above(
-      const std::unordered_map<Path, std::uint64_t>& numbers,
-      const Path& path) {
-    std::uint64_t newest = 0;
-    for (Path at = path;; at = at.parent()) {
-      if (const auto it = numbers.find(at); it != numbers.end()) {
-        newest = std::max(newest, it->second);
-      }
-      if (at.empty()) {
-        return newest;
-      }
-    }
-  }
-
-  // The generation of what is at @a path, which a change to it or to any
-  // directory above it moves on.
-  [[nodiscard]] std::uint64_t generation_locked(const Path& path) const {
-    return std::max(m_everything_generation,
-                    newest_at_or_above(m_generations, path));
-  }
-
-  // The generation @a path's own announcement covers, whatever may have
-  // changed above it, which is announced in its own right.
-  [[nodiscard]] std::uint64_t own_generation_locked(const Path& path) const {
-    const auto it = m_generations.find(path);
-    return it == m_generations.end() ? m_everything_generation : it->second;
-  }
-  std::uint64_t generation_of(const Path& path) {
-    const std::lock_guard lock(m_notify_mutex);
-    return generation_locked(path);
-  }
-  Changes m_pending;
+  // The changes waiting for the notifier, and whether a pass of it is under
+  // way. A path changed repeatedly is announced once per pass, and
+  // m_everything_dirty supersedes the lot.
+  struct Change {
+    // Whether the path came or went, rather than being written. Dominates when
+    // the two coalesce: a watcher that never heard of the new name only makes
+    // sense of an IN_CREATE.
+    bool added = false;
+    std::uint64_t generation = 0;
+  };
+  std::unordered_map<Path, Change> m_pending;
   bool m_everything_dirty = false;
   bool m_stopping = false;
   bool m_notifying = false;
-
-  // The newest generation of each file the notifier has announced, and of
-  // every file at once, for an "everything changed".
-  std::unordered_map<Path, std::uint64_t> m_announced;
-  std::uint64_t m_announced_everything = 0;
 
   // Replies to opens held back until a generation of their file has been
   // announced (see reply_when_announced()).
@@ -411,25 +370,24 @@ class VirtualFileSystem::Impl {
   std::optional<Subscription> m_subscription;
 
  public:
-  // Selects the constructor that brings the object into existence without
-  // starting anything, so that the one below can delegate to it.
-  struct Unstarted {};
-
+  // Only creates the mountpoint, so that the destructor cleans up after a
+  // mount() that throws.
   Impl(const DirectoryTree& tree,
        const std::filesystem::path& mountpoint,
        exec::static_thread_pool::scheduler scheduler)
-      : Impl(tree, mountpoint, scheduler, Unstarted{}) {
-    m_args = FUSE_ARGS_INIT(0, nullptr);
-    if (fuse_opt_add_arg(&m_args, "makebelieve") != 0) {
-      const int error = errno != 0 ? errno : EIO;
-      throw std::system_error(error, std::system_category(),
-                              "fuse_opt_add_arg failed");
-    }
+      // Absolute, because the notifier reopens paths beneath it for as long
+      // as the mount lives, by which time the process's working directory may
+      // have moved on from whatever made a relative path meaningful.
+      : m_tree(tree),
+        m_mountpoint(std::filesystem::absolute(mountpoint)),
+        m_scheduler(scheduler) {
+    create_mountpoint(m_mountpoint);
+  }
 
+  void mount() {
     const fuse_lowlevel_ops operations = {
-        .init = &Impl::op_init,
         .lookup = bridge<&Impl::lookup>,
-        .forget = &Impl::op_forget,
+        .forget = &Impl::forget,
         .getattr = bridge<&Impl::getattr>,
         .mknod = bridge<&Impl::mknod>,
         .mkdir = bridge<&Impl::mkdir>,
@@ -441,13 +399,16 @@ class VirtualFileSystem::Impl {
         .release = bridge<&Impl::release>,
         .opendir = bridge<&Impl::opendir>,
         .readdir = bridge<&Impl::readdir>,
-        .releasedir = bridge<&Impl::releasedir>,
-        .create = bridge<&Impl::create>,
+        .releasedir = bridge<&Impl::release>,
     };
-    m_fuse = fuse_session_new(&m_args, &operations, sizeof(operations), this);
+    auto name = std::to_array("makebelieve");
+    char* argv = name.data();
+    fuse_args args = FUSE_ARGS_INIT(1, &argv);
+    m_fuse = fuse_session_new(&args, &operations, sizeof(operations), this);
+    const std::error_code session_error = last_error();
+    fuse_opt_free_args(&args);
     if (!m_fuse) {
-      throw std::system_error(errno ? errno : EIO, std::system_category(),
-                              "fuse_session_new");
+      throw std::system_error(session_error, "fuse_session_new");
     }
     // libfuse only prints why it cannot reach the kernel, so the commonest
     // reason is checked for first, to say what to do about it.
@@ -465,7 +426,7 @@ class VirtualFileSystem::Impl {
     }
     if (fuse_session_mount(m_fuse, m_mountpoint.c_str()) != 0) {
       throw std::system_error(
-          std::error_code(errno != 0 ? errno : EIO, std::system_category()),
+          last_error(),
           std::format("cannot mount FUSE at [{}]; check that FUSE 3 is "
                       "installed, with `fusermount3` on PATH and {} readable "
                       "and writable by you (libfuse's own message above, if "
@@ -488,22 +449,17 @@ class VirtualFileSystem::Impl {
 
     // A pass under way sees m_stopping and ends after the change it is on.
     {
-      const std::lock_guard<std::mutex> lock(m_notify_mutex);
+      const std::lock_guard lock(m_notify_mutex);
       m_stopping = true;
     }
     stdexec::sync_wait(m_notifications.join());
 
     // Nothing more will be announced, so nothing more is worth waiting for.
-    std::vector<HeldOpen> held;
-    {
-      const std::lock_guard<std::mutex> lock(m_notify_mutex);
-      held = std::exchange(m_held_opens, {});
-    }
-    for (HeldOpen& open : held) {
+    for (HeldOpen& open : m_held_opens) {
       open.reply();
     }
 
-    if (m_fuse != nullptr) {
+    if (m_fuse) {
       m_request_stop.request_stop();
       stdexec::sync_wait(m_requests.join());
       fuse_session_exit(m_fuse);
@@ -513,13 +469,12 @@ class VirtualFileSystem::Impl {
       }
       fuse_session_destroy(m_fuse);
     }
-    fuse_opt_free_args(&m_args);
 
-    // The mountpoint is an ordinary empty directory again now that the
-    // filesystem is unmounted, so it is safe to remove. Reaching the
-    // destructor at all means the constructor below created it, so this only
-    // ever removes what this object made.
-    remove_mountpoint(m_mountpoint);
+    // An ordinary empty directory again, which our constructor made. Not
+    // removed recursively: if the unmount silently failed we must not delete
+    // through the live mount.
+    std::error_code ignored;
+    std::filesystem::remove(m_mountpoint, ignored);
   }
 
   Impl(const Impl&) = delete;
@@ -528,22 +483,7 @@ class VirtualFileSystem::Impl {
   Impl& operator=(Impl&&) = delete;
 
  private:
-  // Acquires the mountpoint and nothing else. Called from our other
-  // constructor so if we throw from it, our destructor will be called and
-  // we can cleanup.
-  Impl(const DirectoryTree& tree,
-       const std::filesystem::path& mountpoint,
-       exec::static_thread_pool::scheduler scheduler,
-       Unstarted)
-      // Absolute, because the notifier reopens paths beneath it for as long
-      // as the mount lives, by which time the process's working directory may
-      // have moved on from whatever made a relative path meaningful.
-      : m_tree(tree),
-        m_mountpoint(std::filesystem::absolute(mountpoint)),
-        m_scheduler(scheduler) {
-    create_mountpoint(m_mountpoint);
-  }
-
+  // The libfuse callback that calls Member, replying with any exception.
   template <auto Member>
   struct Bridge;
   template <class... Args, void (Impl::*Member)(fuse_req_t, Args...)>
@@ -551,323 +491,13 @@ class VirtualFileSystem::Impl {
     static void call(fuse_req_t req, Args... args) noexcept {
       try {
         (static_cast<Impl*>(fuse_req_userdata(req))->*Member)(req, args...);
-      } catch (const std::bad_alloc&) {
-        fuse_reply_err(req, ENOMEM);
-      } catch (const std::system_error& e) {
-        fuse_reply_err(req, to_errno(e.code()));
       } catch (...) {
-        fuse_reply_err(req, EIO);
+        reply_current_exception(req);
       }
     }
   };
   template <auto Member>
   static constexpr auto bridge = Bridge<Member>::call;
-
-  // Who made @a req, for the tree to tell what it depends on.
-  static OpenContext requester(fuse_req_t req) {
-    return OpenContext{.requester_pid =
-                           static_cast<std::uint32_t>(fuse_req_ctx(req)->pid)};
-  }
-
-  bool is_self_request(fuse_req_t req) const {
-    const auto writer = m_notifier_tid.load(std::memory_order_relaxed);
-    return writer && fuse_req_ctx(req)->pid == writer;
-  }
-  static void op_init(void*, fuse_conn_info* conn) {
-    if (conn->capable & FUSE_CAP_AUTO_INVAL_DATA) {
-      conn->want |= FUSE_CAP_AUTO_INVAL_DATA;
-      conn->want &= ~FUSE_CAP_EXPLICIT_INVAL_DATA;
-    }
-  }
-  // The inode @a key is now, given what it is now: @a file for a file, empty
-  // for a directory. Its inode so far, unless an open has fixed that to a
-  // version of the file it has since moved on from.
-  //
-  // Lookup references belong to the kernel. Open handles own their path and
-  // content separately, so forgetting a lookup never invalidates an existing
-  // handle.
-  fuse_ino_t inode(const Path& key, const std::optional<FileInfo>& file) {
-    const std::uint64_t generation = file ? generation_of(key) : 0;
-    const std::lock_guard lock(m_inode_mutex);
-    if (const auto it = m_ids.find(key); it != m_ids.end()) {
-      Node& node = m_paths.at(it->second);
-      if (!node.opened || (file && node.generation == generation &&
-                           same(*node.opened, *file))) {
-        ++node.lookups;
-        return it->second;
-      }
-    }
-    const fuse_ino_t id = m_next_inode + 1;
-    m_paths.emplace(id, Node{.path = key, .lookups = 1});
-    try {
-      m_ids.insert_or_assign(key, id);
-    } catch (...) {
-      m_paths.erase(id);
-      throw;
-    }
-    m_next_inode = id;
-    return id;
-  }
-
-  // The version of its file an open of @a ino serves, given that @a current
-  // is the file as the open found it - or null if the inode's version is gone.
-  // The first open fixes the version: whatever the file is by then, which for
-  // a file being built is the build that open waited for. Later ones get that
-  // same version: an open the kernel makes of this inode rather than by name
-  // (reopening /proc/self/fd/N, say), or a lookup that raced a change.
-  std::shared_ptr<const OpenedFile> version_for(
-      fuse_ino_t ino,
-      std::shared_ptr<const OpenedFile> current,
-      const FileInfo& info,
-      std::uint64_t generation) {
-    const std::lock_guard lock(m_inode_mutex);
-    const auto found = m_paths.find(ino);
-    if (found == m_paths.end()) {
-      return current;
-    }
-    Node& node = found->second;
-    if (!node.opened) {
-      node.opened = info;
-      node.generation = generation;
-      node.file = current;
-      return current;
-    }
-    if (std::shared_ptr<const OpenedFile> held = node.file.lock()) {
-      return held;
-    }
-    if (node.generation == generation && same(*node.opened, info)) {
-      node.file = current;
-      return current;
-    }
-    return nullptr;
-  }
-  Path path(fuse_ino_t ino) {
-    const std::lock_guard lock(m_inode_mutex);
-    return m_paths.at(ino).path;
-  }
-
-  std::optional<Path> known_child(fuse_ino_t parent, PathName child) {
-    return Path::find(path(parent), child);
-  }
-
-  // Inode numbers and lookup counts share a platform integer type.
-  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
-  void forget_inode(fuse_ino_t ino, std::uint64_t count) noexcept {
-    const std::lock_guard lock(m_inode_mutex);
-    const auto found = m_paths.find(ino);
-    if (found == m_paths.end() || ino == FUSE_ROOT_ID) {
-      return;
-    }
-    found->second.lookups -= std::min(count, found->second.lookups);
-    if (found->second.lookups == 0) {
-      // The name may have a newer inode by now, which stays.
-      if (const auto it = m_ids.find(found->second.path);
-          it != m_ids.end() && it->second == ino) {
-        m_ids.erase(it);
-      }
-      m_paths.erase(found);
-    }
-  }
-  // Forget has no error reply. Bypass the exception-to-errno bridge, and keep
-  // reference cleanup non-throwing, including after a failed entry reply.
-  static void op_forget(fuse_req_t req,
-                        fuse_ino_t ino,
-                        std::uint64_t count) noexcept {
-    static_cast<Impl*>(fuse_req_userdata(req))->forget_inode(ino, count);
-    fuse_reply_none(req);
-  }
-  std::uint64_t retain(std::unique_ptr<FileHandle> handle) {
-    const std::lock_guard lock(m_handle_mutex);
-    const auto result = ++m_last_handle;
-    m_handles.emplace(result, std::move(handle));
-    return result;
-  }
-  FileHandle& file_handle(std::uint64_t handle) {
-    const std::lock_guard lock(m_handle_mutex);
-    return *m_handles.at(handle);
-  }
-  std::shared_ptr<const OpenedFile> opened_file_of(std::uint64_t handle) {
-    const std::lock_guard lock(m_handle_mutex);
-    const auto it = m_handles.find(handle);
-    return it != m_handles.end() ? it->second->file : nullptr;
-  }
-  // May run after fuse_reply_open has consumed the request. Never unwind into
-  // the bridge and cause a second reply if cleanup cannot take its lock.
-  void drop(std::uint64_t handle) noexcept {
-    const std::lock_guard lock(m_handle_mutex);
-    m_handles.erase(handle);
-  }
-  void release(fuse_req_t req, fuse_ino_t, fuse_file_info* info) {
-    drop(info->fh);
-    fuse_reply_err(req, 0);
-  }
-  static void file_attributes(const FileInfo& file, struct stat* out) {
-    std::memset(out, 0, sizeof(*out));
-    out->st_mode = k_file_mode;
-    out->st_nlink = 1;
-    out->st_size = static_cast<off_t>(file.size);
-    const timespec time = to_timespec(file.mtime);
-    out->st_atim = time;
-    out->st_mtim = time;
-    out->st_ctim = time;
-  }
-  // Who @a req looks on behalf of. The notifier's own requests are nobody's,
-  // so never wait: they are told what is there now, whatever that is.
-  OpenContext context_of(fuse_req_t req) const {
-    return is_self_request(req) ? OpenContext{} : requester(req);
-  }
-
-  // Calls @a answer(req, error, attributes, file) with the attributes of
-  // @a relative for @a req once the tree says what is there - with, in
-  // @a file, what it is if a file, and a negated errno if anything is wrong.
-  template <std::invocable<fuse_req_t,
-                           int,
-                           struct stat&,
-                           const std::optional<FileInfo>&> Answer>
-  void with_attributes(fuse_req_t req, const Path& relative, Answer answer) {
-    const Pretence pretence =
-        is_self_request(req) ? pretence_for(relative) : Pretence::none;
-    if (pretence == Pretence::absent) {
-      struct stat none {};
-      answer(req, -ENOENT, none, std::optional<FileInfo>());
-      return;
-    }
-    // A build looking something up depends on what it finds, or that it
-    // finds nothing - but not on what we make up for our own requests.
-    StatusSender status = m_tree.status(
-        relative, pretence == Pretence::none ? context_of(req) : OpenContext{});
-    answer_with(
-        req, std::move(status),
-        [this, relative, pretence, answer = std::move(answer)](
-            fuse_req_t ready,
-            const std::expected<EntryInfo, std::error_code>& found) mutable {
-          struct stat value {};
-          std::optional<FileInfo> file;
-          const int error =
-              attributes_of(relative, pretence, found, &value, &file);
-          answer(ready, error, value, file);
-        });
-  }
-
-  // The attributes of @a relative, given that the tree says @a status of it
-  // and the notifier is pretending @a pretence about it, in @a out and, in
-  // @a file, what it is if a file. Returns 0, or a negated errno.
-  int attributes_of(const Path& relative,
-                    Pretence pretence,
-                    const std::expected<EntryInfo, std::error_code>& status,
-                    struct stat* out,
-                    std::optional<FileInfo>* file) {
-    std::memset(out, 0, sizeof(*out));
-    if (!status.has_value()) {
-      // Made up only while the path really is gone. One recreated since its
-      // removal was queued shares the kernel's inode with it, so made-up
-      // attributes - a size of 0 - would be what everyone else read too.
-      switch (pretence) {
-        case Pretence::present_file:
-          out->st_mode = k_file_mode;
-          out->st_nlink = 1;
-          return 0;
-        case Pretence::present_directory:
-          out->st_mode = S_IFDIR | 0555;
-          out->st_nlink = 2;
-          return 0;
-        default:
-          return -to_errno(status.error());
-      }
-    }
-
-    // Every watch starts with a lookup, and entry caching is off, so every such
-    // lookup lands here.
-    remember(relative, std::holds_alternative<DirectoryInfo>(*status));
-    if (const auto* info = std::get_if<FileInfo>(&*status)) {
-      file_attributes(*info, out);
-      *file = *info;
-      return 0;
-    }
-
-    const auto& directory = std::get<DirectoryInfo>(*status);
-    out->st_mode = S_IFDIR | 0555;
-    out->st_nlink = 2;
-    const timespec time = to_timespec(directory.mtime);
-    out->st_atim = time;
-    out->st_mtim = time;
-    out->st_ctim = time;
-    return 0;
-  }
-
-  // Replies to @a req with the entry @a name, once the tree says what it is:
-  // by fuse_reply_create() given @a fi, otherwise fuse_reply_entry().
-  void entry(fuse_req_t req,
-             const Path& name,
-             std::optional<fuse_file_info> fi = std::nullopt) {
-    with_attributes(
-        req, name,
-        [this, name, fi](fuse_req_t ready, int error, struct stat& attributes,
-                         const std::optional<FileInfo>& file) mutable {
-          if (error) {
-            fuse_reply_err(ready, -error);
-            return;
-          }
-          fuse_entry_param value{};
-          value.attr = attributes;
-          value.ino = inode(name, file);
-          value.generation = 1;
-          value.attr.st_ino = value.ino;
-          const int replied = fi ? fuse_reply_create(ready, &value, &*fi)
-                                 : fuse_reply_entry(ready, &value);
-          if (replied != 0) {
-            forget_inode(value.ino, 1);
-          }
-        });
-  }
-  void lookup(fuse_req_t req, fuse_ino_t parent, const char* name) {
-    if (const std::optional<Path> child =
-            m_tree.lookup(path(parent), name, context_of(req))) {
-      entry(req, *child);
-    } else {
-      fuse_reply_err(req, ENOENT);
-    }
-  }
-  // The version of the file an inode or handle is fixed to, if it is, or
-  // otherwise the tree as it is now.
-  void getattr(fuse_req_t req, fuse_ino_t ino, fuse_file_info* handle) {
-    std::optional<FileInfo> fixed;
-    if (handle && handle->fh) {
-      if (const std::shared_ptr<const OpenedFile> file =
-              opened_file_of(handle->fh)) {
-        const std::expected<FileInfo, std::error_code> info = file->stat();
-        if (!info) {
-          fuse_reply_err(req, to_errno(info.error()));
-          return;
-        }
-        fixed = *info;
-      }
-    }
-    if (!fixed) {
-      const std::lock_guard lock(m_inode_mutex);
-      if (const auto it = m_paths.find(ino); it != m_paths.end()) {
-        fixed = it->second.opened;
-      }
-    }
-    if (fixed) {
-      struct stat value {};
-      file_attributes(*fixed, &value);
-      value.st_ino = ino;
-      fuse_reply_attr(req, &value, 0);
-      return;
-    }
-    with_attributes(
-        req, handle && handle->fh ? file_handle(handle->fh).path : path(ino),
-        [ino](fuse_req_t ready, int error, struct stat& value,
-              const std::optional<FileInfo>& /*file*/) {
-          value.st_ino = ino;
-          if (error) {
-            fuse_reply_err(ready, -error);
-          } else {
-            fuse_reply_attr(ready, &value, 0);
-          }
-        });
-  }
 
   // The kernel request survives the dispatch callback. Its owner unregisters
   // interrupts before replying, and guarantees a reply even on cancellation or
@@ -880,24 +510,22 @@ class VirtualFileSystem::Impl {
     // Keep the first cancellation cause: shutdown and a kernel interrupt can
     // race, but only the latter should make the caller retry with EINTR.
     std::atomic<int> cancellation{0};
-    void cancel(int error) noexcept {
-      int none = 0;
-      cancellation.compare_exchange_strong(none, error);
-      stop.request_stop();
-    }
     struct Stop {
       Request* self;
       void operator()() const noexcept { self->cancel(ECANCELED); }
     };
     std::optional<stdexec::inplace_stop_callback<Stop>> shutdown;
-    // Watched for a kernel interrupt or a stop of @a token from the start.
-    Request(fuse_req_t request, stdexec::inplace_stop_token token)
-        : req(request) {
-      watch(token);
-    }
-    // Watched only once watch() is called, if not replied to by then: an
-    // interrupt or stop that came first is seen then.
+
     explicit Request(fuse_req_t request) : req(request) {}
+    ~Request() { reply_error(ECANCELED); }
+
+    void cancel(int error) noexcept {
+      int none = 0;
+      cancellation.compare_exchange_strong(none, error);
+      stop.request_stop();
+    }
+    // Cancels this on a kernel interrupt or a stop of @a token, including one
+    // that came first, unless it has been replied to already.
     void watch(stdexec::inplace_stop_token token) {
       const std::lock_guard lock(mutex);
       if (!req) {
@@ -911,25 +539,24 @@ class VirtualFileSystem::Impl {
           },
           this);
     }
-    ~Request() { reply_error(ECANCELED); }
-    void reply_error(int error) {
-      if (!req) {
-        return;
-      }
-      // Unregister the interrupt callback before inspecting its final cause.
-      // Also handles a stopped sender, whose coroutine never reaches a reply.
-      const auto request = take();
-      if (error == ECANCELED && cancellation.load() == EINTR) {
-        error = EINTR;
-      }
-      fuse_reply_err(request, error);
-    }
+    // Unregisters the interrupt callback and hands over the reply, or null if
+    // it has been taken already.
     fuse_req_t take() {
       const std::lock_guard lock(mutex);
       if (req) {
         fuse_req_interrupt_func(req, nullptr, nullptr);
       }
       return std::exchange(req, nullptr);
+    }
+    void reply_error(int error) {
+      // Taken before inspecting the cause of a cancellation, which is final
+      // only then. Also handles a stopped sender, whose coroutine never
+      // reaches a reply.
+      if (fuse_req_t request = take()) {
+        const bool interrupted =
+            error == ECANCELED && cancellation.load() == EINTR;
+        fuse_reply_err(request, interrupted ? EINTR : error);
+      }
     }
   };
 
@@ -953,19 +580,12 @@ class VirtualFileSystem::Impl {
             if (!outcome) {
               return;  // Request's destructor replies that it was cancelled
             }
-            fuse_req_t ready = request->take();
-            if (!ready) {
-              return;
-            }
-            // Answered as at once, its errors included.
-            try {
-              answer(ready, *outcome);
-            } catch (const std::bad_alloc&) {
-              fuse_reply_err(ready, ENOMEM);
-            } catch (const std::system_error& e) {
-              fuse_reply_err(ready, to_errno(e.code()));
-            } catch (...) {
-              fuse_reply_err(ready, EIO);
+            if (fuse_req_t ready = request->take()) {
+              try {
+                answer(ready, *outcome);
+              } catch (...) {
+                reply_current_exception(ready);
+              }
             }
           });
     } catch (...) {
@@ -974,6 +594,246 @@ class VirtualFileSystem::Impl {
     // Only now, so an answer given at once costs no interrupt registration.
     request->watch(m_request_stop.get_token());
   }
+
+  // Replies to @a req from the coroutine @a make_task(request) returns, run on
+  // a file I/O thread, or with EIO if that throws.
+  template <std::invocable<std::shared_ptr<Request>> MakeTask>
+  void reply_from_task(fuse_req_t req, MakeTask make_task) {
+    const auto request = std::make_shared<Request>(req);
+    // Ownership has passed to Request: errors below must not trigger a second
+    // reply.
+    try {
+      request->watch(m_request_stop.get_token());
+      stdexec::spawn(
+          stdexec::starts_on(m_file_io.get_scheduler(), make_task(request)) |
+              stdexec::upon_error(
+                  [request](const std::exception_ptr&) noexcept {
+                    request->reply_error(EIO);
+                  }),
+          m_requests.get_token());
+    } catch (...) {  // NOLINT(bugprone-empty-catch)
+      // The final request owner supplies a failure reply.
+    }
+  }
+
+  bool is_self_request(fuse_req_t req) const {
+    const auto writer = m_notifier_tid.load(std::memory_order_relaxed);
+    return writer && fuse_req_ctx(req)->pid == writer;
+  }
+
+  // Who @a req looks on behalf of, for the tree to tell what it depends on. The
+  // notifier's own requests are nobody's, so never wait: they are told what is
+  // there now, whatever that is.
+  OpenContext context_of(fuse_req_t req) const {
+    if (is_self_request(req)) {
+      return {};
+    }
+    return {.requester_pid =
+                static_cast<std::uint32_t>(fuse_req_ctx(req)->pid)};
+  }
+
+  std::uint64_t retain(Handle handle) {
+    const std::lock_guard lock(m_handle_mutex);
+    m_handles.emplace(++m_last_handle, std::move(handle));
+    return m_last_handle;
+  }
+
+  // The handle @a id, which the kernel keeps until it has no more requests of
+  // it to make.
+  const Handle& handle(std::uint64_t id) {
+    const std::lock_guard lock(m_handle_mutex);
+    return m_handles.at(id);
+  }
+
+  // May run after fuse_reply_open has consumed the request. Never unwind into
+  // the bridge and cause a second reply if cleanup cannot take its lock.
+  void drop(std::uint64_t id) noexcept {
+    const std::lock_guard lock(m_handle_mutex);
+    m_handles.erase(id);
+  }
+
+  void release(fuse_req_t req, fuse_ino_t, fuse_file_info* info) {
+    drop(info->fh);
+    fuse_reply_err(req, 0);
+  }
+
+  // The inode @a key is now, given that it is now @a entry. Its inode so far,
+  // unless an open has fixed that to a version of the file it has since moved
+  // on from.
+  //
+  // Lookup references belong to the kernel. Open handles own their content
+  // separately, so forgetting a lookup never invalidates an existing handle.
+  fuse_ino_t inode(const Path& key, const EntryInfo& entry) {
+    const auto* file = std::get_if<FileInfo>(&entry);
+    const std::uint64_t generation = file ? generation_of(key) : 0;
+    const std::lock_guard lock(m_inode_mutex);
+    if (const auto it = m_ids.find(key); it != m_ids.end()) {
+      Node& node = m_nodes.at(it->second);
+      if (!node.opened || (file && node.generation == generation &&
+                           same(*node.opened, *file))) {
+        ++node.lookups;
+        return it->second;
+      }
+    }
+    // The node first, so that m_ids never names a missing one.
+    const fuse_ino_t id = ++m_last_inode;
+    m_nodes.emplace(id, Node{.path = key, .lookups = 1});
+    m_ids.insert_or_assign(key, id);
+    return id;
+  }
+
+  // The version of its file an open of @a ino serves, given that @a current
+  // is the file as the open found it - or null if the inode's version is gone.
+  // The first open fixes the version: whatever the file is by then, which for
+  // a file being built is the build that open waited for. Later ones get that
+  // same version: an open the kernel makes of this inode rather than by name
+  // (reopening /proc/self/fd/N, say), or a lookup that raced a change.
+  std::shared_ptr<const OpenedFile> version_for(
+      fuse_ino_t ino,
+      std::shared_ptr<const OpenedFile> current,
+      const FileInfo& info,
+      std::uint64_t generation) {
+    const std::lock_guard lock(m_inode_mutex);
+    const auto found = m_nodes.find(ino);
+    if (found == m_nodes.end()) {
+      return current;
+    }
+    Node& node = found->second;
+    if (!node.opened) {
+      node.opened = info;
+      node.generation = generation;
+    } else if (std::shared_ptr<const OpenedFile> held = node.file.lock()) {
+      return held;
+    } else if (node.generation != generation || !same(*node.opened, info)) {
+      return nullptr;
+    }
+    node.file = current;
+    return current;
+  }
+
+  Path path(fuse_ino_t ino) {
+    const std::lock_guard lock(m_inode_mutex);
+    return m_nodes.at(ino).path;
+  }
+
+  // Inode numbers and lookup counts share a platform integer type.
+  // NOLINTNEXTLINE(bugprone-easily-swappable-parameters)
+  void forget_inode(fuse_ino_t ino, std::uint64_t count) noexcept {
+    const std::lock_guard lock(m_inode_mutex);
+    const auto found = m_nodes.find(ino);
+    if (found == m_nodes.end() || ino == FUSE_ROOT_ID) {
+      return;
+    }
+    Node& node = found->second;
+    node.lookups -= std::min(count, node.lookups);
+    if (node.lookups == 0) {
+      // The name may have a newer inode by now, which stays.
+      if (const auto it = m_ids.find(node.path);
+          it != m_ids.end() && it->second == ino) {
+        m_ids.erase(it);
+      }
+      m_nodes.erase(found);
+    }
+  }
+
+  // Forget has no error reply. Bypass the exception-to-errno bridge, and keep
+  // reference cleanup non-throwing, including after a failed entry reply.
+  static void forget(fuse_req_t req,
+                     fuse_ino_t ino,
+                     std::uint64_t count) noexcept {
+    static_cast<Impl*>(fuse_req_userdata(req))->forget_inode(ino, count);
+    fuse_reply_none(req);
+  }
+
+  // Calls @a answer(req, info) with what is at @a relative once the tree says,
+  // or replies to @a req with the error if nothing is.
+  template <std::invocable<fuse_req_t, const EntryInfo&> Answer>
+  void with_info(fuse_req_t req, const Path& relative, Answer answer) {
+    const Pretence pretence =
+        is_self_request(req) ? pretence_for(relative) : Pretence::none;
+    if (pretence == Pretence::absent) {
+      fuse_reply_err(req, ENOENT);
+      return;
+    }
+    answer_with(
+        req, m_tree.status(relative, context_of(req)),
+        [this, relative, pretence, answer = std::move(answer)](
+            fuse_req_t ready,
+            const std::expected<EntryInfo, std::error_code>& found) mutable {
+          if (found) {
+            // Every watch starts with a lookup, and entry caching is off, so
+            // every such lookup lands here.
+            remember(relative, is_directory(*found));
+            answer(ready, *found);
+            return;
+          }
+          // Made up only while the path really is gone. One recreated since its
+          // removal was queued shares the kernel's inode with it, so made-up
+          // attributes - a size of 0 - would be what everyone else read too.
+          switch (pretence) {
+            case Pretence::present_file:
+              answer(ready, FileInfo{});
+              break;
+            case Pretence::present_directory:
+              answer(ready, DirectoryInfo{});
+              break;
+            default:
+              fuse_reply_err(ready, to_errno(found.error()));
+          }
+        });
+  }
+
+  // Replies to @a req with the entry @a name, once the tree says what it is.
+  void entry(fuse_req_t req, const Path& name) {
+    with_info(req, name, [this, name](fuse_req_t ready, const EntryInfo& info) {
+      fuse_entry_param value{};
+      value.ino = inode(name, info);
+      value.generation = 1;
+      value.attr = attributes(info, value.ino);
+      if (fuse_reply_entry(ready, &value) != 0) {
+        forget_inode(value.ino, 1);
+      }
+    });
+  }
+
+  void lookup(fuse_req_t req, fuse_ino_t parent, const char* name) {
+    if (const std::optional<Path> child =
+            m_tree.lookup(path(parent), name, context_of(req))) {
+      entry(req, *child);
+    } else {
+      fuse_reply_err(req, ENOENT);
+    }
+  }
+
+  // The version of the file an inode or handle is fixed to, if it is, or
+  // otherwise the tree as it is now.
+  void getattr(fuse_req_t req, fuse_ino_t ino, fuse_file_info* info) {
+    const auto reply = [ino](fuse_req_t ready, const EntryInfo& entry) {
+      const struct stat value = attributes(entry, ino);
+      fuse_reply_attr(ready, &value, 0);
+    };
+    // The notifier's own opens have no handle.
+    if (info && info->fh) {
+      if (const auto file = handle(info->fh).file) {
+        const std::expected<FileInfo, std::error_code> now = file->stat();
+        if (now) {
+          reply(req, *now);
+        } else {
+          fuse_reply_err(req, to_errno(now.error()));
+        }
+        return;
+      }
+    }
+    std::unique_lock lock(m_inode_mutex);
+    const Node node = m_nodes.at(ino);
+    lock.unlock();
+    if (node.opened) {
+      reply(req, *node.opened);
+    } else {
+      with_info(req, node.path, reply);
+    }
+  }
+
   // Opens @a ino, named @a name, to be read: waits for the tree to settle the
   // file, takes the version of it this inode serves, and replies once that
   // version has been announced.
@@ -986,128 +846,97 @@ class VirtualFileSystem::Impl {
     if (g_tracer) {
       trace.open(m_reader_lanes, calling_process(caller), name);
     }
-    try {
-      const stdexec::prop stop{stdexec::get_stop_token,
-                               request->stop.get_token()};
-      // A change during open may follow the capture of the handle, even
-      // when both versions have identical attributes. In that case a fresh
-      // lookup must use a fresh inode. Wait for announcements through the
-      // end of open as well, including any build this open started.
-      const std::uint64_t generation = generation_of(name);
-      std::expected<std::shared_ptr<const OpenedFile>, std::error_code> opened =
-          co_await stdexec::write_env(
-              m_tree.open(name, OpenContext{.requester_pid = caller,
-                                            .trace_lane = trace.lane()}),
-              stop);
-      if (!opened) {
-        request->reply_error(to_errno(opened.error()));
-        co_return;
-      }
-      const std::expected<FileInfo, std::error_code> attrs = (*opened)->stat();
-      if (!attrs) {
-        request->reply_error(to_errno(attrs.error()));
-        co_return;
-      }
-      const std::uint64_t announce_through = generation_of(name);
-      std::shared_ptr<const OpenedFile> version =
-          version_for(ino, std::move(*opened), *attrs, generation);
-      if (!version) {
-        // The kernel takes this to mean its idea of the name is out of date,
-        // and looks the name up again - finding the file's new inode - before
-        // trying the open once more.
-        request->reply_error(ESTALE);
-        co_return;
-      }
-      info.fh = retain(std::make_unique<FileHandle>(
-          FileHandle{.path = name, .file = std::move(version)}));
-      // Pages the kernel already has of this inode stay: an inode is one
-      // version of its file, fixed by the first open to read it, and a change
-      // gives the name a new inode that an open by name looks up afresh. So
-      // a file opened again unchanged is read from memory, not through us.
-      info.keep_cache = 1;
-      reply_when_announced(name, announce_through,
-                           [this, request, info]() mutable noexcept {
-                             if (fuse_reply_open(request->take(), &info) != 0) {
-                               drop(info.fh);
-                             }
-                           });
-    } catch (...) {
-      request->reply_error(EIO);
+    // A change during open may follow the capture of the handle, even
+    // when both versions have identical attributes. In that case a fresh
+    // lookup must use a fresh inode. Wait for announcements through the
+    // end of open as well, including any build this open started.
+    const std::uint64_t generation = generation_of(name);
+    std::expected<std::shared_ptr<const OpenedFile>, std::error_code> opened =
+        co_await stdexec::write_env(
+            m_tree.open(name, OpenContext{.requester_pid = caller,
+                                          .trace_lane = trace.lane()}),
+            stdexec::prop{stdexec::get_stop_token, request->stop.get_token()});
+    if (!opened) {
+      request->reply_error(to_errno(opened.error()));
+      co_return;
     }
+    const std::expected<FileInfo, std::error_code> attrs = (*opened)->stat();
+    if (!attrs) {
+      request->reply_error(to_errno(attrs.error()));
+      co_return;
+    }
+    const std::uint64_t announce_through = generation_of(name);
+    std::shared_ptr<const OpenedFile> version =
+        version_for(ino, std::move(*opened), *attrs, generation);
+    if (!version) {
+      // The kernel takes this to mean its idea of the name is out of date,
+      // and looks the name up again - finding the file's new inode - before
+      // trying the open once more.
+      request->reply_error(ESTALE);
+      co_return;
+    }
+    info.fh = retain({.file = std::move(version), .names = {}});
+    // Pages the kernel already has of this inode stay: an inode is one
+    // version of its file, fixed by the first open to read it, and a change
+    // gives the name a new inode that an open by name looks up afresh. So
+    // a file opened again unchanged is read from memory, not through us.
+    info.keep_cache = 1;
+    reply_when_announced(name, announce_through,
+                         [this, request, info]() mutable noexcept {
+                           if (fuse_reply_open(request->take(), &info) != 0) {
+                             drop(info.fh);
+                           }
+                         });
   }
-  void open(fuse_req_t req, fuse_ino_t ino, fuse_file_info* fi) {
-    if ((fi->flags & O_ACCMODE) != O_RDONLY) {
+
+  void open(fuse_req_t req, fuse_ino_t ino, fuse_file_info* info) {
+    if ((info->flags & O_ACCMODE) != O_RDONLY) {
       if (!is_self_request(req)) {
         fuse_reply_err(req, EACCES);
         return;
       }
-      fi->direct_io = 1;
-      fuse_reply_open(req, fi);
+      info->direct_io = 1;
+      fuse_reply_open(req, info);
       return;
     }
     const Path name = path(ino);
-    auto caller = static_cast<std::uint32_t>(fuse_req_ctx(req)->pid);
-    auto request = std::make_shared<Request>(req, m_request_stop.get_token());
-    // Ownership has passed to Request: errors below must not trigger a second
-    // reply.
-    try {
-      stdexec::spawn(
-          stdexec::starts_on(m_file_io.get_scheduler(),
-                             open_file(request, ino, name, *fi, caller)) |
-              stdexec::upon_error([](const std::exception_ptr&) noexcept {}),
-          m_requests.get_token());
-    } catch (...) {
-      request.reset();  // The final request owner supplies a failure reply.
+    const auto caller = static_cast<std::uint32_t>(fuse_req_ctx(req)->pid);
+    reply_from_task(req, [&](std::shared_ptr<Request> request) {
+      return open_file(std::move(request), ino, name, *info, caller);
+    });
+  }
+
+  static exec::task<void> read_file(std::shared_ptr<Request> request,
+                                    std::shared_ptr<const OpenedFile> file,
+                                    size_t size,
+                                    off_t offset) {
+    const std::expected<std::string, std::error_code> bytes =
+        co_await stdexec::write_env(
+            file->read(offset, size),
+            stdexec::prop{stdexec::get_stop_token, request->stop.get_token()});
+    if (!bytes) {
+      request->reply_error(to_errno(bytes.error()));
+    } else {
+      fuse_reply_buf(request->take(), bytes->data(),
+                     std::min(size, bytes->size()));
     }
   }
-  exec::task<void> read_file(std::shared_ptr<Request> request,
-                             std::shared_ptr<const OpenedFile> file,
-                             Path name,
-                             size_t size,
-                             off_t offset) {
-    try {
-      std::expected<std::string, std::error_code> bytes =
-          co_await stdexec::write_env(
-              file ? file->read(offset, size)
-                   : DirectoryTreeUtil::read_range(m_tree, std::move(name),
-                                                   offset, size),
-              stdexec::prop{stdexec::get_stop_token,
-                            request->stop.get_token()});
-      if (!bytes) {
-        request->reply_error(to_errno(bytes.error()));
-      } else {
-        fuse_reply_buf(request->take(), bytes->data(),
-                       std::min(size, bytes->size()));
-      }
-    } catch (...) {
-      request->reply_error(EIO);
-    }
-  }
+
   // NOLINTBEGIN(bugprone-easily-swappable-parameters): libfuse callback
   // signature.
   void read(fuse_req_t req,
-            fuse_ino_t ino,
+            fuse_ino_t,
             size_t size,
             off_t offset,
             fuse_file_info* info) {
     // NOLINTEND(bugprone-easily-swappable-parameters)
-    std::shared_ptr<const OpenedFile> file = opened_file_of(info->fh);
-    Path name;
-    if (!file) {
-      name = info->fh ? file_handle(info->fh).path : path(ino);
-    }
-    auto request = std::make_shared<Request>(req, m_request_stop.get_token());
-    try {
-      stdexec::spawn(
-          stdexec::starts_on(m_file_io.get_scheduler(),
-                             read_file(request, std::move(file),
-                                       std::move(name), size, offset)) |
-              stdexec::upon_error([](const std::exception_ptr&) noexcept {}),
-          m_requests.get_token());
-    } catch (...) {
-      request.reset();  // The final request owner supplies a failure reply.
-    }
+    // Only the notifier's own opens, which are for writing, have no file.
+    const std::shared_ptr<const OpenedFile> file = handle(info->fh).file;
+    reply_from_task(req, [&](std::shared_ptr<Request> request) {
+      return read_file(std::move(request), file, size, offset);
+    });
   }
+
   void write(fuse_req_t req,
              fuse_ino_t,
              const char*,
@@ -1120,57 +949,49 @@ class VirtualFileSystem::Impl {
       fuse_reply_write(req, size);
     }
   }
-  using Directory = FileHandle;
+
   // The listing is taken here, once the tree gives it, and read back by
   // readdir().
   void opendir(fuse_req_t req, fuse_ino_t ino, fuse_file_info* fi) {
-    const Path name = path(ino);
     // A build depends on the entries of a directory it lists.
-    ListSender listing = m_tree.ls(name, context_of(req));
     answer_with(
-        req, std::move(listing),
-        [this, name, info = *fi](
+        req, m_tree.ls(path(ino), context_of(req)),
+        [this, info = *fi](
             fuse_req_t ready,
             const std::expected<std::vector<TreeEntry>, std::error_code>&
-                entries) mutable { list(ready, name, entries, &info); });
+                entries) mutable {
+          if (!entries) {
+            fuse_reply_err(ready, to_errno(entries.error()));
+            return;
+          }
+          std::vector<std::string> names{".", ".."};
+          for (const TreeEntry& item : *entries) {
+            names.emplace_back(item.path.filename());
+            remember(item.path, is_directory(item.info));
+          }
+          info.fh = retain({.file = nullptr, .names = std::move(names)});
+          if (fuse_reply_open(ready, &info) != 0) {
+            drop(info.fh);
+          }
+        });
   }
-  void list(
-      fuse_req_t req,
-      const Path& name,
-      const std::expected<std::vector<TreeEntry>, std::error_code>& entries,
-      fuse_file_info* fi) {
-    if (!entries) {
-      fuse_reply_err(req, to_errno(entries.error()));
-      return;
-    }
-    auto directory = std::make_unique<Directory>();
-    directory->path = name;
-    directory->names = {".", ".."};
-    for (const auto& item : *entries) {
-      directory->names.emplace_back(item.path.filename());
-      remember(item.path, std::holds_alternative<DirectoryInfo>(item.info));
-    }
-    fi->fh = retain(std::move(directory));
-    if (fuse_reply_open(req, fi) != 0) {
-      drop(fi->fh);
-    }
-  }
+
   // NOLINTBEGIN(bugprone-easily-swappable-parameters): libfuse callback
   // signature.
   void readdir(fuse_req_t req,
                fuse_ino_t,
                size_t size,
                off_t offset,
-               fuse_file_info* fi) {
+               fuse_file_info* info) {
     // NOLINTEND(bugprone-easily-swappable-parameters)
-    const auto& names = file_handle(fi->fh).names;
+    const std::vector<std::string>& names = handle(info->fh).names;
     std::string buffer(size, '\0');
     size_t used = 0;
     for (auto i = static_cast<size_t>(offset); i < names.size(); ++i) {
-      const struct stat info {};
-      const size_t count =
-          fuse_add_direntry(req, buffer.data() + used, size - used,
-                            names[i].c_str(), &info, static_cast<off_t>(i + 1));
+      const struct stat unknown {};
+      const size_t count = fuse_add_direntry(
+          req, buffer.data() + used, size - used, names[i].c_str(), &unknown,
+          static_cast<off_t>(i + 1));
       if (count > size - used) {
         break;
       }
@@ -1178,89 +999,100 @@ class VirtualFileSystem::Impl {
     }
     fuse_reply_buf(req, buffer.data(), used);
   }
-  void releasedir(fuse_req_t req, fuse_ino_t, fuse_file_info* fi) {
-    drop(fi->fh);
-    fuse_reply_err(req, 0);
-  }
-  void create(fuse_req_t req,
-              fuse_ino_t parent,
-              const char* name,
-              mode_t,
-              fuse_file_info* fi) {
-    const std::optional<Path> relative = known_child(parent, name);
-    if (!relative || !end_pretence(req, *relative, Pretence::absent)) {
-      fuse_reply_err(req, EACCES);
-      return;
-    }
-    fi->direct_io = 1;
-    entry(req, *relative, *fi);
-  }
+
+  // The operations below only ever succeed for the notifier, on the path it is
+  // pretending about. There is no create(): the kernel falls back on mknod(),
+  // which refuses everyone else.
   void mknod(fuse_req_t req,
              fuse_ino_t parent,
              const char* name,
              mode_t,
              dev_t) {
-    const std::optional<Path> relative = known_child(parent, name);
-    if (!relative || !end_pretence(req, *relative, Pretence::absent)) {
-      fuse_reply_err(req, EACCES);
-      return;
-    }
-    entry(req, *relative);
+    add_entry(req, parent, name);
   }
   void mkdir(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t) {
-    const std::optional<Path> relative = known_child(parent, name);
-    if (!relative || !end_pretence(req, *relative, Pretence::absent)) {
-      fuse_reply_err(req, EACCES);
-      return;
-    }
-    entry(req, *relative);
+    add_entry(req, parent, name);
   }
   void unlink(fuse_req_t req, fuse_ino_t parent, const char* name) {
-    const std::optional<Path> relative = known_child(parent, name);
-    fuse_reply_err(
-        req, relative && end_pretence(req, *relative, Pretence::present_file)
-                 ? 0
-                 : EACCES);
+    remove_entry(req, parent, name, Pretence::present_file);
   }
   void rmdir(fuse_req_t req, fuse_ino_t parent, const char* name) {
-    const std::optional<Path> relative = known_child(parent, name);
-    fuse_reply_err(req, relative && end_pretence(req, *relative,
-                                                 Pretence::present_directory)
-                            ? 0
-                            : EACCES);
+    remove_entry(req, parent, name, Pretence::present_directory);
+  }
+
+  void add_entry(fuse_req_t req, fuse_ino_t parent, const char* name) {
+    if (const std::optional<Path> added =
+            end_pretence(req, parent, name, Pretence::absent)) {
+      entry(req, *added);
+    } else {
+      fuse_reply_err(req, EACCES);
+    }
+  }
+  void remove_entry(fuse_req_t req,
+                    fuse_ino_t parent,
+                    const char* name,
+                    Pretence expected) {
+    fuse_reply_err(req, end_pretence(req, parent, name, expected) ? 0 : EACCES);
   }
 
   // What the notifier's own requests should be told about @a path.
   [[nodiscard]] Pretence pretence_for(const Path& path) {
-    const std::lock_guard<std::mutex> lock(m_pretence_mutex);
+    const std::lock_guard lock(m_pretence_mutex);
     return path == m_pretence_path ? m_pretence : Pretence::none;
   }
 
   // Pretends, to the notifier alone, that @a path is in state @a pretence.
-  void pretend(Path path, Pretence pretence) {
-    const std::lock_guard<std::mutex> lock(m_pretence_mutex);
-    m_pretence_path = std::move(path);
+  void pretend(const Path& path, Pretence pretence) {
+    const std::lock_guard lock(m_pretence_mutex);
+    m_pretence_path = path;
     m_pretence = pretence;
   }
 
   // Ends the pretence if it is the notifier asking about the path it is
-  // pretending @a expected for, and reports whether it was.
-  bool end_pretence(fuse_req_t req, const Path& relative, Pretence expected) {
+  // pretending @a expected for, and returns that path if it was.
+  std::optional<Path> end_pretence(fuse_req_t req,
+                                   fuse_ino_t parent,
+                                   const char* name,
+                                   Pretence expected) {
     if (!is_self_request(req)) {
-      return false;
+      return std::nullopt;
     }
-    const std::lock_guard<std::mutex> lock(m_pretence_mutex);
-    if (m_pretence != expected || relative != m_pretence_path) {
-      return false;
+    std::optional<Path> child = Path::find(path(parent), name);
+    const std::lock_guard lock(m_pretence_mutex);
+    if (m_pretence != expected || child != m_pretence_path) {
+      return std::nullopt;
     }
     m_pretence = Pretence::none;
-    return true;
+    return child;
   }
 
   // Records an entry the kernel has seen through us.
   void remember(const Path& path, bool is_directory) {
-    const std::lock_guard<std::mutex> lock(m_known_mutex);
+    const std::lock_guard lock(m_known_mutex);
     m_known.insert_or_assign(path, is_directory);
+  }
+
+  // The newest of the generations in @a generations of @a path and of the
+  // directories above it.
+  [[nodiscard]] static std::uint64_t newest(
+      const std::unordered_map<Path, std::uint64_t>& generations,
+      const Path& path) {
+    std::uint64_t result = 0;
+    for (Path at = path;; at = at.parent()) {
+      if (const auto it = generations.find(at); it != generations.end()) {
+        result = std::max(result, it->second);
+      }
+      if (at.empty()) {
+        return result;
+      }
+    }
+  }
+
+  // The generation of what is at @a path, which a change to it or to any
+  // directory above it moves on.
+  std::uint64_t generation_of(const Path& path) {
+    const std::lock_guard lock(m_notify_mutex);
+    return newest(m_generations, path);
   }
 
   // Queues a tree change for the notifier, starting a pass if none is under
@@ -1271,37 +1103,28 @@ class VirtualFileSystem::Impl {
   // serviced it, which is not something to make the tree's watcher wait on:
   // stall that thread and its own event queue is what overflows.
   void on_tree_changed(const DirectoryTreeDiff& diff) {
-    // Worked out before the lock, as it allocates.
-    const Changes changes =
-        diff.everything_dirty ? Changes() : to_changes(diff);
-    const std::lock_guard<std::mutex> lock(m_notify_mutex);
-    // Under the same lock as the queueing below, so that every generation
-    // there is of a file is either announced or on its way to it - so only
-    // what is announced gets one.
+    const std::lock_guard lock(m_notify_mutex);
+    // Generations move on under the same lock as the queueing, so that each is
+    // either announced or on its way to it - so only what is announced gets
+    // one. A directory whose entries changed is not: a watcher on it learns of
+    // that from the entry's own event.
     if (diff.everything_dirty) {
-      m_everything_generation = ++m_clock;
-      m_generations.clear();
-    } else {
-      for (const auto& [path, kind] : changes) {
-        m_generations.insert_or_assign(path, ++m_clock);
-      }
-    }
-    if (m_stopping) {
-      return;
-    }
-    if (diff.everything_dirty) {
+      m_generations = {{Path{}, ++m_clock}};
       m_everything_dirty = true;
-    } else {
-      merge_changes(m_pending, changes);
+    }
+    const auto queue = [this](const Path& path, bool added) {
+      m_generations.insert_or_assign(path, ++m_clock);
+      Change& change = m_pending[path];
+      change.added |= added;
+      change.generation = m_clock;
+    };
+    for (const Path& path : diff.changed_subtrees) {
+      queue(path, true);
+    }
+    for (const Path& path : diff.changed_paths) {
+      queue(path, false);
     }
     start_notifying();
-  }
-
-  // The newest generation of @a path announced so far.
-  // @pre m_notify_mutex is held.
-  [[nodiscard]] std::uint64_t announced(const Path& path) const {
-    return std::max(m_announced_everything,
-                    newest_at_or_above(m_announced, path));
   }
 
   // Calls @a reply, to an open of generation @a generation of @a path, now -
@@ -1315,8 +1138,8 @@ class VirtualFileSystem::Impl {
                             std::uint64_t generation,
                             std::move_only_function<void()> reply) {
     {
-      const std::lock_guard<std::mutex> lock(m_notify_mutex);
-      if (!m_stopping && generation > announced(path)) {
+      const std::lock_guard lock(m_notify_mutex);
+      if (!m_stopping && generation > newest(m_announced, path)) {
         m_held_opens.push_back({.path = path,
                                 .generation = generation,
                                 .reply = std::move(reply)});
@@ -1328,26 +1151,24 @@ class VirtualFileSystem::Impl {
   }
 
   // Records that the notifier has announced generation @a generation of
-  // @a path, or of everything if @a path is empty, and takes the held opens
-  // that were waiting for it.
-  // @pre m_notify_mutex is held.
-  std::vector<HeldOpen> mark_announced(std::optional<Path> path,
-                                       std::uint64_t generation) {
-    if (path) {
-      std::uint64_t& announced_so_far = m_announced[*path];
-      announced_so_far = std::max(announced_so_far, generation);
-    } else {
-      m_announced_everything = std::max(m_announced_everything, generation);
-    }
+  // @a path, and replies to the held opens that were waiting for it.
+  void mark_announced(const Path& path, std::uint64_t generation) {
     std::vector<HeldOpen> ready;
-    std::erase_if(m_held_opens, [&](HeldOpen& open) {
-      if (open.generation > announced(open.path)) {
-        return false;
-      }
-      ready.push_back(std::move(open));
-      return true;
-    });
-    return ready;
+    {
+      const std::lock_guard lock(m_notify_mutex);
+      std::uint64_t& announced = m_announced[path];
+      announced = std::max(announced, generation);
+      std::erase_if(m_held_opens, [&](HeldOpen& open) {
+        if (open.generation > newest(m_announced, open.path)) {
+          return false;
+        }
+        ready.push_back(std::move(open));
+        return true;
+      });
+    }
+    for (HeldOpen& open : ready) {
+      open.reply();
+    }
   }
 
   // Starts a pass announcing the queued changes, unless one is under way or we
@@ -1367,6 +1188,27 @@ class VirtualFileSystem::Impl {
     }
   }
 
+  // Takes the queued changes. If the tree lost track of what changed,
+  // everything we have handed out could be stale, so those are the paths we
+  // know the kernel has seen. The mount is not walked for them: an enumeration
+  // of our own mountpoint would re-enter the FUSE callbacks from here and wait
+  // on a loop that is waiting on us.
+  // @pre m_notify_mutex is held.
+  std::unordered_map<Path, Change> take_pending() {
+    if (std::exchange(m_everything_dirty, false)) {
+      m_pending.clear();
+      const std::lock_guard known_lock(m_known_mutex);
+      for (const auto& [path, is_directory] : m_known) {
+        // Its own generation, whatever may have changed above it, which is
+        // announced in its own right.
+        const auto own = m_generations.find(path);
+        m_pending[path].generation =
+            own != m_generations.end() ? own->second : m_generations.at(Path{});
+      }
+    }
+    return std::exchange(m_pending, {});
+  }
+
   // One pass of the notifier: pokes each affected path in turn until nothing
   // is queued, then stands down.
   void notify_pending() noexcept {
@@ -1376,64 +1218,28 @@ class VirtualFileSystem::Impl {
     // carrying this tid is ours by construction (see is_self_request).
     m_notifier_tid.store(::gettid(), std::memory_order_relaxed);
 
-    std::unique_lock<std::mutex> lock(m_notify_mutex);
+    std::unique_lock lock(m_notify_mutex);
     // Best-effort: a change dropped for want of memory goes unannounced, as
     // one a watcher's own queue overflows on does.
     try {
       while (!m_stopping && (m_everything_dirty || !m_pending.empty())) {
-        Changes batch;
-        std::optional<std::uint64_t> everything;
-        if (m_everything_dirty) {
-          everything = m_clock;
-          // The tree lost track of what changed, so everything we have handed
-          // out could be stale. Announce the paths we know the kernel has seen
-          // rather than walking the mount: an enumeration of our own
-          // mountpoint would re-enter the FUSE callbacks from here and wait on
-          // a loop that is waiting on us.
-          m_everything_dirty = false;
-          m_pending.clear();
-          const std::lock_guard<std::mutex> known_lock(m_known_mutex);
-          for (const auto& [path, is_directory] : m_known) {
-            batch.emplace(path, ChangeKind::modified);
-          }
-        } else {
-          batch = std::exchange(m_pending, {});
-        }
-        // What each announcement covers: every change to a path moved its
-        // generation on before queueing it, under this lock.
-        // The batch stays unchanged through both passes.
-        std::vector<std::uint64_t> generations;
-        generations.reserve(batch.size());
-        for (const auto& [path, kind] : batch) {
-          generations.push_back(own_generation_locked(path));
-        }
+        const bool everything = m_everything_dirty;
+        const std::uint64_t latest = m_clock;
+        const std::unordered_map<Path, Change> batch = take_pending();
 
         // Unlocked for the announcements themselves, so a change arriving
         // mid-batch simply queues up for the next round.
         lock.unlock();
-        auto next = generations.begin();
-        for (const auto& [path, kind] : batch) {
-          const std::uint64_t generation = *next++;
-          announce(path, kind);
-          lock.lock();
-          std::vector<HeldOpen> ready = mark_announced(path, generation);
-          lock.unlock();
-          for (HeldOpen& open : ready) {
-            open.reply();
-          }
+        for (const auto& [path, change] : batch) {
+          announce(path, change.added);
+          mark_announced(path, change.generation);
+        }
+        if (everything) {
+          mark_announced(Path{}, latest);
         }
         lock.lock();
-        if (everything) {
-          std::vector<HeldOpen> ready =
-              mark_announced(std::nullopt, *everything);
-          lock.unlock();
-          for (HeldOpen& open : ready) {
-            open.reply();
-          }
-          lock.lock();
-        }
       }
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
+    } catch (...) {
       if (!lock.owns_lock()) {
         lock.lock();
       }
@@ -1461,15 +1267,16 @@ class VirtualFileSystem::Impl {
   //
   // Every changed path is announced, whether or not the kernel has seen it: a
   // watch on its directory reports changes to children nothing has looked up.
-  void announce(const Path& path, ChangeKind kind) {
-    // Nobody's look, so told what is there now, never made to wait.
+  void announce(const Path& path, bool added) {
+    // Nobody's look, so told what is there now, never made to wait. Whether an
+    // added path came or went is settled here, by whether it still exists.
     const std::expected<EntryInfo, std::error_code> status =
         DirectoryTreeUtil::status(m_tree, path);
-    if (!status.has_value()) {
+    if (!status) {
       announce_removal(path);
-    } else if (kind == ChangeKind::added) {
-      announce_creation(path, std::holds_alternative<DirectoryInfo>(*status));
-    } else if (std::holds_alternative<FileInfo>(*status)) {
+    } else if (added) {
+      announce_creation(path, is_directory(*status));
+    } else if (!is_directory(*status)) {
       poke(path);
     }
     // A directory that changed without being added has nothing a watcher can
@@ -1527,19 +1334,16 @@ class VirtualFileSystem::Impl {
   }
 
   // Makes the kernel raise IN_MODIFY for one changed file, by opening it
-  // through the mount and writing a byte that op_write throws away.
+  // through the mount and writing a byte that write() throws away.
   void poke(const Path& path) {
     const std::filesystem::path mounted = m_mountpoint / path.native();
     const int fd = ::open(mounted.c_str(), O_WRONLY | O_CLOEXEC);
     if (fd < 0) {
       return;
     }
-    // A (void) cast does not silence warn_unused_result on GCC, so the result
-    // is bound and discarded the way handle_signal does it. Nothing here could
-    // act on a failed write anyway: the poke is best effort.
-    const ssize_t written =
-        ::write(fd, k_fake_write_contents.data(), k_fake_write_contents.size());
-    static_cast<void>(written);
+    // Best effort, as nothing here could act on a failed write. A (void) cast
+    // would not silence warn_unused_result on GCC.
+    [[maybe_unused]] const ssize_t written = ::write(fd, "\0", 1);
     ::close(fd);
   }
 };
@@ -1548,7 +1352,9 @@ VirtualFileSystem::VirtualFileSystem(
     const DirectoryTree& tree,
     const std::filesystem::path& mountpoint,
     exec::static_thread_pool::scheduler scheduler)
-    : m_impl(std::make_unique<Impl>(tree, mountpoint, scheduler)) {}
+    : m_impl(std::make_unique<Impl>(tree, mountpoint, scheduler)) {
+  m_impl->mount();
+}
 
 VirtualFileSystem::~VirtualFileSystem() = default;
 
