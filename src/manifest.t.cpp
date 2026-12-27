@@ -956,6 +956,69 @@ TEST(ManifestImported, RejectsWhatItsImportRulesOut) {
   EXPECT_EQ(using_one.rules()[0].output, Path("blog/a.o"));
 }
 
+// `%build` under a rule holds for every output using it but one that says
+// otherwise, and is carried to what a pattern matches.
+TEST(ManifestBuildSetting, IsSetByAnOutputOrItsRule) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "!cc = run cc $flags %in -o %out\n"
+      "    %build = requested\n"
+      "    flags = -O2\n"
+      "@/a.o = !cc a.c\n"
+      "@/b.o = !cc b.c\n"
+      "    flags = -O0\n"
+      "    %build = default\n"
+      "@/plain.txt = copy plain.txt\n"
+      "@/docs/** = run docs %out\n"
+      "    %build = requested\n"
+      "@/$name.o = !cc src/*{name}.c\n");
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 5U);
+  EXPECT_TRUE(manifest.rules()[0].requested_only);
+  EXPECT_EQ(manifest.rules()[0].command, "cc -O2 a.c -o %out");
+  EXPECT_FALSE(manifest.rules()[1].requested_only);
+  EXPECT_EQ(manifest.rules()[1].command, "cc -O0 b.c -o %out");
+  EXPECT_FALSE(manifest.rules()[2].requested_only);
+  EXPECT_TRUE(manifest.rules()[3].requested_only);
+  EXPECT_TRUE(manifest.rules()[4].requested_only);
+  const auto matched =
+      makebelieve::Manifest::instantiate(manifest.rules()[4], "src/x.c");
+  ASSERT_TRUE(matched.has_value());
+  EXPECT_TRUE(matched->requested_only);
+}
+
+// Its value may be a variable the manifest's import sets.
+TEST(ManifestBuildSetting, ExpandsWhatItsImportSets) {
+  makebelieve::Manifest::Context context;
+  context.variables.emplace("when", "requested");
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "@/a.txt = copy a.txt\n    %build = $when\n", context);
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 1U);
+  EXPECT_TRUE(manifest.rules()[0].requested_only);
+  EXPECT_TRUE(manifest.used_variables().contains("when"));
+}
+
+TEST(ManifestBuildSetting, RejectsWhatIsNotOneMode) {
+  const std::vector<std::pair<std::string_view, std::string_view>> cases = {
+      {"@/a = copy a\n    %build = all\n", "must be `requested` or `default`"},
+      {"@/a = copy a\n    %build =\n", "must be `requested` or `default`"},
+      {"!r = copy %in\n    %build = true\n",
+       "must be `requested` or `default`"},
+      {"@/a = copy a\n    %build = requested\n    %build = default\n",
+       "already set"},
+      {"@/a/ = import a.makebelieve\n    %build = requested\n",
+       "an import cannot"},
+  };
+  for (const auto& [input, message] : cases) {
+    const makebelieve::Manifest manifest = makebelieve::Manifest::parse(input);
+    ASSERT_EQ(manifest.errors().size(), 1U) << input;
+    EXPECT_TRUE(manifest.errors()[0].message.contains(message))
+        << input << manifest.errors()[0].message;
+    EXPECT_TRUE(manifest.rules().empty()) << input;
+    EXPECT_TRUE(manifest.imports().empty()) << input;
+  }
+}
+
 // An import names the directory of outputs the imported file's `@/` stands
 // for and the file, relative to the importer's working directory, with the
 // variables it sets for that file and the working directory it gives it.

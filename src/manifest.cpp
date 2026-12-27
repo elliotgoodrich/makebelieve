@@ -45,6 +45,8 @@ struct Manifest::Scope {
     Bindings defaults;
     // Whether its body holds a `%in` for a use's argument.
     bool takes_input;
+    // Whether outputs using it are requested-only, unless they say otherwise.
+    bool requested_only;
     std::size_t line;
   };
 
@@ -581,6 +583,11 @@ using Declared = Manifest::Scope::Declared;
 // The name an indented line under an import gives its working directory.
 constexpr std::string_view k_cwd_name = "%cwd";
 
+// The name an indented line under a rule or an output gives when what it
+// declares is built: `requested` for only when opened, as `--build=requested`
+// has every output, or `default` for as the build mode says.
+constexpr std::string_view k_build_name = "%build";
+
 // @a text with every `@/` in it naming the directory @a prefix of `@/`
 // instead - as a command's are found, wherever they are.
 std::string with_prefix(std::string_view text, const Path& prefix) {
@@ -776,7 +783,8 @@ std::optional<Manifest::Rule> Manifest::instantiate(const Rule& rule,
               .pattern = nullptr,
               .line = rule.line,
               .directory = rule.directory,
-              .file = rule.file};
+              .file = rule.file,
+              .requested_only = rule.requested_only};
 }
 
 std::optional<Manifest::Import> Manifest::instantiate(const Import& import,
@@ -909,10 +917,15 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
     const std::span<const Line> under =
         std::span<const Line>(lines).subspan(first_under, next - first_under);
 
+    // Whether `%build` under this line is `requested`, or nullopt if it is not
+    // set, as bindings_of() finds.
+    std::optional<bool> requested_only;
+
     // The variables @a under sets, each value with the variables the import
     // sets put in, or nullopt, having rejected the lines at fault, when any
     // is not a `name = value` or sets a variable again - or, unless
-    // @a import, sets `%cwd`, which only an import has.
+    // @a import, sets `%cwd`, which only an import has. Unless @a import,
+    // `%build` sets @a requested_only instead.
     const auto bindings_of = [&](bool import =
                                      false) -> std::optional<Bindings> {
       Bindings bindings;
@@ -921,13 +934,35 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
         const std::size_t equals = binding.text.find('=');
         const std::string_view name = trim(binding.text.substr(0, equals));
         if (equals == std::string_view::npos ||
-            (!is_name(name) && name != k_cwd_name)) {
+            (!is_name(name) && name != k_cwd_name && name != k_build_name)) {
           reject_at(binding.number, "expected `<variable> = <value>`");
           accepted = false;
         } else if (name == k_cwd_name && !import) {
           reject_at(binding.number,
                     std::format("only an import sets `{}`", k_cwd_name));
           accepted = false;
+        } else if (name == k_build_name) {
+          const std::string set = expand_passed(
+              trim(binding.text.substr(equals + 1)), passed, manifest.m_used);
+          if (import) {
+            reject_at(binding.number,
+                      std::format("an import cannot set `{}`, only a rule or "
+                                  "an output",
+                                  k_build_name));
+            accepted = false;
+          } else if (requested_only.has_value()) {
+            reject_at(binding.number,
+                      std::format("`{}` is already set", k_build_name));
+            accepted = false;
+          } else if (set != "requested" && set != "default") {
+            reject_at(
+                binding.number,
+                std::format("`{}` must be `requested` or `default`, not `{}`",
+                            k_build_name, set));
+            accepted = false;
+          } else {
+            requested_only = set == "requested";
+          }
         } else if (!bindings
                         .emplace(
                             name,
@@ -1010,6 +1045,7 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
                     .variables = {},
                     .defaults = std::move(*defaults),
                     .takes_input = body.contains(k_in_placeholder),
+                    .requested_only = requested_only.value_or(false),
                     .line = number};
       for (std::size_t at = 0; at < body.size();) {
         const std::optional<Reference> reference =
@@ -1667,7 +1703,9 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
                                 .line = number,
                                 .directory = runs ? context.directory : Path{},
                                 .file = {},
-                                .directory_output = directory_output});
+                                .directory_output = directory_output,
+                                .requested_only = requested_only.value_or(
+                                    rule != nullptr && rule->requested_only)});
   }
 
   std::ranges::stable_sort(manifest.m_errors, {}, &Manifest::Error::line);

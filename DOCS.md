@@ -312,8 +312,43 @@ Without the `!`, the right-hand side is a built-in action (`run`,
 [Imports](#imports)) and its argument, if it takes one.
 
 Lines starting with `#` are comments. Any number of spaces or tabs at
-the start of a line, at least one, indents it. Only variables are
-indented: every other line starts at the left margin.
+the start of a line, at least one, indents it. Only variables, `%build` and
+`%cwd` are indented: every other line starts at the left margin.
+
+### Building only on request
+
+An indented `%build = requested` keeps an output from being built until
+something opens it, whatever mode the mount is in:
+
+```mb
+@/coverage.html = run ./coverage.sh %out
+    %build = requested
+```
+
+It treats that output as `--build=requested` treats every output (see
+[Serving](#serving)): `--build=all` does not build it, and when its inputs
+change, even once it has been opened, it is only marked out of date, to be
+built when next opened. `makebelieve build` neither opens nor copies it (see
+[Building Once](#building-once)). Any other output still builds those it
+reads, and is still rebuilt when they go out of date.
+
+Under a rule, it applies to every output using that rule, unless the output
+sets its own; `default` leaves it to the mount's mode, as if it were not set:
+
+```mb
+!cc = run clang++ -c %in -o %out
+    %build = requested
+
+@/foo.o = !cc foo.cpp
+@/bar.o = !cc bar.cpp
+    %build = default
+```
+
+`requested` and `default` are the only values. Changing it does not rebuild
+the output. An import cannot set it, but a manifest can take it from a
+variable its import sets, as in `%build = $when`. A generated manifest (see
+[Generated manifests](#generated-manifests)) is kept up to date whatever it
+is set to.
 
 ## Directory Expansion
 
@@ -649,7 +684,9 @@ Opening an output always builds it if it is not up to date, and waits.
 
 A generated manifest (see [Generated manifests](#generated-manifests)) is
 kept up to date in every mode, as what it declares is needed to look up
-anything beneath it.
+anything beneath it. An output that sets
+[`%build = requested`](#building-only-on-request) is treated as `requested` says in
+every mode.
 
 ```sh
 makebelieve mount --build=all <directory>
@@ -659,7 +696,8 @@ With `--build=all`, every output is treated as already opened: outputs
 added later - by an edit to the manifest, or a new file a wildcard matches -
 are built as they appear, and an output is rebuilt whenever its inputs
 change, whether or not anything has read it. `tracing` and `status`
-outputs are the exception, as nobody builds one. Giving `--build`
+outputs are the exception, as nobody builds one, and so are
+those set to [`%build = requested`](#building-only-on-request). Giving `--build`
 more than once is an error, even with the same mode.
 
 `--unread-timeout=<seconds>` sets how long a rebuild under `predicted` may
@@ -717,10 +755,10 @@ say - without leaving anything served:
 makebelieve build <directory> --output <outdir>
 ```
 
-This mounts at `<directory>/mount` as `mount` does, opens every output -
-building each that is not already up to date in `<directory>/.makebelieve`
-(see [Resuming](#resuming)) - copies it to the same path beneath
-`<outdir>`, then unmounts and exits. Nothing is built unasked, as with
+This mounts at `<directory>/mount` as `mount` does, opens every output but
+those set to [`%build = requested`](#building-only-on-request) - building each
+that is not already up to date in `<directory>/.makebelieve` (see
+[Resuming](#resuming)) - copies it to the same path beneath `<outdir>`, then unmounts and exits. Nothing is built unasked, as with
 `--build=requested`; instead as many outputs, and directories, are opened
 at once as may build at once, so they still build in parallel. A failed
 build is reported as `mount` reports it, its output is not copied, and
@@ -728,6 +766,9 @@ build is reported as `mount` reports it, its output is not copied, and
 once: whatever else opens it - a copy of it, or a command reading it -
 fails as it did, rather than running its command again. So does Ctrl+C, or `makebelieve
 unmount <directory>`, which stops it early.
+
+An output set to `%build = requested` is built only if another output reads
+it, and is not copied even then, nor is a directory that holds nothing else.
 
 `<outdir>` is created if it does not exist, must be empty if it does, and
 must not overlap the source directory or `<directory>`. `-j <builds>`

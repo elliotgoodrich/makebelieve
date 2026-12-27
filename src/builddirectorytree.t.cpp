@@ -1421,6 +1421,84 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllCoversLaterOutputsAndChanges) {
   EXPECT_EQ(output_size(tree, "later.txt"), std::string("build 3").size());
 }
 
+// A requested-only output is left out when everything is built, and stays so
+// once it has been opened: a change to its input waits for the next open, which
+// it is told of.
+TEST_F(BuildDirectoryTreeTest, ARequestedOnlyOutputIsOnlyBuiltWhenOpened) {
+  source.write_file("input.txt", "v1");
+  write_manifest(
+      "@/requested.txt = run build input.txt %out\n"
+      "    %build = requested\n");
+  for (const BuildMode mode : {BuildMode::all, BuildMode::predicted}) {
+    int runs = 0;
+    const BuildDirectoryTree tree(source,
+                                  counting_with_inputs(runs, {"input.txt"}), {},
+                                  nullptr, {}, mode);
+    tree.start();
+    source.write_file("input.txt", "v2");
+    EXPECT_EQ(runs, 0);
+
+    EXPECT_EQ(read_output(tree, "requested.txt"), "build 1");
+    int told = 0;
+    const Subscription subscription =
+        tree.subscribe_to_changes([&](const DirectoryTreeDiff& diff) {
+          told += diff.changes(Path("requested.txt")) ? 1 : 0;
+        });
+    source.write_file("input.txt", "v3");
+    EXPECT_EQ(runs, 1);
+    EXPECT_EQ(told, 1);
+    EXPECT_EQ(read_output(tree, "requested.txt"), "build 2");
+  }
+}
+
+// What is built unasked still builds the requested-only outputs it reads, and
+// does so again when they go out of date.
+TEST_F(BuildDirectoryTreeTest, ARequestedOnlyOutputIsBuiltForWhatReadsIt) {
+  source.write_file("input.txt", "v1");
+  write_manifest(
+      "@/copy.txt = copy @/requested.txt\n"
+      "@/requested.txt = run build input.txt %out\n"
+      "    %build = requested\n"
+      "@/unread.txt = run build input.txt %out\n"
+      "    %build = requested\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(source,
+                                counting_with_inputs(runs, {"input.txt"}), {},
+                                nullptr, {}, BuildMode::all);
+  tree.start();
+  EXPECT_EQ(runs, 1);
+  EXPECT_EQ(output_size(tree, "copy.txt"), std::string("build 1").size());
+
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 2);
+  EXPECT_EQ(read_output(tree, "copy.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
+// Making an output requested-only, or no longer so, leaves what is built alone;
+// one still to be built is as soon as it is not requested-only.
+TEST_F(BuildDirectoryTreeTest,
+       ChangingWhetherAnOutputIsRequestedOnlyKeepsItsBuild) {
+  const std::string rule = "@/out.txt = run build %out\n";
+  write_manifest(rule + "    %build = requested\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(source, counting_with_inputs(runs, {}), {},
+                                nullptr, {}, BuildMode::all);
+  tree.start();
+  EXPECT_EQ(runs, 0);
+  EXPECT_TRUE(tree.is_requested_only("out.txt"));
+  EXPECT_FALSE(tree.is_requested_only("missing.txt"));
+
+  write_manifest(rule);
+  EXPECT_EQ(runs, 1);
+  EXPECT_FALSE(tree.is_requested_only("out.txt"));
+
+  write_manifest(rule + "    %build = requested\n");
+  EXPECT_TRUE(tree.is_requested_only("out.txt"));
+  EXPECT_EQ(read_output(tree, "out.txt"), "build 1");
+  EXPECT_EQ(runs, 1);
+}
+
 // A build that finishes after its rule was removed does not bring the output
 // back, and the open waiting on it reports it missing.
 TEST_F(BuildDirectoryTreeTest, ABuildFinishingAfterItsRuleIsRemovedIsDropped) {

@@ -308,6 +308,10 @@ struct Claim {
   // the path. Empty for a simple rule.
   Path matched;
 
+  // Whether the rule is requested-only, so what it declares is built only when
+  // opened.
+  bool requested_only = false;
+
   [[nodiscard]] friend bool operator==(const Claim&, const Claim&) = default;
 };
 
@@ -315,6 +319,11 @@ struct Claim {
 struct Expansion {
   // Each path exactly one rule claims, mapped to the command that builds it.
   std::map<Path, Command> commands;
+
+  // Each path in `commands` whose rule is requested-only. Not part of its
+  // command, as the same command builds the same output whether it is
+  // requested-only or not.
+  std::unordered_set<Path> requested_only;
 
   // Each path more than one rule claims, mapped to every claim on it in line
   // order. Nothing builds it, and opening it fails.
@@ -633,7 +642,8 @@ Expansion expand_rules(const DirectoryTree& source,
               .file = rule.file,
               .line = rule.line,
               .rule = rule.text,
-              .matched = std::move(matched)});
+              .matched = std::move(matched),
+              .requested_only = simple.requested_only});
   };
   for (const Manifest::Rule& rule : rules) {
     if (!rule.is_pattern()) {
@@ -716,6 +726,9 @@ Expansion expand_rules(const DirectoryTree& source,
       }
     }
     if (all.size() == 1) {
+      if (all.front().requested_only) {
+        expansion.requested_only.insert(output);
+      }
       expansion.commands.emplace(output, std::move(all.front().command));
       continue;
     }
@@ -960,9 +973,14 @@ class BuildDirectoryTree::Impl {
     // change marks it stale again.
     bool stale = false;
 
-    // Whether it has been opened - or, with BuildMode::all, is anything but a
-    // report - so that an input change rebuilds it unasked unless m_mode is
-    // BuildMode::requested or BuildMode::once; see rebuilds_unasked().
+    // Whether its rule is requested-only, so it is built only when opened,
+    // whatever m_mode is.
+    bool requested_only = false;
+
+    // Whether it has been opened - or, with BuildMode::all, is neither a report
+    // nor requested-only - so that an input change rebuilds it unasked unless
+    // it is requested-only or m_mode is BuildMode::requested or
+    // BuildMode::once; see rebuilds_unasked().
     bool materialized = false;
 
     // Whether `snapshot` is served, rather than only what the next build is
@@ -1423,7 +1441,8 @@ class BuildDirectoryTree::Impl {
         return;
       }
       for (auto& [output, declared] : m_outputs) {
-        if (!Manifest::is_report(declared.command.action)) {
+        if (!Manifest::is_report(declared.command.action) &&
+            !declared.requested_only) {
           declared.materialized = true;
           outputs.push_back(output);
         }
@@ -1434,6 +1453,12 @@ class BuildDirectoryTree::Impl {
     for (const Path& output : outputs) {
       start_build(output, std::nullopt);
     }
+  }
+
+  [[nodiscard]] bool is_requested_only(const Path& path) {
+    const std::lock_guard lock(m_mutex);
+    const Output* const declared = find_output(path);
+    return declared != nullptr && declared->requested_only;
   }
 
   // Passes on every change but the rewrite of a `tracing` output. Reading the
@@ -1938,8 +1963,8 @@ class BuildDirectoryTree::Impl {
            m_generated.contains(output) && !m_active_builds.contains(output);
   }
 
-  // Whether every declared output but a report is treated as opened: with
-  // BuildMode::all, once started.
+  // Whether every declared output but a report or a requested-only one is
+  // treated as opened: with BuildMode::all, once started.
   // @pre m_mutex is held.
   [[nodiscard]] bool builds_everything() const {
     return m_mode == BuildMode::all && m_started;
@@ -1948,10 +1973,10 @@ class BuildDirectoryTree::Impl {
   // Whether a change to the inputs of @a declared, the output at @a output - or
   // a failure of its build - builds it again without anyone opening it. A
   // generated manifest always is, as the rules it declares are needed to look
-  // anything up beneath it. Otherwise one materialized is, unless only what is
-  // opened is built (BuildMode::requested or BuildMode::once) - or, with
-  // BuildMode::predicted, a build of it nobody waited on has gone unread for
-  // m_unread_timeout.
+  // anything up beneath it. Otherwise one materialized is, unless it is
+  // requested-only or only what is opened is built (BuildMode::requested or
+  // BuildMode::once) - or, with BuildMode::predicted, a build of it nobody
+  // waited on has gone unread for m_unread_timeout.
   // @pre m_mutex is held.
   [[nodiscard]] bool rebuilds_unasked(const Path& output,
                                       const Output& declared) const {
@@ -1959,7 +1984,8 @@ class BuildDirectoryTree::Impl {
       return true;
     }
     return m_mode != BuildMode::requested && m_mode != BuildMode::once &&
-           !unread_too_long(declared) && declared.materialized;
+           !declared.requested_only && !unread_too_long(declared) &&
+           declared.materialized;
   }
 
   // Whether, with BuildMode::predicted, a build of @a output nobody waited on
@@ -3462,7 +3488,10 @@ class BuildDirectoryTree::Impl {
   // appears unbuilt, a removed rule's output disappears, and an output whose
   // command changed goes stale (rebuilt unasked if opened, see
   // rebuilds_unasked()). Outputs whose rule is unchanged keep their built
-  // content, unless they read one that was added, removed or changed.
+  // content, unless they read one that was added, removed or changed - as do
+  // those that only became requested-only or stopped being so, though one out
+  // of date that would have been rebuilt unasked, had it not been
+  // requested-only, is now.
   //
   // A path that more than one rule claims is shown, with its placeholder, but
   // has no command: it is removed as an output, if it was one, and added again
@@ -3473,6 +3502,8 @@ class BuildDirectoryTree::Impl {
     std::vector<Path> removed;
     std::vector<Path> added;
     std::vector<Path> changed;
+    // Outputs that were requested-only, but are now to be built unasked.
+    std::vector<Path> no_longer_requested_only;
     // Paths that more than one rule claims now, but did not before; and those
     // that more than one did, but none does now.
     std::vector<Path> now_conflicting;
@@ -3512,11 +3543,22 @@ class BuildDirectoryTree::Impl {
         for (const auto& [output, command] : commands) {
           const auto [it, is_new] = m_outputs.try_emplace(output);
           Output& declared = it->second;
+          const bool was_requested_only =
+              std::exchange(declared.requested_only,
+                            expansion.requested_only.contains(output));
+          const bool is_report = Manifest::is_report(command.action);
+          const bool unasked =
+              builds_everything() && !is_report && !declared.requested_only;
           if (!is_new && declared.command == command) {
+            if (was_requested_only && !declared.requested_only && !is_report) {
+              declared.materialized = declared.materialized || unasked;
+              if (rebuilds_unasked(output, declared)) {
+                no_longer_requested_only.push_back(output);
+              }
+            }
             continue;
           }
           declared.command = command;
-          const bool is_report = Manifest::is_report(command.action);
           if (is_new) {
             added.push_back(output);
             declared.stale = true;
@@ -3537,7 +3579,6 @@ class BuildDirectoryTree::Impl {
             now_status.push_back(output);
             continue;
           }
-          const bool unasked = builds_everything() && !is_report;
           declared.materialized = declared.materialized || unasked;
           // Invalidated below, which builds it if it is materialized.
           if (!is_new || unasked) {
@@ -3671,6 +3712,9 @@ class BuildDirectoryTree::Impl {
 
     // Outside the layout lock, since an unasked rebuild writes its result.
     invalidate(std::move(changed));
+    for (const Path& output : no_longer_requested_only) {
+      start_build(output, std::nullopt);
+    }
   }
 
   // Reloads the manifest if it may have changed, or matches its patterns
@@ -3916,6 +3960,10 @@ BuildDirectoryTree::ls_sync(const Path& path,
 
 void BuildDirectoryTree::start() const {
   m_impl->start();
+}
+
+bool BuildDirectoryTree::is_requested_only(const Path& path) const {
+  return m_impl->is_requested_only(path);
 }
 
 std::string BuildDirectoryTree::status_report() const {

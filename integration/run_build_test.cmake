@@ -3,7 +3,9 @@
 # through the mount, and one in a subdirectory - then exits. Checks that a
 # second run builds nothing, as the builds are kept; that a failing build
 # fails the run, built once however many read it, while the rest are still
-# copied; that directory outputs build at once; and that an output directory
+# copied; that directory outputs build at once; that outputs set to
+# `%build = requested` are built only for what reads them, and not copied; and
+# that an output directory
 # that is not empty, or `--output` left out, is refused. Every build appends a
 # line to a log of its own outside the source directory - its own, as builds
 # run at once and appends to one file can be lost - which is how the test
@@ -164,6 +166,32 @@ if(NOT rc EQUAL 0)
 endif()
 expect_file("directory outputs" "${WORK_DIR}/directories" left/file.txt "left\n")
 expect_file("directory outputs" "${WORK_DIR}/directories" right/file.txt "right\n")
+
+# An output set to `%build = requested` is built only if another reads it, and
+# is copied in neither case - nor is a directory holding nothing else.
+file(REMOVE_RECURSE "${LOG}")
+file(MAKE_DIRECTORY "${LOG}")
+file(WRITE "${SRC}/build.makebelieve"
+  "!log = run cmake -DLOG=${LOG} -DNAME=$name -DIN=%in -DOUT=%out -P build.cmake\n"
+  "    %build = requested\n"
+  "@/requested/deep/read.txt = !log input.txt\n"
+  "    name = read\n"
+  "@/requested/unread.txt = !log input.txt\n"
+  "    name = unread\n"
+  "@/requested/dir/** = run cmake -DLOG=${LOG} -DNAME=dir -DIN=input.txt -DOUT=%out/file.txt -P build.cmake\n"
+  "    %build = requested\n"
+  "@/eager.txt = !log @/requested/deep/read.txt\n"
+  "    name = eager\n"
+  "    %build = default\n")
+run_build("${BUILD_DIR}" --output "${WORK_DIR}/requested")
+if(NOT rc EQUAL 0)
+  list(APPEND FAILURES "a run with requested-only outputs failed (${rc}): ${error}")
+endif()
+expect_file("requested-only outputs" "${WORK_DIR}/requested" eager.txt "eager: read: input\n")
+expect_builds("requested-only outputs" "read;eager")
+if(EXISTS "${WORK_DIR}/requested/requested")
+  list(APPEND FAILURES "requested-only outputs, or their directories, were copied")
+endif()
 
 if(FAILURES)
   list(REMOVE_ITEM FAILURES "")

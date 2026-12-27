@@ -156,6 +156,11 @@ class Manifest {
     /// rule can be one.
     bool directory_output = false;
 
+    /// Whether the output is built only when something opens it, whichever
+    /// outputs are otherwise built unasked: its own `%build`, or else that of
+    /// the named rule it uses, is `requested`.
+    bool requested_only = false;
+
     [[nodiscard]] bool is_pattern() const { return pattern != nullptr; }
   };
 
@@ -257,6 +262,10 @@ class Manifest {
   /// and what follows the `=` - expands only the variables set under it and
   /// the names it captures, and leaves everything else, `$$` included when it
   /// sets and captures nothing, as it is.
+  ///
+  /// An indented `%build = requested` or `%build = default` line under an
+  /// output sets its Rule::requested_only, and one under a declaration that of
+  /// every output using it which does not set its own.
   ///
   /// The first word after any rule is expanded - or a `copy`'s whole path -
   /// to hold a capture, `*{name}`, `**{name}`, `*{name:regex}` or

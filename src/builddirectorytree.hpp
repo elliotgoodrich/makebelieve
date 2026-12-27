@@ -214,6 +214,11 @@ class BuildDirectoryTree : public DirectoryTree {
   ///   whose build failed is not built again on open until its inputs or rule
   ///   change: the open fails as the build did.
   ///
+  /// An output whose rule is requested-only (see
+  /// @link Manifest::Rule::requested_only) is built only when opened, in every
+  /// mode, as `BuildMode::requested` describes - but for a generated manifest,
+  /// which is kept up to date all the same.
+  ///
   /// Builds started unasked are nobody's request, so builds that someone does
   /// open overtake them in the coordinator's line for a permit.
   /// @pre @a source outlives this tree; it is observed for its whole life.
@@ -293,12 +298,19 @@ class BuildDirectoryTree : public DirectoryTree {
   /// a changed manifest, or a file a pattern comes to match - and rebuilds any
   /// whose inputs change, as it would an output that had been opened. A
   /// `tracing` or `status` output is left alone, as opening one is what brings
-  /// it up to date. Returns once the builds are started, without waiting for
-  /// them. Does nothing in another mode, or when called again.
+  /// it up to date, and so is a requested-only one. Returns once the builds are
+  /// started, without waiting for them. Does nothing in another mode, or when
+  /// called again.
   ///
   /// Call this once whatever serves the outputs to the commands that read
   /// them - the mount - is up, as their builds may open those outputs at once.
   void start() const;
+
+  /// Whether @a path is an output whose rule is requested-only - so whoever
+  /// opens every output, to build it, should leave it out. False for a path
+  /// inside a requested-only directory output, and for one more than one rule
+  /// claims.
+  [[nodiscard]] bool is_requested_only(const Path& path) const;
 
   /// What makebelieve is doing and what went wrong, as a `status` output
   /// holds it:
