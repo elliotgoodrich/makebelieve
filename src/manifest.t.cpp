@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "manifest.hpp"
 
+#include "buildmode.hpp"
+
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -16,6 +18,8 @@
 
 namespace {
 using makebelieve::Path;
+
+using makebelieve::BuildMode;
 
 using Action = makebelieve::Manifest::Action;
 
@@ -1174,6 +1178,147 @@ TEST(ManifestParse, ExplainsEachDirectoryOutputMistake) {
       copied.errors()[0].message.contains("which is a directory output"))
       << copied.errors()[0].message;
   EXPECT_EQ(copied.rules().size(), 1U);
+}
+
+// The `%build` of each output @a input declares, in order, having checked that
+// it declares them without a problem.
+std::vector<std::optional<BuildMode>> builds_of(
+    std::string_view input,
+    const makebelieve::Manifest::Context& context = {}) {
+  const makebelieve::Manifest manifest =
+      makebelieve::Manifest::parse(input, context);
+  for (const makebelieve::Manifest::Error& error : manifest.errors()) {
+    ADD_FAILURE() << input << error.line << ": " << error.message;
+  }
+  std::vector<std::optional<BuildMode>> builds;
+  for (const makebelieve::Manifest::Rule& rule : manifest.rules()) {
+    builds.push_back(rule.build);
+  }
+  return builds;
+}
+
+using Builds = std::vector<std::optional<BuildMode>>;
+
+TEST(ManifestBuild, ReadsEachValue) {
+  EXPECT_EQ(builds_of("@/a = run a %out\n    %build = requested\n"
+                      "@/b = capture b\n\t%build=predicted\n"
+                      "@/c = copy c.txt\n    %build = all\n"
+                      "@/d = run d %out\n    %build = default\n"
+                      "@/e = run e %out\n"
+                      "@/f/** = run f %out\n    %build = all\n"
+                      "@/g = status\n    %build = requested\n"),
+            (Builds{BuildMode::requested, BuildMode::predicted, BuildMode::all,
+                    std::nullopt, std::nullopt, BuildMode::all,
+                    BuildMode::requested}));
+}
+
+// A rule's `%build` is the default for each output using it, which an output's
+// own overrides - with `default`, for the mount's mode.
+TEST(ManifestBuild, AnOutputOverridesItsRule) {
+  EXPECT_EQ(builds_of("!cc = run cc $flags %in -o %out\n"
+                      "    %build = requested\n"
+                      "    flags = -O2\n"
+                      "!ld = run ld %in -o %out\n"
+                      "    %build = default\n"
+                      "@/a.o = !cc a.c\n"
+                      "@/b.o = !cc b.c\n    %build = default\n"
+                      "@/c.o = !cc c.c\n    flags = -O0\n    %build = all\n"
+                      "@/app = !ld a.o\n"
+                      "@/lib = !ld b.o\n    %build = predicted\n"),
+            (Builds{BuildMode::requested, std::nullopt, BuildMode::all,
+                    std::nullopt, BuildMode::predicted}));
+}
+
+// It is no variable, so what the line says is as it would be without it - a
+// `$$` is only a `$` on a line that sets or captures something.
+TEST(ManifestBuild, LeavesTheCommandAlone) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "@/a = run echo $$ $HOME > %out\n    %build = all\n");
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 1U);
+  EXPECT_EQ(manifest.rules()[0].command, "echo $$ $HOME > %out");
+}
+
+TEST(ManifestBuild, APatternGivesItToEachMatch) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "!cc = run cc %in -o %out\n    %build = requested\n"
+      "@/$name.o = !cc src/*{name}.c\n"
+      "@/$name.txt = copy src/*{name}.md\n    %build = all\n");
+  ASSERT_TRUE(manifest.errors().empty()) << manifest.errors()[0].message;
+  ASSERT_EQ(manifest.rules().size(), 2U);
+  const auto object =
+      makebelieve::Manifest::instantiate(manifest.rules()[0], "src/a.c");
+  ASSERT_TRUE(object.has_value());
+  EXPECT_EQ(object->build, BuildMode::requested);
+  const auto text =
+      makebelieve::Manifest::instantiate(manifest.rules()[1], "src/a.md");
+  ASSERT_TRUE(text.has_value());
+  EXPECT_EQ(text->build, BuildMode::all);
+}
+
+// Its value may be a variable the import of its manifest sets, which counts as
+// using that variable, and a rule from above the import brings its own.
+TEST(ManifestBuild, TakesWhatItsImportSets) {
+  const makebelieve::Manifest importer = makebelieve::Manifest::parse(
+      "!cc = run cc %in -o %out\n    %build = requested\n"
+      "@/x/ = import x.makebelieve\n    when = all\n");
+  ASSERT_TRUE(importer.errors().empty()) << importer.errors()[0].message;
+  ASSERT_EQ(importer.imports().size(), 1U);
+  makebelieve::Manifest::Context context{
+      .prefix = "x",
+      .directory = {},
+      .variables = {{"when", "all"}, {"usual", "default"}},
+      .rules = importer.imports()[0].rules};
+  constexpr std::string_view k_input =
+      "!ld = run ld %in -o %out\n    %build = ${when}\n"
+      "@/a = run a %out\n    %build = $when\n"
+      "@/b.o = !cc b.c\n"
+      "@/c.o = !cc c.c\n    %build = $usual\n"
+      "@/d = !ld d.o\n";
+  EXPECT_EQ(builds_of(k_input, context),
+            (Builds{BuildMode::all, BuildMode::requested, std::nullopt,
+                    BuildMode::all}));
+  EXPECT_EQ(makebelieve::Manifest::parse(k_input, context).used_variables(),
+            (std::set<std::string, std::less<>>{"usual", "when"}));
+
+  context.variables["when"] = "sometimes";
+  const makebelieve::Manifest bad = makebelieve::Manifest::parse(
+      "@/a = run a %out\n    %build = $when\n", context);
+  ASSERT_EQ(bad.errors().size(), 1U);
+  EXPECT_EQ(bad.errors()[0].line, 2U);
+  EXPECT_TRUE(bad.errors()[0].message.contains("not `sometimes`"))
+      << bad.errors()[0].message;
+}
+
+TEST(ManifestBuild, RejectsMistakesOnTheirOwnLine) {
+  struct Case {
+    std::string_view input;
+    std::size_t line;
+    std::string_view message;
+  };
+  const std::vector<Case> cases = {
+      {"@/a = run a %out\n    %build = once\n", 2, "not `once`"},
+      {"@/a = run a %out\n    %build = All\n", 2, "not `All`"},
+      {"@/a = run a %out\n    %build =\n", 2, "not ``"},
+      {"@/a = run a %out\n    %build = $when\n", 2, "not `$when`"},
+      {"@/a = run a %out\n    %build\n", 2, "expected `<variable> = <value>`"},
+      {"@/a = run a %out\n    %build = all\n    %build = all\n", 3,
+       "`%build` is already set"},
+      {"!r = run a %out\n    %build = never\n", 2, "not `never`"},
+      {"!r = run a %out\n    %build = all\n    %build = default\n", 3,
+       "`%build` is already set"},
+      {"@/a/ = import a.makebelieve\n    %build = all\n", 2,
+       "an import cannot set `%build`"},
+  };
+  for (const auto& [input, line, message] : cases) {
+    const makebelieve::Manifest manifest = makebelieve::Manifest::parse(input);
+    ASSERT_EQ(manifest.errors().size(), 1U) << input;
+    EXPECT_EQ(manifest.errors()[0].line, line) << input;
+    EXPECT_TRUE(manifest.errors()[0].message.contains(message))
+        << input << manifest.errors()[0].message;
+    EXPECT_TRUE(manifest.rules().empty()) << input;
+    EXPECT_TRUE(manifest.imports().empty()) << input;
+  }
 }
 
 }  // namespace

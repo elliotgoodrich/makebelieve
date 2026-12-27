@@ -3,13 +3,13 @@
 
 #include "path.hpp"
 
+#include "buildmode.hpp"
 #include "commandrunner.hpp"
 #include "directorytree.hpp"
 #include "manifest.hpp"
 
 #include <chrono>
 #include <cstddef>
-#include <cstdint>
 #include <exception>
 #include <expected>
 #include <filesystem>
@@ -23,23 +23,6 @@ namespace makebelieve {
 
 class BuildCache;
 class BuildCoordinator;
-
-/// Which outputs a @link BuildDirectoryTree builds without being asked, as
-/// `mount --build=` names them. Opening an output builds it if it is not up
-/// to date, and waits, whichever is chosen.
-enum class BuildMode : std::uint8_t {
-  /// None: an output is built only when opened while not up to date.
-  requested,
-  /// Those opened at least once, rebuilt as their inputs change.
-  predicted,
-  /// Every output, as soon as it is declared.
-  all,
-  /// As `requested`, but a build that fails stands until one of its inputs,
-  /// or its rule, changes: opening its output meanwhile fails as that build
-  /// did, rather than building it again. For building everything once, where
-  /// whatever reads a failing output should not run its command again.
-  once,
-};
 
 /// @class BuildDirectoryTree
 /// A `DirectoryTree` whose contents are the outputs declared in a
@@ -89,7 +72,7 @@ enum class BuildMode : std::uint8_t {
 ///
 /// It then observes @a source for the rest of its life, recording the inputs
 /// each build reads, so a change to one of those inputs rebuilds the outputs
-/// that depend on it: at once or on the next open, as its BuildMode sets. An
+/// that depend on it: at once or on the next open, as their BuildMode sets. An
 /// output opened before whose build is abandoned is given a new mtime at
 /// once, telling subscribers it changed, as is one whose rebuild waits for its
 /// next open - unless left unread too long, as the constructor describes; one
@@ -105,6 +88,8 @@ enum class BuildMode : std::uint8_t {
 /// output appears unbuilt, a removed rule's output disappears (with any
 /// directories left empty), and an output whose command changed is rebuilt as
 /// if an input had changed. Outputs whose rule is unchanged keep their content.
+/// Nor does one whose `%build` alone changed go out of date, or leave the
+/// cache: it is only built, or not, as its new mode says from then on.
 /// A manifest that cannot be read, or has any line @link Manifest::parse
 /// rejects, is not applied: the current rules stay in force until it is fixed.
 ///
@@ -179,8 +164,8 @@ class BuildDirectoryTree : public DirectoryTree {
   /// there are from the start.
   using BuildFailureHandler = std::function<void(const std::string& report)>;
 
-  /// How long, with `BuildMode::predicted`, a build nobody waited on may go
-  /// unread before its output stops being rebuilt unasked, unless told.
+  /// How long a build of a `BuildMode::predicted` output that nobody waited on
+  /// may go unread before that output stops being rebuilt unasked, unless told.
   static constexpr std::chrono::milliseconds k_default_unread_timeout =
       std::chrono::minutes(1);
 
@@ -192,7 +177,8 @@ class BuildDirectoryTree : public DirectoryTree {
   /// given, except that a manifest removed later leaves an empty tree until it
   /// is written back. Builds are kept in @a cache, if given, and restored from
   /// it. Each build that fails is told to @a on_build_failure, if given.
-  /// Builds unasked the outputs @a mode names:
+  /// Builds each output unasked as its `%build` in the manifest says, or
+  /// otherwise as @a mode does:
   ///
   /// - `BuildMode::requested`: an output whose input changes is marked out of
   ///   date, and if it was opened before, given a new mtime, which tells its
@@ -208,11 +194,12 @@ class BuildDirectoryTree : public DirectoryTree {
   ///   build's included, so what a rebuilt output reads is kept up to date
   ///   with it.
   /// - `BuildMode::all`: as `BuildMode::predicted` until start() is called,
-  ///   then every declared output is treated as already opened, as start()
-  ///   describes.
+  ///   then built and kept so without being opened, as start() describes.
   /// - `BuildMode::once`: as `BuildMode::requested`, except that an output
   ///   whose build failed is not built again on open until its inputs or rule
-  ///   change: the open fails as the build did.
+  ///   change: the open fails as the build did. That goes for every output of
+  ///   the tree, whatever its `%build`; and one whose `%build` is `predicted`
+  ///   is built only when opened too, as nothing is built for later reads.
   ///
   /// Builds started unasked are nobody's request, so builds that someone does
   /// open overtake them in the coordinator's line for a permit.
@@ -287,18 +274,28 @@ class BuildDirectoryTree : public DirectoryTree {
   /// @a context says it cannot let wait.
   [[nodiscard]] OpenSender open(Path path,
                                 const OpenContext& context = {}) const override;
-  /// With `BuildMode::all`, treats every declared output as already opened:
-  /// starts building each that is not up to date, so it is in place before
-  /// anyone opens it, and does the same for every output declared later - by
-  /// a changed manifest, or a file a pattern comes to match - and rebuilds any
-  /// whose inputs change, as it would an output that had been opened. A
-  /// `tracing` or `status` output is left alone, as opening one is what brings
-  /// it up to date. Returns once the builds are started, without waiting for
-  /// them. Does nothing in another mode, or when called again.
+
+  /// Starts building each output whose mode is `BuildMode::all` - its own
+  /// `%build`, or else the tree's - that is not up to date, so it is in place
+  /// before anyone opens it. From then on does the same for every such output
+  /// declared later - by a changed manifest, or a file a pattern comes to match
+  /// - or whose mode becomes that, and rebuilds any whose inputs change,
+  /// whether or not it was ever opened. The outputs a generated manifest
+  /// declares are not declared until it is built, so one whose `%build` holds
+  /// it back holds them back too. A `tracing` or
+  /// `status` output is left alone, as opening one is what brings it up to
+  /// date. Returns once the builds are started, without waiting for them. Does
+  /// nothing when called again.
   ///
   /// Call this once whatever serves the outputs to the commands that read
   /// them - the mount - is up, as their builds may open those outputs at once.
   void start() const;
+
+  /// Whether @a path is an output built only when opened - its mode is
+  /// `BuildMode::requested` - or lies in a directory output that is, whether or
+  /// not it has been built. One that several rules claim is if they all say so.
+  /// Builds nothing, and waits for nothing.
+  [[nodiscard]] bool is_requested(const Path& path) const;
 
   /// What makebelieve is doing and what went wrong, as a `status` output
   /// holds it:
