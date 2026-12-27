@@ -4,8 +4,9 @@
 # second run builds nothing, as the builds are kept; that a failing build
 # fails the run, built once however many read it, while the rest are still
 # copied; that `%build` says what is built and copied; that directory outputs
-# build at once; and that an output directory that is not empty, or `--output`
-# left out, is refused. Every build appends a
+# build at once; that the outputs of a generated manifest are copied; and that
+# an output directory that is not empty, or `--output` left out, is refused.
+# Every build appends a
 # line to a log of its own outside the source directory - its own, as builds
 # run at once and appends to one file can be lost - which is how the test
 # counts them.
@@ -209,6 +210,55 @@ if(NOT rc EQUAL 0)
 endif()
 expect_file("directory outputs" "${WORK_DIR}/directories" left/file.txt "left\n")
 expect_file("directory outputs" "${WORK_DIR}/directories" right/file.txt "right\n")
+
+# The outputs of a generated manifest are copied by a clean run, even though
+# the directory they are in holds nothing else, so nothing in it is known until
+# the manifest is built.
+file(WRITE "${SRC}/gen.txt" "@/a.txt = copy input.txt\n@/b.txt = copy input.txt\n")
+file(WRITE "${SRC}/build.makebelieve"
+  "@/obj/gen.makebelieve = copy gen.txt\n"
+  "@/nested/out/ = import @/obj/gen.makebelieve\n"
+  "    %cwd = .\n")
+run_build("${WORK_DIR}/generated-out" --output "${WORK_DIR}/generated")
+if(NOT rc EQUAL 0)
+  list(APPEND FAILURES "generated manifest run failed (${rc}): ${error}")
+endif()
+file(READ "${SRC}/gen.txt" generated_text)
+expect_file("generated manifest" "${WORK_DIR}/generated" obj/gen.makebelieve
+  "${generated_text}")
+expect_file("generated manifest" "${WORK_DIR}/generated" nested/out/a.txt "input\n")
+expect_file("generated manifest" "${WORK_DIR}/generated" nested/out/b.txt "input\n")
+
+# So are those of one that another declares, and is left out itself.
+file(WRITE "${SRC}/outer.txt"
+  "@/inner.makebelieve = copy gen.txt\n    %build = requested\n")
+file(WRITE "${SRC}/build.makebelieve"
+  "@/outer.makebelieve = copy outer.txt\n"
+  "@/a/ = import @/z/inner.makebelieve\n"
+  "    %cwd = .\n"
+  "@/z/ = import @/outer.makebelieve\n"
+  "    %cwd = .\n")
+run_build("${WORK_DIR}/chained-out" --output "${WORK_DIR}/chained")
+if(NOT rc EQUAL 0)
+  list(APPEND FAILURES "chained manifests run failed (${rc}): ${error}")
+endif()
+expect_file("chained manifests" "${WORK_DIR}/chained" a/a.txt "input\n")
+expect_file("chained manifests" "${WORK_DIR}/chained" a/b.txt "input\n")
+if(EXISTS "${WORK_DIR}/chained/z")
+  list(APPEND FAILURES "a `requested` generated manifest was copied")
+endif()
+
+# One that fails to build fails the run.
+file(WRITE "${SRC}/build.makebelieve"
+  "@/obj/gen.makebelieve = run cmake -E false\n"
+  "@/out/ = import @/obj/gen.makebelieve\n")
+run_build("${WORK_DIR}/ungenerated-out" --output "${WORK_DIR}/ungenerated")
+if(rc EQUAL 0)
+  list(APPEND FAILURES "a run with a failing generated manifest succeeded")
+endif()
+if(NOT error MATCHES "@/obj/gen.makebelieve")
+  list(APPEND FAILURES "a failing generated manifest was not named: ${error}")
+endif()
 
 if(FAILURES)
   list(REMOVE_ITEM FAILURES "")

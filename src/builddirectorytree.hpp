@@ -37,11 +37,13 @@ class BuildCoordinator;
 /// reports size 1, otherwise the size of its last build.
 ///
 /// What is in a directory output is not known until it is built, nor what is
-/// in the directory of outputs a generated manifest fills - nor whether that
-/// directory is there at all. So such an output holds looks there, for a
-/// requester, until it is up to date: a status() or open() of anything inside
-/// the directory, an ls() of it or of anything inside it and, for a generated
-/// manifest, a status() of the directory itself. The wait is the one an open
+/// in the directory of outputs a generated manifest fills, though either
+/// directory is there from the start, for whatever walks the tree to find. So
+/// such an output holds looks there, for a requester, until it is up to date:
+/// a status() or open() of anything inside the directory, and an ls() of it or
+/// of anything inside it, but not a status() of the directory itself - unless
+/// it is a generated manifest's with a file declared in its place, or one it
+/// shares with a directory output. The wait is the one an open
 /// of that output by the same requester would make: it starts its build if it
 /// needs one, joins one under way, gives a build's permit back while that
 /// build's command waits, fails with `std::errc::resource_deadlock_would_occur`
@@ -50,7 +52,9 @@ class BuildCoordinator;
 /// a build's command depends on that output, as an open of it would. A look by
 /// the output's own build is not held, as it would only wait on itself, nor is
 /// a status() or ls() on nobody's behalf. One held by several outputs waits on
-/// each, outermost first.
+/// each, outermost first, as building one may declare the next; and a generated
+/// manifest that another may declare is itself looked for first, so what holds
+/// that look holds this one.
 ///
 /// Each build is one generation of its output, run through a
 /// @link BuildCoordinator, which is what an `open` waits through. An open
