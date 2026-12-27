@@ -3,6 +3,7 @@
 
 #include "buildcache.hpp"
 #include "buildcoordinator.hpp"
+#include "buildmode.hpp"
 #include "buildpermits.hpp"
 #include "dependencyindex.hpp"
 #include "directorytreeutil.hpp"
@@ -308,13 +309,28 @@ struct Claim {
   // the path. Empty for a simple rule.
   Path matched;
 
-  [[nodiscard]] friend bool operator==(const Claim&, const Claim&) = default;
+  // When the rule says to build it, or nullopt for the mount's mode.
+  std::optional<BuildMode> build;
+
+  // Whether they claim the same thing, whenever they would build it.
+  [[nodiscard]] friend bool operator==(const Claim& a, const Claim& b) {
+    return std::tie(a.command, a.file, a.line, a.rule, a.matched) ==
+           std::tie(b.command, b.file, b.line, b.rule, b.matched);
+  }
 };
 
 // What a manifest's rules declare, given the files their patterns match.
 struct Expansion {
-  // Each path exactly one rule claims, mapped to the command that builds it.
-  std::map<Path, Command> commands;
+  // An output as its rule declares it: the command that builds it, and when
+  // to, or nullopt for the mount's mode. Apart, so that changing when an output
+  // is built is no change to what it is built by.
+  struct Declaration {
+    Command command;
+    std::optional<BuildMode> build;
+  };
+
+  // Each path exactly one rule claims, mapped to what that rule declares.
+  std::map<Path, Declaration> declarations;
 
   // Each path more than one rule claims, mapped to every claim on it in line
   // order. Nothing builds it, and opening it fails.
@@ -633,7 +649,8 @@ Expansion expand_rules(const DirectoryTree& source,
               .file = rule.file,
               .line = rule.line,
               .rule = rule.text,
-              .matched = std::move(matched)});
+              .matched = std::move(matched),
+              .build = rule.build});
   };
   for (const Manifest::Rule& rule : rules) {
     if (!rule.is_pattern()) {
@@ -716,7 +733,10 @@ Expansion expand_rules(const DirectoryTree& source,
       }
     }
     if (all.size() == 1) {
-      expansion.commands.emplace(output, std::move(all.front().command));
+      expansion.declarations.emplace(
+          output,
+          Expansion::Declaration{.command = std::move(all.front().command),
+                                 .build = all.front().build});
       continue;
     }
     std::ranges::sort(all, [](const Claim& a, const Claim& b) {
@@ -826,15 +846,16 @@ class BuildDirectoryTree::Impl {
   // from m_outputs, as a build outlives its output's rule.
   std::map<Path, ActiveBuild> m_active_builds;
 
-  // Which outputs are built unasked, though BuildMode::all acts as
-  // BuildMode::predicted until m_started; see builds_everything().
+  // When outputs with no `%build` of their own are built, though
+  // BuildMode::all acts as BuildMode::predicted until m_started; see mode_of()
+  // and is_always_built().
   const BuildMode m_mode;
 
   // Whether start() has been called.
   bool m_started = false;
 
-  // With BuildMode::predicted, how long a build nobody waited on may go
-  // unread before its output stops being rebuilt unasked.
+  // How long a build of a BuildMode::predicted output that nobody waited on may
+  // go unread before that output stops being rebuilt unasked.
   const std::chrono::steady_clock::duration m_unread_timeout;
 
   // The id of the last build started, which ties the arrow drawn from the open
@@ -955,15 +976,21 @@ class BuildDirectoryTree::Impl {
     // match as they change.
     Command command;
 
+    // When its rule says to build it, or nullopt for m_mode; see mode_of().
+    std::optional<BuildMode> build;
+
     // Whether it needs (re)building: every output but a `status` output, which
     // nobody builds, starts stale; a successful build clears it, an input
     // change marks it stale again.
     bool stale = false;
 
-    // Whether it has been opened - or, with BuildMode::all, is anything but a
-    // report - so that an input change rebuilds it unasked unless m_mode is
-    // BuildMode::requested or BuildMode::once; see rebuilds_unasked().
-    bool materialized = false;
+    // Whether it has been opened, so that an input change rebuilds it unasked
+    // if its mode is BuildMode::predicted, for one; see rebuilds_unasked().
+    bool opened = false;
+
+    // Whether it is built, and rebuilt, whether or not it was ever opened, as
+    // is_always_built() last gave it.
+    bool always_built = false;
 
     // Whether `snapshot` is served, rather than only what the next build is
     // compared against: what an earlier run left, whose record no longer held.
@@ -974,8 +1001,9 @@ class BuildDirectoryTree::Impl {
     std::uint64_t generation = 0;
 
     // When it was first built, since it was last opened, by a build nobody
-    // waited on - with BuildMode::predicted, the start of the time it has to be
-    // read in to go on being rebuilt unasked. Opening it clears it.
+    // waited on while its mode was BuildMode::predicted: the start of the time
+    // it has to be read in to go on being rebuilt unasked. Opening it clears
+    // it.
     std::optional<std::chrono::steady_clock::time_point> unread_since;
 
     // The hash of its content as served, kept while there is a cache, so a
@@ -1419,12 +1447,12 @@ class BuildDirectoryTree::Impl {
     std::vector<Path> outputs;
     {
       const std::lock_guard lock(m_mutex);
-      if (std::exchange(m_started, true) || m_mode != BuildMode::all) {
+      if (std::exchange(m_started, true)) {
         return;
       }
       for (auto& [output, declared] : m_outputs) {
-        if (!Manifest::is_report(declared.command.action)) {
-          declared.materialized = true;
+        declared.always_built = is_always_built(declared);
+        if (declared.always_built) {
           outputs.push_back(output);
         }
       }
@@ -1434,6 +1462,24 @@ class BuildDirectoryTree::Impl {
     for (const Path& output : outputs) {
       start_build(output, std::nullopt);
     }
+  }
+
+  [[nodiscard]] bool is_requested(const Path& path) {
+    const std::lock_guard lock(m_mutex);
+    if (const auto claims = m_conflicts.find(path);
+        claims != m_conflicts.end()) {
+      return std::ranges::all_of(claims->second, [this](const Claim& claim) {
+        return mode_of(claim.build) == BuildMode::requested;
+      });
+    }
+    const Output* declared = find_output(path);
+    if (declared == nullptr) {
+      if (const std::optional<Path> output = directory_output_of(path)) {
+        declared = find_output(*output);
+      }
+    }
+    return declared != nullptr &&
+           mode_of(declared->build) == BuildMode::requested;
   }
 
   // Passes on every change but the rewrite of a `tracing` output. Reading the
@@ -1796,7 +1842,7 @@ class BuildDirectoryTree::Impl {
           declared->command.action == Manifest::Action::Status) {
         return wait;
       }
-      declared->materialized = true;
+      declared->opened = true;
       declared->unread_since.reset();
 
       // Never in flight: only a change, which ends it, lets it build again.
@@ -1938,36 +1984,52 @@ class BuildDirectoryTree::Impl {
            m_generated.contains(output) && !m_active_builds.contains(output);
   }
 
-  // Whether every declared output but a report is treated as opened: with
-  // BuildMode::all, once started.
+  // The mode of an output whose rule asks for @a build: that, or m_mode without
+  // one. With BuildMode::once nothing is built for later reads, so there
+  // BuildMode::predicted is no different.
+  [[nodiscard]] BuildMode mode_of(std::optional<BuildMode> build) const {
+    if (m_mode == BuildMode::once && build == BuildMode::predicted) {
+      return m_mode;
+    }
+    return build.value_or(m_mode);
+  }
+
+  // Whether @a declared, the output at @a output, is built whether or not it is
+  // ever opened: once started, if its mode is BuildMode::all and it is no
+  // report.
   // @pre m_mutex is held.
-  [[nodiscard]] bool builds_everything() const {
-    return m_mode == BuildMode::all && m_started;
+  [[nodiscard]] bool is_always_built(const Output& declared) const {
+    return m_started && !Manifest::is_report(declared.command.action) &&
+           mode_of(declared.build) == BuildMode::all;
   }
 
   // Whether a change to the inputs of @a declared, the output at @a output - or
   // a failure of its build - builds it again without anyone opening it. A
   // generated manifest always is, as the rules it declares are needed to look
-  // anything up beneath it. Otherwise one materialized is, unless only what is
-  // opened is built (BuildMode::requested or BuildMode::once) - or, with
-  // BuildMode::predicted, a build of it nobody waited on has gone unread for
-  // m_unread_timeout.
+  // anything up beneath it, as is one built without being opened at all.
+  // Otherwise one that has been opened is, unless its mode is to build it only
+  // when opened (BuildMode::requested or BuildMode::once) - or is
+  // BuildMode::predicted, and a build of it nobody waited on has gone unread
+  // for m_unread_timeout.
   // @pre m_mutex is held.
   [[nodiscard]] bool rebuilds_unasked(const Path& output,
                                       const Output& declared) const {
-    if (m_generated.contains(output)) {
+    if (m_generated.contains(output) || declared.always_built) {
       return true;
     }
-    return m_mode != BuildMode::requested && m_mode != BuildMode::once &&
-           !unread_too_long(declared) && declared.materialized;
+    const BuildMode mode = mode_of(declared.build);
+    return mode != BuildMode::requested && mode != BuildMode::once &&
+           !unread_too_long(declared) && declared.opened;
   }
 
-  // Whether, with BuildMode::predicted, a build of @a output nobody waited on
-  // has gone unread for m_unread_timeout - so whoever watches it was told it
-  // changed when that build was published, and has not read it since.
+  // Whether the mode of @a output is BuildMode::predicted and a build of it
+  // nobody waited on has gone unread for m_unread_timeout - so whoever watches
+  // it was told it changed when that build was published, and has not read it
+  // since.
   // @pre m_mutex is held.
   [[nodiscard]] bool unread_too_long(const Output& output) const {
-    return m_mode == BuildMode::predicted && output.unread_since.has_value() &&
+    return mode_of(output.build) == BuildMode::predicted &&
+           output.unread_since.has_value() &&
            std::chrono::steady_clock::now() - *output.unread_since >=
                m_unread_timeout;
   }
@@ -2004,7 +2066,7 @@ class BuildDirectoryTree::Impl {
     const std::optional<Path> output = directory_output_of(path.parent());
     if (output.has_value()) {
       Output& declared = m_outputs.at(*output);
-      declared.materialized = true;
+      declared.opened = true;
       declared.unread_since.reset();
     }
     return output.has_value();
@@ -2084,8 +2146,9 @@ class BuildDirectoryTree::Impl {
     return launch;
   }
 
-  // Starts @a output's build if it is declared, stale and idle, traced as
-  // asked for by @a origin's span.
+  // Starts @a output's build if it is declared, stale and idle, and its last
+  // did not leave a failure that stands, traced as asked for by @a origin's
+  // span.
   // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   void start_build(const Path& output, std::optional<TraceLane> origin) {
     std::optional<Launch> launch;
@@ -2093,7 +2156,8 @@ class BuildDirectoryTree::Impl {
       const std::lock_guard lock(m_mutex);
       Output* const declared = find_output(output);
       if (declared == nullptr || !declared->stale ||
-          m_active_builds.contains(output)) {
+          m_active_builds.contains(output) ||
+          (declared->failure.has_value() && declared->failure->stands)) {
         return;
       }
       launch = claim_build(output, *declared, ActiveBuild());
@@ -2241,7 +2305,8 @@ class BuildDirectoryTree::Impl {
       // published - to show they still want it. Before it is published, so a
       // read of what it built counts.
       if (Output* const declared = find_output(output);
-          declared != nullptr && m_mode == BuildMode::predicted && !abandoned &&
+          declared != nullptr &&
+          mode_of(declared->build) == BuildMode::predicted && !abandoned &&
           !is_waited_on(build) && !declared->unread_since.has_value()) {
         declared->unread_since = std::chrono::steady_clock::now();
       }
@@ -3458,21 +3523,26 @@ class BuildDirectoryTree::Impl {
     apply_rules(expand_rules(m_source, m_rules));
   }
 
-  // Brings the declared outputs in line with @a commands: a new rule's output
+  // Brings the declared outputs in line with @a expansion: a new rule's output
   // appears unbuilt, a removed rule's output disappears, and an output whose
-  // command changed goes stale (rebuilt unasked if opened, see
-  // rebuilds_unasked()). Outputs whose rule is unchanged keep their built
-  // content, unless they read one that was added, removed or changed.
+  // command changed goes stale (rebuilt unasked as rebuilds_unasked() says).
+  // Outputs whose command is unchanged keep their built content, unless they
+  // read one that was added, removed or changed - but one now to be built
+  // without being opened, that was not before, is built if it is out of date.
   //
   // A path that more than one rule claims is shown, with its placeholder, but
   // has no command: it is removed as an output, if it was one, and added again
   // once only one rule claims it.
   // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void apply_rules(Expansion expansion) {
-    const std::map<Path, Command>& commands = expansion.commands;
+    const std::map<Path, Expansion::Declaration>& declarations =
+        expansion.declarations;
     std::vector<Path> removed;
     std::vector<Path> added;
     std::vector<Path> changed;
+    // Outputs whose command is unchanged, but that are now to be built without
+    // being opened.
+    std::vector<Path> now_always_built;
     // Paths that more than one rule claims now, but did not before; and those
     // that more than one did, but none does now.
     std::vector<Path> now_conflicting;
@@ -3492,11 +3562,11 @@ class BuildDirectoryTree::Impl {
       {
         const std::lock_guard lock(m_mutex);
         for (const auto& [output, declared] : m_outputs) {
-          const auto command = commands.find(output);
+          const auto declaration = declarations.find(output);
           // One that was a file but is now a directory, or the other way about,
           // is added again as what it is now.
-          if (command == commands.end() ||
-              command->second.directory_output !=
+          if (declaration == declarations.end() ||
+              declaration->second.command.directory_output !=
                   declared.command.directory_output) {
             removed.push_back(output);
           }
@@ -3509,13 +3579,21 @@ class BuildDirectoryTree::Impl {
           m_dependencies.remove(output);
           m_outputs.erase(output);
         }
-        for (const auto& [output, command] : commands) {
+        for (const auto& [output, declaration] : declarations) {
+          const Command& command = declaration.command;
           const auto [it, is_new] = m_outputs.try_emplace(output);
           Output& declared = it->second;
+          declared.build = declaration.build;
           if (!is_new && declared.command == command) {
+            const bool was_always_built =
+                std::exchange(declared.always_built, is_always_built(declared));
+            if (declared.always_built && !was_always_built) {
+              now_always_built.push_back(output);
+            }
             continue;
           }
           declared.command = command;
+          declared.always_built = is_always_built(declared);
           const bool is_report = Manifest::is_report(command.action);
           if (is_new) {
             added.push_back(output);
@@ -3532,15 +3610,13 @@ class BuildDirectoryTree::Impl {
           if (command.action == Manifest::Action::Status) {
             // Built by nobody: it holds the report from now on.
             declared.stale = false;
-            declared.materialized = false;
+            declared.opened = false;
             declared.unread_since.reset();
             now_status.push_back(output);
             continue;
           }
-          const bool unasked = builds_everything() && !is_report;
-          declared.materialized = declared.materialized || unasked;
-          // Invalidated below, which builds it if it is materialized.
-          if (!is_new || unasked) {
+          // Invalidated below, which builds it if rebuilds_unasked() says so.
+          if (!is_new || declared.always_built) {
             changed.push_back(output);
           }
         }
@@ -3554,7 +3630,7 @@ class BuildDirectoryTree::Impl {
           }
         }
         for (const auto& [output, claims] : m_conflicts) {
-          if (!commands.contains(output) &&
+          if (!declarations.contains(output) &&
               !expansion.conflicts.contains(output)) {
             unclaimed.push_back(output);
           }
@@ -3562,11 +3638,11 @@ class BuildDirectoryTree::Impl {
         m_conflicts = std::move(expansion.conflicts);
         m_status_outputs.clear();
         m_directory_outputs.clear();
-        for (const auto& [output, command] : commands) {
-          if (command.action == Manifest::Action::Status) {
+        for (const auto& [output, declaration] : declarations) {
+          if (declaration.command.action == Manifest::Action::Status) {
             m_status_outputs.push_back(output);
           }
-          if (command.directory_output) {
+          if (declaration.command.directory_output) {
             m_directory_outputs.insert(output);
           }
         }
@@ -3602,7 +3678,7 @@ class BuildDirectoryTree::Impl {
         ensure_parent_directories(m_structure, output);
         // A directory output is an empty directory until it is built - and
         // looks inside it wait for that.
-        if (commands.at(output).directory_output) {
+        if (declarations.at(output).command.directory_output) {
           if (!m_structure.status_sync(output).has_value()) {
             m_structure.make_directory(output);
           }
@@ -3671,6 +3747,7 @@ class BuildDirectoryTree::Impl {
 
     // Outside the layout lock, since an unasked rebuild writes its result.
     invalidate(std::move(changed));
+    build_unasked(now_always_built);
   }
 
   // Reloads the manifest if it may have changed, or matches its patterns
@@ -3805,7 +3882,7 @@ class BuildDirectoryTree::Impl {
           // Even one whose build goes on: it may fail, and publish nothing. Not
           // one left unread too long, as its readers were told it changed
           // when the build they left unread was published.
-          if (declared->materialized && !unread_too_long(*declared)) {
+          if (declared->opened && !unread_too_long(*declared)) {
             touched.push_back(output);
           }
         } else if (!building) {
@@ -3830,12 +3907,18 @@ class BuildDirectoryTree::Impl {
       m_coordinator->stop(attempt);
     }
     touch(touched);
+    build_unasked(unasked);
+  }
 
-    // Called only from within on_source_change, whose span is what the
-    // rebuilds' arrows leave.
+  // Starts the build of each of @a outputs that needs one, as start_build()
+  // does. Called only from within on_source_change, whose span is what the
+  // builds' arrows leave.
+  // @pre No lock of the tree's is held.
+  // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
+  void build_unasked(const std::vector<Path>& outputs) {
     const std::optional<TraceLane> origin =
         g_tracer != nullptr ? std::optional(g_tracer->here()) : std::nullopt;
-    for (const Path& output : unasked) {
+    for (const Path& output : outputs) {
       start_build(output, origin);
     }
   }
@@ -3916,6 +3999,10 @@ BuildDirectoryTree::ls_sync(const Path& path,
 
 void BuildDirectoryTree::start() const {
   m_impl->start();
+}
+
+bool BuildDirectoryTree::is_requested(const Path& path) const {
+  return m_impl->is_requested(path);
 }
 
 std::string BuildDirectoryTree::status_report() const {

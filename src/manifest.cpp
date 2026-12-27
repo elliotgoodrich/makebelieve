@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "manifest.hpp"
 
+#include "buildmode.hpp"
 #include "path.hpp"
 
 #include <boost_unordered.hpp>
@@ -43,6 +44,8 @@ struct Manifest::Scope {
     // The variables its body names, and the values of those given a default.
     std::set<std::string, std::less<>> variables;
     Bindings defaults;
+    // Its `%build`, for each use without its own.
+    std::optional<BuildMode> build;
     // Whether its body holds a `%in` for a use's argument.
     bool takes_input;
     std::size_t line;
@@ -581,6 +584,26 @@ using Declared = Manifest::Scope::Declared;
 // The name an indented line under an import gives its working directory.
 constexpr std::string_view k_cwd_name = "%cwd";
 
+// The name an indented line under an output or a rule says when to build with,
+// and its value for doing so as the mount says.
+constexpr std::string_view k_build_name = "%build";
+constexpr std::string_view k_build_default = "default";
+
+// Takes `%build` out of @a bindings, whose value is known to be a valid one,
+// and returns the mode it sets - or, without one, @a otherwise.
+std::optional<BuildMode> take_build(Bindings& bindings,
+                                    std::optional<BuildMode> otherwise) {
+  const auto it = bindings.find(k_build_name);
+  if (it == bindings.end()) {
+    return otherwise;
+  }
+  // Nothing for `default`, which overrides `otherwise` too.
+  const std::optional<BuildMode> build =
+      BuildModeUtil::from_string(it->second.value);
+  bindings.erase(it);
+  return build;
+}
+
 // @a text with every `@/` in it naming the directory @a prefix of `@/`
 // instead - as a command's are found, wherever they are.
 std::string with_prefix(std::string_view text, const Path& prefix) {
@@ -776,7 +799,8 @@ std::optional<Manifest::Rule> Manifest::instantiate(const Rule& rule,
               .pattern = nullptr,
               .line = rule.line,
               .directory = rule.directory,
-              .file = rule.file};
+              .file = rule.file,
+              .build = rule.build};
 }
 
 std::optional<Manifest::Import> Manifest::instantiate(const Import& import,
@@ -911,8 +935,9 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
 
     // The variables @a under sets, each value with the variables the import
     // sets put in, or nullopt, having rejected the lines at fault, when any
-    // is not a `name = value` or sets a variable again - or, unless
-    // @a import, sets `%cwd`, which only an import has.
+    // is not a `name = value` or sets a variable again, sets `%cwd` unless
+    // @a import, which alone has one, or sets `%build` if @a import, which has
+    // none, or to something that is not a mode.
     const auto bindings_of = [&](bool import =
                                      false) -> std::optional<Bindings> {
       Bindings bindings;
@@ -921,23 +946,37 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
         const std::size_t equals = binding.text.find('=');
         const std::string_view name = trim(binding.text.substr(0, equals));
         if (equals == std::string_view::npos ||
-            (!is_name(name) && name != k_cwd_name)) {
+            (!is_name(name) && name != k_cwd_name && name != k_build_name)) {
           reject_at(binding.number, "expected `<variable> = <value>`");
           accepted = false;
         } else if (name == k_cwd_name && !import) {
           reject_at(binding.number,
                     std::format("only an import sets `{}`", k_cwd_name));
           accepted = false;
-        } else if (!bindings
-                        .emplace(
-                            name,
-                            Binding{.value = expand_passed(
-                                        trim(binding.text.substr(equals + 1)),
-                                        passed, manifest.m_used),
-                                    .line = binding.number})
-                        .second) {
-          reject_at(binding.number, std::format("`{}` is already set", name));
+        } else if (name == k_build_name && import) {
+          reject_at(binding.number,
+                    std::format("an import cannot set `{}`; set it under the "
+                                "outputs of the manifest it imports",
+                                k_build_name));
           accepted = false;
+        } else {
+          const auto [set, is_new] = bindings.emplace(
+              name, Binding{.value = expand_passed(
+                                trim(binding.text.substr(equals + 1)), passed,
+                                manifest.m_used),
+                            .line = binding.number});
+          if (!is_new) {
+            reject_at(binding.number, std::format("`{}` is already set", name));
+            accepted = false;
+          } else if (const std::string& value = set->second.value;
+                     name == k_build_name && value != k_build_default &&
+                     !BuildModeUtil::from_string(value).has_value()) {
+            reject_at(binding.number,
+                      std::format("`{}` must be `requested`, `predicted`, "
+                                  "`all` or `{}`, not `{}`",
+                                  k_build_name, k_build_default, value));
+            accepted = false;
+          }
         }
       }
       return accepted ? std::optional(std::move(bindings)) : std::nullopt;
@@ -1005,10 +1044,13 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
       if (!defaults.has_value()) {
         continue;
       }
+      const std::optional<BuildMode> build =
+          take_build(*defaults, std::nullopt);
       Declared rule{.action = *action,
                     .body = std::string(body),
                     .variables = {},
                     .defaults = std::move(*defaults),
+                    .build = build,
                     .takes_input = body.contains(k_in_placeholder),
                     .line = number};
       for (std::size_t at = 0; at < body.size();) {
@@ -1137,6 +1179,10 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
     if (!given.has_value()) {
       continue;
     }
+
+    // Before anything asks what the line sets, which this is no part of.
+    const std::optional<BuildMode> build =
+        take_build(*given, rule != nullptr ? rule->build : std::nullopt);
 
     // An import's variables are for the file it imports, not its own line,
     // and its `%cwd` that file's working directory.
@@ -1667,7 +1713,8 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
                                 .line = number,
                                 .directory = runs ? context.directory : Path{},
                                 .file = {},
-                                .directory_output = directory_output});
+                                .directory_output = directory_output,
+                                .build = build});
   }
 
   std::ranges::stable_sort(manifest.m_errors, {}, &Manifest::Error::line);

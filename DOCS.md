@@ -80,7 +80,7 @@ to standard error (or, for a `run` command, standard output) - is in a
 under a line naming the output. A failed output is retried the next
 time it is opened, or when a file its build read changes - the fix for
 what it failed on, say, or the missing source of a `copy` appearing - just
-as a built output is rebuilt (unless mounted with `--build=requested`,
+as a built output is rebuilt (unless it is built only when `requested`,
 which waits for the next open; see [Serving](#serving)).
 
 `tracing` takes no argument: the output is a trace of what
@@ -195,8 +195,8 @@ keeps reading what it opened however the next build rewrites it. A
 rebuild changes only the files whose content changed - a file the
 command left alone, or wrote again as it was, keeps its modification
 time - so a tool that reloads files as they change hears only of those. Opening a file inside
-the directory counts as opening the output, for `--build=predicted` (see
-[Serving](#serving)).
+the directory counts as opening the output, where it is built as
+`predicted` (see [Serving](#serving)).
 
 Whatever reads a file inside the directory goes out of date whenever the
 directory output does, as which of its files will change is not known
@@ -312,8 +312,10 @@ Without the `!`, the right-hand side is a built-in action (`run`,
 [Imports](#imports)) and its argument, if it takes one.
 
 Lines starting with `#` are comments. Any number of spaces or tabs at
-the start of a line, at least one, indents it. Only variables are
-indented: every other line starts at the left margin.
+the start of a line, at least one, indents it. Only variables, and the
+settings `%build` (see [Per-output build modes](#per-output-build-modes))
+and `%cwd` (see [Imports](#imports)), are indented: every other line starts
+at the left margin.
 
 ## Directory Expansion
 
@@ -630,7 +632,9 @@ makebelieve mount -j 2 <directory>
 Options may also follow the directory: `makebelieve mount <directory> -j 2`.
 
 Opening an output always builds it if it is not up to date, and waits.
-`--build=<mode>` sets which outputs are kept built without being asked:
+`--build=<mode>` sets which outputs are kept built without being asked, other
+than those the manifest gives a mode of their own (see
+[Per-output build modes](#per-output-build-modes)):
 
 - `requested`: none. An output is built only when it is opened and out of
   date. When one of its inputs changes, an output that has been opened is
@@ -655,12 +659,11 @@ anything beneath it.
 makebelieve mount --build=all <directory>
 ```
 
-With `--build=all`, every output is treated as already opened: outputs
-added later - by an edit to the manifest, or a new file a wildcard matches -
-are built as they appear, and an output is rebuilt whenever its inputs
-change, whether or not anything has read it. `tracing` and `status`
-outputs are the exception, as nobody builds one. Giving `--build`
-more than once is an error, even with the same mode.
+With `--build=all`, outputs added later - by an edit to the manifest, or a
+new file a wildcard matches - are built as they appear, and an output is
+rebuilt whenever its inputs change, whether or not anything has read it.
+`tracing` and `status` outputs are the exception, as nobody builds one.
+Giving `--build` more than once is an error, even with the same mode.
 
 `--unread-timeout=<seconds>` sets how long a rebuild under `predicted` may
 go unread before the output stops being rebuilt, in place of a minute:
@@ -672,7 +675,8 @@ makebelieve mount --unread-timeout=300 <directory>
 The clock starts when the first rebuild nothing was waiting for finishes,
 and a later one does not restart it, so an output that keeps changing but
 is never read still stops. Giving `--unread-timeout` with another mode, or
-more than once, is an error.
+more than once, is an error; an output that is `predicted` by its own setting
+under another mode has a minute.
 
 An output that goes out of date while something is waiting for its build
 has that build abandoned: it is stopped, its result thrown away, and a new
@@ -690,9 +694,10 @@ input changed - finishes, and is followed by another.
 
 Builds that something is waiting for go first. Opening an output whose build
 has yet to start moves it ahead of every build nobody is waiting for - those
-of `--build=all`, or rebuilds started only because an input changed - and so
-does every output that build then reads, however deep. A build that already
-holds a place keeps it, so an open can still wait for one of those to finish.
+of outputs built from the start, or rebuilds started only because an input
+changed - and so does every output that build then reads, however deep. A
+build that already holds a place keeps it, so an open can still wait for one
+of those to finish.
 
 A build's command may itself read other outputs through the mount - a PDF
 built from generated Markdown, say. While it waits for one to build, its
@@ -708,6 +713,81 @@ fails. Pending opens suspend as coroutines and consume no dispatcher
 thread, so there is no 64-open limit. Linux uses low-level FUSE replies;
 Windows defers WinFsp transactions. Unmount cancels pending requests.
 
+### Per-output build modes
+
+Outputs differ: a slow report nobody may want is best left until it is asked
+for, even under `--build=all`, while an output that is always needed is best
+started at once. An indented `%build` line under an output gives it a mode of
+its own, and one under a rule gives it to every output using that rule:
+
+```mb
+!cc = run clang++ -c %in -o %out
+    %build = requested
+
+@/foo.o = !cc foo.cpp
+@/bar.o = !cc bar.cpp
+    %build = default
+```
+
+- `%build = requested`: built only when it is opened. A change to its inputs
+  only marks it out of date.
+- `%build = predicted`: not built until it is first opened, then rebuilt as
+  its inputs change until a rebuild goes unread for too long.
+- `%build = all`: built from the moment the mount is up, or as soon as it is
+  declared, and rebuilt whenever its inputs change.
+- `%build = default`: whatever `--build` says, as without a `%build` at all.
+  Under an output, it sets aside the `%build` of the rule it uses.
+
+Each is as `--build` describes it above. An output's own `%build` comes first,
+then its rule's, then `--build`: no command line option overrides a `%build`,
+so `%build = all` is built from the start even under `--build=requested`, and
+`%build = requested` waits to be opened even under `--build=all`.
+
+`%build = all` suits a slow output deep in the dependency tree. What a command
+reads is only discovered as it opens it, so otherwise such an output is not
+started until whatever needs it has got as far as opening it:
+
+```mb
+@/model.bin = run python train.py -o %out
+    %build = all
+@/report.html = run python report.py @/model.bin -o %out
+```
+
+It sets when an output is built, not how soon it gets a place to run: its
+build waits its turn like any other that nobody is waiting for.
+
+An output that is not `requested` still builds the `requested` ones it reads,
+and is rebuilt when they go out of date, which builds them again.
+
+`%build` can go under any output, including one with a capture, where it
+covers every output the pattern makes, and a
+[directory output](#directory-outputs). It does nothing for a `tracing` or
+`status` output while serving, as nobody builds one. A
+[generated manifest](#generated-manifests) is kept up to date whatever its
+`%build`, once it has been built, but its `%build` does say when that first
+is. What it declares is not known until then, so one that is `requested` holds
+back every output it declares, even under `--build=all` or if they are
+`%build = all`, until something looks in its directory of outputs.
+
+It is a setting, not a variable: `$build` does not name it. An import cannot
+have one, but its value may be a variable that the import of its manifest
+sets, so an importer can choose:
+
+```mb
+@/blog/ = import blog/build.makebelieve
+    when = requested
+```
+
+```mb
+@/index.html = run pandoc index.md -o %out
+    %build = $when
+```
+
+Any other value, or setting it twice, is an error. Changing only the `%build`
+of an output that is built neither rebuilds it nor discards it from what is
+kept (see [Resuming](#resuming)). One that is out of date starts building as
+soon as it becomes `all`.
+
 ## Building Once
 
 To build everything once and keep the results as ordinary files - on CI,
@@ -717,17 +797,29 @@ say - without leaving anything served:
 makebelieve build <directory> --output <outdir>
 ```
 
-This mounts at `<directory>/mount` as `mount` does, opens every output -
-building each that is not already up to date in `<directory>/.makebelieve`
-(see [Resuming](#resuming)) - copies it to the same path beneath
-`<outdir>`, then unmounts and exits. Nothing is built unasked, as with
-`--build=requested`; instead as many outputs, and directories, are opened
-at once as may build at once, so they still build in parallel. A failed
-build is reported as `mount` reports it, its output is not copied, and
-`build` exits with a non-zero status once the rest are. It is built only
-once: whatever else opens it - a copy of it, or a command reading it -
-fails as it did, rather than running its command again. So does Ctrl+C, or `makebelieve
-unmount <directory>`, which stops it early.
+This mounts at `<directory>/mount` as `mount` does, opens every output,
+other than those that are `%build = requested` (below) - building each that
+is not already up to date in `<directory>/.makebelieve` (see
+[Resuming](#resuming)) - copies it to the same path beneath `<outdir>`, then
+unmounts and exits. Nothing is built unasked, as with `--build=requested`,
+but for outputs that are `%build = all`; instead as many outputs, and
+directories, are opened at once as may build at once, so they still build in
+parallel. A failed build is reported as `mount` reports it, its output is
+not copied, and `build` exits with a non-zero status once the rest are. It
+is built only once: whatever else opens it - a copy of it, or a command
+reading it - fails as it did, rather than running its command again. So does
+Ctrl+C, or `makebelieve unmount <directory>`, which stops it early.
+
+An output's `%build` (see [Per-output build modes](#per-output-build-modes))
+applies here too:
+
+- `requested` outputs are neither opened nor copied. One that another output
+  reads is built for it, but still not copied, so what is in `<outdir>` does
+  not depend on what happened to be built. A directory holding nothing else is
+  left out as well. This goes for `tracing` and `status` outputs too.
+- `all` outputs start building when the mount comes up, before anything opens
+  them, and are copied as any other.
+- `predicted` outputs are opened and copied as if they had no `%build`.
 
 `<outdir>` is created if it does not exist, must be empty if it does, and
 must not overlap the source directory or `<directory>`. `-j <builds>`

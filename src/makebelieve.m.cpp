@@ -2,6 +2,7 @@
 #include "buildcache.hpp"
 #include "buildcoordinator.hpp"
 #include "builddirectorytree.hpp"
+#include "buildmode.hpp"
 #include "buildpermits.hpp"
 #include "buildqueue.hpp"
 #include "consoleinterrupthandler.hpp"
@@ -138,26 +139,13 @@ struct MountOptions {
   const char* directory = nullptr;
   // At most this many builds hold a permit at once; one per core if 0.
   unsigned jobs = 0;
-  // Which outputs to keep built; `predicted` if not given.
+  // When to build outputs with no `%build` of their own; `predicted` if not
+  // given.
   std::optional<BuildMode> build;
   // With `predicted`, how long a build nobody waited on may go unread before
   // its output stops being rebuilt unasked; the tree's default if not given.
   std::optional<std::chrono::milliseconds> unread_timeout;
 };
-
-// The mode @a name names, as `--build=` spells it, if any.
-std::optional<BuildMode> parse_build_mode(std::string_view name) {
-  if (name == "requested") {
-    return BuildMode::requested;
-  }
-  if (name == "predicted") {
-    return BuildMode::predicted;
-  }
-  if (name == "all") {
-    return BuildMode::all;
-  }
-  return std::nullopt;
-}
 
 // Reads `mount`'s arguments - @a args, those after the command - or nothing if
 // they are not one directory and options, each given at most once, with
@@ -176,7 +164,7 @@ std::optional<MountOptions> parse_mount(std::span<char* const> args) {
       }
     } else if (arg.starts_with(k_build_option)) {
       const std::optional<BuildMode> mode =
-          parse_build_mode(arg.substr(k_build_option.size()));
+          BuildModeUtil::from_string(arg.substr(k_build_option.size()));
       if (!mode.has_value() || options.build.has_value()) {
         return std::nullopt;
       }
@@ -210,6 +198,8 @@ std::optional<MountOptions> parse_mount(std::span<char* const> args) {
 struct Serving {
   // Where the outputs are served.
   std::filesystem::path mountpoint;
+  // What is served there. Outlives the thread serve() is given to join.
+  const BuildDirectoryTree& tree;
   // Stopped on Ctrl+C.
   std::stop_token interrupted;
   // Stopped by `makebelieve unmount`.
@@ -221,12 +211,12 @@ struct Serving {
 
 // Mounts the outputs of the manifest in the current directory from the build
 // directory @a directory_arg, building with at most @a jobs builds holding a
-// permit at once (one per core if 0) and keeping built what @a mode, and with
-// `predicted` @a unread_timeout, say. Once the mount is up, calls @a served
-// and returns what it does once the mount is torn down. @a served may start a
-// thread in the `std::optional<std::jthread>` it is given, which is joined
-// only after the mount is torn down - so a call it makes through the mount is
-// cancelled then, not waited out.
+// permit at once (one per core if 0), each output when its `%build` or else
+// @a mode - and for `predicted` @a unread_timeout - say. Once the mount is up,
+// calls @a served and returns what it does once the mount is torn down. @a
+// served may start a thread in the `std::optional<std::jthread>` it is given,
+// which is joined only after the mount is torn down - so a call it makes
+// through the mount is cancelled then, not waited out.
 int serve(const char* directory_arg,
           unsigned jobs,
           BuildMode mode,
@@ -347,6 +337,7 @@ int serve(const char* directory_arg,
   build_tree.start();
 
   return served(Serving{.mountpoint = mountpoint,
+                        .tree = build_tree,
                         .interrupted = interrupt.token(),
                         .unmount_requested = unmount_channel.token(),
                         .watch_failed = io.watch_failure_token()},
@@ -453,12 +444,16 @@ struct CopyWork {
   bool directory = false;
 };
 
-// Lists the directory @a relative beneath @a from, making each directory in
-// it at the same place beneath @a to, and adds what is in it to @a found.
-// Each directory that cannot be listed or made is reported, unless a stop is
-// requested on @a stop, and counted; returns the count. A listing that waits
-// on an output - such as a directory output - waits here.
-std::size_t list_directory(const std::filesystem::path& from,
+// Lists the directory @a relative beneath @a from, where @a tree is mounted,
+// and adds what is in it to @a found - but for each output built only when
+// opened, which is not asked for here. Makes it at the same place beneath @a to
+// if it holds a file that is, or nothing at all, as only a directory output's
+// can: one that holds only outputs left out, or directories of them, is left
+// out too. Each directory that cannot be listed or made is reported, unless a
+// stop is requested on @a stop, and counted; returns the count. A listing that
+// waits on an output - such as a directory output - waits here.
+std::size_t list_directory(const BuildDirectoryTree& tree,
+                           const std::filesystem::path& from,
                            const std::filesystem::path& to,
                            const Path& relative,
                            std::vector<CopyWork>& found,
@@ -478,18 +473,28 @@ std::size_t list_directory(const std::filesystem::path& from,
   }
 
   std::size_t failures = 0;
+  bool wanted = entries.empty();
   for (const std::filesystem::directory_entry& entry : entries) {
     const Path path = relative / entry.path().filename();
-    if (!entry.is_directory(error) && !error) {
-      found.push_back({.path = path, .directory = false});
-    } else if (!error &&
-               (std::filesystem::create_directory(to / path.native(), error),
-                !error)) {
-      found.push_back({.path = path, .directory = true});
-    } else {
+    if (tree.is_requested(path)) {
+      continue;
+    }
+    const bool directory = entry.is_directory(error);
+    if (error) {
       report_uncopied(path, error, stop);
       ++failures;
+      continue;
     }
+    wanted = wanted || !directory;
+    found.push_back({.path = path, .directory = directory});
+  }
+  // Above it may be only directories, which have not been made either.
+  if (wanted &&
+      (std::filesystem::create_directories(to / relative.native(), error),
+       error)) {
+    report_uncopied(relative, error, stop);
+    ++failures;
+    found.clear();
   }
   return failures;
 }
@@ -534,13 +539,15 @@ std::error_code copy_once(const std::filesystem::path& from,
 #endif
 }
 
-// Copies everything beneath @a from to the same place beneath @a to, until a
-// stop is requested on @a stop, with @a threads directories listed or files
-// copied at once - so a listing that waits for a directory output to build
-// holds up nothing else. Each entry that cannot be copied - an output whose
-// build failed, say - is reported on stderr, unless stopped by then, and
-// counted; returns the count.
-std::size_t copy_outputs(const std::filesystem::path& from,
+// Copies everything beneath @a from, where @a tree is mounted, to the same
+// place beneath @a to - but for outputs built only when opened, as
+// list_directory() says - until a stop is requested on @a stop, with @a threads
+// directories listed or files copied at once - so a listing that waits for a
+// directory output to build holds up nothing else. Each entry that cannot be
+// copied - an output whose build failed, say - is reported on stderr, unless
+// stopped by then, and counted; returns the count.
+std::size_t copy_outputs(const BuildDirectoryTree& tree,
+                         const std::filesystem::path& from,
                          const std::filesystem::path& to,
                          unsigned threads,
                          const std::stop_token& stop) {
@@ -568,7 +575,7 @@ std::size_t copy_outputs(const std::filesystem::path& from,
 
           std::vector<CopyWork> found;
           if (work.directory) {
-            failures += list_directory(from, to, work.path, found, stop);
+            failures += list_directory(tree, from, to, work.path, found, stop);
           } else if (const std::error_code error = copy_once(
                          from / work.path.native(), to / work.path.native())) {
             report_uncopied(work.path, error, stop);
@@ -593,10 +600,10 @@ std::size_t copy_outputs(const std::filesystem::path& from,
   return failures;
 }
 
-// Builds every output the manifest declares, as @a options asks, and copies
-// each into its output directory; stops early on Ctrl+C or `unmount`. Fails
-// if any could not be copied - because its build failed, say - or it stopped
-// before they all were.
+// Builds every output the manifest declares but those whose `%build` is
+// `requested`, as @a options asks, and copies each into its output directory;
+// stops early on Ctrl+C or `unmount`. Fails if any could not be copied -
+// because its build failed, say - or it stopped before they all were.
 int build(const BuildOptions& options) {
   const std::filesystem::path source = std::filesystem::current_path();
   const std::filesystem::path directory =
@@ -642,19 +649,20 @@ int build(const BuildOptions& options) {
         std::future<std::size_t> failures = copied.get_future();
 
         // Opening each output through the mount builds it and waits, so as
-        // many are copied at once as may build at once. Nothing is built
-        // unasked, and a failed build stands, so an output that fails is
-        // built once - not again when its copy, or whatever reads it, opens
-        // it.
+        // many are copied at once as may build at once. Only what its
+        // `%build` says to build at once is built unasked, and has started by
+        // now. A failed build stands, so an output that fails is built once -
+        // not again when its copy, or whatever reads it, opens it.
         const unsigned threads =
             options.jobs != 0
                 ? options.jobs
                 : std::max(1U, std::thread::hardware_concurrency());
         background.emplace([finished, copied = std::move(copied),
-                            from = serving.mountpoint, to = output,
+                            &tree = serving.tree, from = serving.mountpoint,
+                            to = output,
                             threads](const std::stop_token& stop) mutable {
           try {
-            copied.set_value(copy_outputs(from, to, threads, stop));
+            copied.set_value(copy_outputs(tree, from, to, threads, stop));
           } catch (...) {
             copied.set_exception(std::current_exception());
           }

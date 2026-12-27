@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "buildmode.hpp"
 #include "path.hpp"
 
 #include <cstddef>
@@ -156,6 +157,11 @@ class Manifest {
     /// rule can be one.
     bool directory_output = false;
 
+    /// When the output is built, as the `%build` under it, or else under the
+    /// `!rule` it uses, says - or nullopt for whatever the mount uses, which
+    /// is also what `%build = default` asks for. Never `BuildMode::once`.
+    std::optional<BuildMode> build;
+
     [[nodiscard]] bool is_pattern() const { return pattern != nullptr; }
   };
 
@@ -257,6 +263,13 @@ class Manifest {
   /// and what follows the `=` - expands only the variables set under it and
   /// the names it captures, and leaves everything else, `$$` included when it
   /// sets and captures nothing, as it is.
+  ///
+  /// An indented `%build = <mode>` under an output says when it is built, and
+  /// under a declaration what outputs using that rule have unless they say
+  /// otherwise: `requested`, `predicted` or `all`, as @link BuildMode
+  /// describes, or `default` for whatever the mount uses. It is no variable,
+  /// so nothing expands it, but its value may name one that the file's import
+  /// sets. An import cannot have one.
   ///
   /// The first word after any rule is expanded - or a `copy`'s whole path -
   /// to hold a capture, `*{name}`, `**{name}`, `*{name:regex}` or

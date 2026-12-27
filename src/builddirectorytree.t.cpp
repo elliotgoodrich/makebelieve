@@ -3,6 +3,7 @@
 
 #include "buildcache.hpp"
 #include "buildcoordinator.hpp"
+#include "buildmode.hpp"
 #include "buildpermits.hpp"
 #include "buildprocesstracker.hpp"
 #include "buildqueue.hpp"
@@ -1419,6 +1420,337 @@ TEST_F(BuildDirectoryTreeTest, MaterializingAllCoversLaterOutputsAndChanges) {
       "@/later.txt = run build input.txt %out\n");
   EXPECT_EQ(runs, 3);
   EXPECT_EQ(output_size(tree, "later.txt"), std::string("build 3").size());
+}
+
+// How a tree in one mode builds an output whose `%build` says otherwise: how
+// many builds of it there have been once each step is done.
+struct BuildSettingCase {
+  std::string_view name;
+  BuildMode mode;
+  std::string_view build;
+  // Started; its input changed before it was opened; opened; its input changed
+  // after; and opened again.
+  std::vector<int> runs;
+};
+
+class BuildDirectoryTreeSettingTest
+    : public BuildDirectoryTreeTest,
+      public ::testing::WithParamInterface<BuildSettingCase> {};
+
+TEST_P(BuildDirectoryTreeSettingTest, WinsOverTheMountsMode) {
+  const BuildSettingCase& c = GetParam();
+  source.write_file("input.txt", "v1");
+  write_manifest(std::format(
+      "@/output.txt = run build input.txt %out\n    %build = {}\n", c.build));
+
+  int runs = 0;
+  const BuildDirectoryTree tree(source,
+                                counting_with_inputs(runs, {"input.txt"}), {},
+                                nullptr, {}, c.mode);
+  std::vector<int> seen;
+  tree.start();
+  seen.push_back(runs);
+  source.write_file("input.txt", "v2");
+  seen.push_back(runs);
+  read_output(tree, "output.txt");
+  seen.push_back(runs);
+  source.write_file("input.txt", "v3");
+  seen.push_back(runs);
+  read_output(tree, "output.txt");
+  seen.push_back(runs);
+  EXPECT_EQ(seen, c.runs);
+  EXPECT_EQ(tree.is_requested("output.txt"), c.build == "requested");
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Settings,
+    BuildDirectoryTreeSettingTest,
+    ::testing::Values(BuildSettingCase{"RequestedUnderPredicted",
+                                       BuildMode::predicted,
+                                       "requested",
+                                       {0, 0, 1, 1, 2}},
+                      BuildSettingCase{"RequestedUnderAll",
+                                       BuildMode::all,
+                                       "requested",
+                                       {0, 0, 1, 1, 2}},
+                      BuildSettingCase{"RequestedUnderOnce",
+                                       BuildMode::once,
+                                       "requested",
+                                       {0, 0, 1, 1, 2}},
+                      BuildSettingCase{"PredictedUnderRequested",
+                                       BuildMode::requested,
+                                       "predicted",
+                                       {0, 0, 1, 2, 2}},
+                      BuildSettingCase{"PredictedUnderAll",
+                                       BuildMode::all,
+                                       "predicted",
+                                       {0, 0, 1, 2, 2}},
+                      BuildSettingCase{"PredictedUnderOnce",
+                                       BuildMode::once,
+                                       "predicted",
+                                       {0, 0, 1, 1, 2}},
+                      BuildSettingCase{"AllUnderRequested",
+                                       BuildMode::requested,
+                                       "all",
+                                       {1, 2, 2, 3, 3}},
+                      BuildSettingCase{"AllUnderPredicted",
+                                       BuildMode::predicted,
+                                       "all",
+                                       {1, 2, 2, 3, 3}},
+                      BuildSettingCase{"AllUnderOnce",
+                                       BuildMode::once,
+                                       "all",
+                                       {1, 2, 2, 3, 3}},
+                      BuildSettingCase{"DefaultUnderAll",
+                                       BuildMode::all,
+                                       "default",
+                                       {1, 2, 2, 3, 3}},
+                      BuildSettingCase{"DefaultUnderPredicted",
+                                       BuildMode::predicted,
+                                       "default",
+                                       {0, 0, 1, 2, 2}}),
+    [](const ::testing::TestParamInfo<BuildSettingCase>& info) {
+      return std::string(info.param.name);
+    });
+
+// An output set to `predicted` stops being rebuilt once a rebuild goes unread,
+// whatever the mount's mode, while one set to `all` never does.
+TEST_F(BuildDirectoryTreeTest, OnlyAPredictedSettingStopsWhenLeftUnread) {
+  source.write_file("input.txt", "v1");
+  write_manifest(
+      "@/predicted.txt = run p %out\n    %build = predicted\n"
+      "@/all.txt = run a %out\n    %build = all\n");
+  for (const BuildMode mode :
+       {BuildMode::requested, BuildMode::predicted, BuildMode::all}) {
+    std::map<Path, int> runs;
+    const BuildDirectoryTree tree(
+        source,
+        [&runs](const Command& command) {
+          ++runs[command.output];
+          return TestSupportUtil::finished(BuildOutput{
+              .content = std::string("built"), .inputs = {"input.txt"}});
+        },
+        {}, nullptr, {}, mode, std::chrono::milliseconds(0));
+    tree.start();
+    read_output(tree, "predicted.txt");
+    EXPECT_EQ(runs["predicted.txt"], 1);
+    for (int i = 0; i < 3; ++i) {
+      source.write_file("input.txt", std::format("changed {}", i));
+    }
+    EXPECT_EQ(runs["predicted.txt"], 2);
+    EXPECT_EQ(runs["all.txt"], 4);
+  }
+}
+
+// An output built from the start still builds one only built when opened that
+// it reads, and goes out of date with it.
+TEST_F(BuildDirectoryTreeTest, AnAllOutputBuildsTheRequestedOneItReads) {
+  source.write_file("input.txt", "v1");
+  write_manifest(
+      "@/read.txt = run build input.txt %out\n    %build = requested\n"
+      "@/unread.txt = run build input.txt %out\n    %build = requested\n"
+      "@/copy.txt = copy @/read.txt\n    %build = all\n");
+  std::map<Path, int> runs;
+  const BuildDirectoryTree tree(
+      source,
+      [&runs](const Command& command) {
+        const int run = ++runs[command.output];
+        return TestSupportUtil::finished(BuildOutput{
+            .content = std::format("build {}", run), .inputs = {"input.txt"}});
+      },
+      {}, nullptr, {}, BuildMode::requested);
+  EXPECT_TRUE(runs.empty());
+  tree.start();
+  EXPECT_EQ(runs, (std::map<Path, int>{{"read.txt", 1}}));
+  EXPECT_EQ(output_size(tree, "copy.txt"), std::string("build 1").size());
+
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, (std::map<Path, int>{{"read.txt", 2}}));
+  EXPECT_EQ(read_output(tree, "copy.txt"), "build 2");
+  EXPECT_EQ(runs, (std::map<Path, int>{{"read.txt", 2}}));
+}
+
+// Changing only when an output is built leaves what is built, and whatever
+// read it, alone - but one out of date that is now built from the start is
+// built at once.
+TEST_F(BuildDirectoryTreeTest, ChangingOnlyTheSettingRebuildsNothing) {
+  source.write_file("input.txt", "v1");
+  const auto set = [this](std::string_view build) {
+    write_manifest(
+        std::format("@/output.txt = run build input.txt %out\n    %build = {}\n"
+                    "@/copy.txt = copy @/output.txt\n    %build = requested\n",
+                    build));
+  };
+  set("requested");
+  int runs = 0;
+  const BuildDirectoryTree tree(source,
+                                counting_with_inputs(runs, {"input.txt"}));
+  tree.start();
+  EXPECT_EQ(read_output(tree, "copy.txt"), "build 1");
+
+  std::vector<Path> changed;
+  const Subscription subscription =
+      tree.subscribe_to_changes([&changed](const DirectoryTreeDiff& diff) {
+        append_named(changed, diff);
+      });
+  for (const std::string_view build :
+       {"all", "predicted", "default", "requested"}) {
+    set(build);
+    EXPECT_EQ(runs, 1) << build;
+  }
+  EXPECT_TRUE(changed.empty());
+
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 1);
+  set("predicted");
+  EXPECT_EQ(runs, 1);
+  set("all");
+  EXPECT_EQ(runs, 2);
+  EXPECT_EQ(output_size(tree, "output.txt"), std::string("build 2").size());
+
+  // And from then on without being opened, until it is set otherwise.
+  source.write_file("input.txt", "v3");
+  EXPECT_EQ(runs, 3);
+  set("requested");
+  source.write_file("input.txt", "v4");
+  EXPECT_EQ(runs, 3);
+}
+
+// An output that was only ever built from the start has not been opened, so
+// once set to `predicted` it waits to be.
+TEST_F(BuildDirectoryTreeTest, BuiltFromTheStartIsNotOpened) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build %out\n    %build = all\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(source,
+                                counting_with_inputs(runs, {"input.txt"}));
+  tree.start();
+  EXPECT_EQ(runs, 1);
+  write_manifest("@/output.txt = run build %out\n    %build = predicted\n");
+  source.write_file("input.txt", "v2");
+  EXPECT_EQ(runs, 1);
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
+  source.write_file("input.txt", "v3");
+  EXPECT_EQ(runs, 3);
+}
+
+// An edit to the manifest that leaves an output's setting alone does not
+// retry a failed build.
+TEST_F(BuildDirectoryTreeTest, AnUnrelatedEditDoesNotRetryAnAllOutput) {
+  write_manifest("@/output.txt = run build %out\n    %build = all\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(source, [&runs](const Command&) {
+    ++runs;
+    return TestSupportUtil::finished(std::unexpected(exit_status_error(1)));
+  });
+  tree.start();
+  EXPECT_EQ(runs, 1);
+  write_manifest(
+      "@/output.txt = run build %out\n    %build = all\n"
+      "@/other.txt = run other %out\n");
+  EXPECT_EQ(runs, 1);
+}
+
+// Each output a pattern makes is built as the pattern's rule says, as soon as
+// it is declared, and one of its own setting apart from the rule's.
+TEST_F(BuildDirectoryTreeTest, APatternsSettingCoversEachMatch) {
+  source.make_directory("src");
+  source.write_file("src/a.c", "a");
+  write_manifest(
+      "!cc = run cc %in -o %out\n    %build = all\n"
+      "@/$name.o = !cc src/*{name}.c\n"
+      "@/other.o = !cc other.c\n    %build = default\n");
+  std::vector<std::string> commands;
+  const BuildDirectoryTree tree(source, echoing(commands));
+  tree.start();
+  EXPECT_EQ(commands, (std::vector<std::string>{"cc src/a.c -o %out"}));
+
+  source.write_file("src/b.c", "b");
+  EXPECT_EQ(commands, (std::vector<std::string>{"cc src/a.c -o %out",
+                                                "cc src/b.c -o %out"}));
+}
+
+// Nobody builds a report, so its setting does nothing.
+TEST_F(BuildDirectoryTreeTest, AnAllReportIsNotBuilt) {
+  write_manifest(
+      "@/trace.json = tracing\n    %build = all\n"
+      "@/status.txt = status\n    %build = all\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(source, counting_with_inputs(runs, {}));
+  tree.start();
+  EXPECT_EQ(runs, 0);
+  EXPECT_EQ(output_size(tree, "trace.json"), 1U);
+  EXPECT_EQ(read_output(tree, "status.txt"), "");
+}
+
+// Building once, a failed build stands even for an output built from the
+// start: neither opening it, nor what reads it, nor setting it again runs it
+// again.
+TEST_F(BuildDirectoryTreeTest, OnceKeepsTheFailureOfAnAllOutput) {
+  source.write_file("input.txt", "v1");
+  constexpr std::string_view k_manifest =
+      "@/output.txt = run build input.txt %out\n    %build = {}\n"
+      "@/copy.txt = copy @/output.txt\n";
+  write_manifest(std::vformat(k_manifest, std::make_format_args("all")));
+
+  const std::error_code failure = exit_status_error(3);
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source,
+      [&](const Command& /*command*/) {
+        ++runs;
+        return TestSupportUtil::finished(
+            std::unexpected(BuildFailure(failure, {"input.txt"})));
+      },
+      {}, nullptr, {}, BuildMode::once);
+  tree.start();
+  EXPECT_EQ(runs, 1);
+  for (const char* path : {"output.txt", "copy.txt", "output.txt"}) {
+    const auto opened = DirectoryTreeUtil::open(tree, path);
+    ASSERT_FALSE(opened.has_value()) << path;
+    EXPECT_EQ(opened.error(), failure) << path;
+  }
+  for (const std::string_view build : {"requested", "all"}) {
+    write_manifest(std::vformat(k_manifest, std::make_format_args(build)));
+  }
+  EXPECT_EQ(runs, 1);
+}
+
+// Building once, one that failed as it was opened before the tree was started
+// is not built again by starting it.
+TEST_F(BuildDirectoryTreeTest, StartingDoesNotRepeatAFailureThatStands) {
+  write_manifest("@/output.txt = run build %out\n    %build = all\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source,
+      [&runs](const Command& /*command*/) {
+        ++runs;
+        return TestSupportUtil::finished(std::unexpected(exit_status_error(1)));
+      },
+      {}, nullptr, {}, BuildMode::once);
+  EXPECT_FALSE(DirectoryTreeUtil::open(tree, "output.txt").has_value());
+  tree.start();
+  EXPECT_EQ(runs, 1);
+}
+
+// A path that several rules claim is only built when opened if they all say
+// so, and one that nothing declares is not.
+TEST_F(BuildDirectoryTreeTest, AConflictIsRequestedOnlyIfEveryClaimIs) {
+  source.make_directory("a");
+  source.make_directory("b");
+  for (const char* file : {"a/x.txt", "b/x.txt", "a/y.txt", "b/y.log"}) {
+    source.write_file(file, "content");
+  }
+  write_manifest(
+      "@/$n.txt = copy a/*{n}.txt\n    %build = requested\n"
+      "@/$n.txt = copy b/*{n}.txt\n    %build = requested\n"
+      "@/$n.txt = copy b/*{n}.log\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(source, counting_with_inputs(runs, {}));
+  EXPECT_TRUE(tree.is_requested("x.txt"));
+  EXPECT_FALSE(tree.is_requested("y.txt"));
+  EXPECT_FALSE(tree.is_requested("missing.txt"));
+  EXPECT_FALSE(tree.is_requested(""));
 }
 
 // A build that finishes after its rule was removed does not bring the output
@@ -3473,6 +3805,27 @@ TEST_F(BuildDirectoryTreeCacheTest, AChangedCommandRebuilds) {
   EXPECT_EQ(commands[2], "a2 %out");
 }
 
+// When an output is built is no part of what it was built by, so changing that
+// between runs or while serving keeps its record.
+TEST_F(BuildDirectoryTreeCacheTest, ChangingOnlyTheSettingKeepsTheRecord) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build input.txt %out\n");
+  int runs = 0;
+  static_cast<void>(
+      first_run(counting_with_inputs(runs, {"input.txt"}), {"output.txt"}));
+
+  write_manifest("@/output.txt = run build input.txt %out\n    %build = all\n");
+  const BuildDirectoryTree tree(
+      source, counting_with_inputs(runs, {"input.txt"}), {}, &reopen());
+  tree.start();
+  EXPECT_EQ(recorded(), (std::vector<Path>{"output.txt"}));
+  write_manifest(
+      "@/output.txt = run build input.txt %out\n    %build = requested\n");
+  EXPECT_EQ(recorded(), (std::vector<Path>{"output.txt"}));
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+  EXPECT_EQ(runs, 1);
+}
+
 TEST_F(BuildDirectoryTreeCacheTest, ARemovedRuleLeavesNothingBehind) {
   write_manifest("@/a.txt = run a %out\n@/b.txt = run b %out\n");
   std::vector<std::string> commands;
@@ -4651,6 +5004,39 @@ TEST_F(BuildDirectoryTreeTest, RequestedStillRebuildsAGeneratedManifest) {
   EXPECT_TRUE(tree.status_sync("blog/c.txt").has_value());
 }
 
+// A generated manifest is first built as its `%build` says - so where
+// everything else is built from the start, one held back holds back what it
+// declares - and is then kept up to date whatever that is.
+TEST_F(BuildDirectoryTreeTest, AGeneratedManifestIsKeptUpWhateverItsSetting) {
+  for (const std::string_view build : {"requested", "predicted", "all"}) {
+    for (const BuildMode mode :
+         {BuildMode::requested, BuildMode::predicted, BuildMode::all}) {
+      SCOPED_TRACE(std::format("{} under {}", build, static_cast<int>(mode)));
+      source.write_file("gen.txt", "v1");
+      write_manifest(
+          std::format("@/gen/blog.makebelieve = run gen %out\n    %build = {}\n"
+                      "@/blog/ = import @/gen/blog.makebelieve\n",
+                      build));
+      Generator generator;
+      generator.set("@/a.txt = run a %out\n    %build = all\n");
+      const BuildDirectoryTree tree(source, generator.runner(), {}, nullptr, {},
+                                    mode);
+      tree.start();
+      EXPECT_EQ(generator.runs(), build == "all" ? 1 : 0);
+      EXPECT_TRUE(found(tree, "blog/a.txt"));
+      EXPECT_EQ(generator.runs(), 1);
+      // What it declares is built as soon as it is, unopened.
+      EXPECT_EQ(output_size(tree, "blog/a.txt"),
+                std::string("ran a %out in @/gen").size());
+
+      generator.set("@/c.txt = run c %out\n");
+      source.write_file("gen.txt", "v2");
+      EXPECT_EQ(generator.runs(), 2);
+      EXPECT_TRUE(tree.status_sync("blog/c.txt").has_value());
+    }
+  }
+}
+
 // A generated manifest with bad lines, or whose build fails, is reported and
 // keeps the rules it last had - and a look in its directory of outputs goes
 // through to them - until it is fixed.
@@ -4785,6 +5171,31 @@ TEST_F(BuildDirectoryTreeTest, ADirectoryOutputServesWhatItsCommandWrote) {
   EXPECT_TRUE(names_in(tree, "out/empty").empty());
   EXPECT_EQ(runs, 1);
   EXPECT_FALSE(DirectoryTreeUtil::open(tree, "out/missing.js").has_value());
+}
+
+// A directory output is built from the start, or only when something looks in
+// it, as its `%build` says.
+TEST_F(BuildDirectoryTreeTest, ADirectoryOutputIsBuiltAsItsSettingSays) {
+  write_manifest(
+      "@/all/** = run build %out\n    %build = all\n"
+      "@/requested/** = run build %out\n    %build = requested\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source,
+      writing_directory(runs, scratch,
+                        [](int, const std::filesystem::path& out) {
+                          write_file(out / "sub" / "a.txt", "a");
+                        }),
+      {}, nullptr, {}, BuildMode::all);
+  tree.start();
+  EXPECT_EQ(runs, 1);
+  EXPECT_EQ(names_in(tree, "all/sub"), (std::vector<std::string>{"a.txt"}));
+  EXPECT_FALSE(tree.is_requested("all"));
+  EXPECT_TRUE(tree.is_requested("requested"));
+
+  EXPECT_EQ(read_output(tree, "requested/sub/a.txt"), "a");
+  EXPECT_EQ(runs, 2);
+  EXPECT_TRUE(tree.is_requested("requested/sub/a.txt"));
 }
 
 TEST_F(BuildDirectoryTreeTest, ADirectoryOutputKeepsSiblingSubtreesSeparate) {
