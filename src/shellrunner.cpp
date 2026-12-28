@@ -269,9 +269,11 @@ std::error_code take(const std::filesystem::path& written,
 // fall outside it.
 std::vector<Input> relativize(const std::vector<ProcessInput>& inputs,
                               const std::filesystem::path& root) {
-  // relative() is lexical, so it only cancels root against an input whose
-  // leading components match exactly. Traced inputs are canonicalised and can
-  // differ in case from root as given, so canonicalise root to match.
+  // lexically_relative() only cancels root against an input whose leading
+  // components match exactly. Traced inputs are beneath the canonical root,
+  // which can differ in case from root as given, so canonicalise root to match.
+  // Not std::filesystem::relative(), which canonicalises both paths, so looks
+  // at the disk for every input.
   std::error_code ec;
   std::filesystem::path canonical_root =
       std::filesystem::weakly_canonical(root, ec);
@@ -282,10 +284,9 @@ std::vector<Input> relativize(const std::vector<ProcessInput>& inputs,
   std::vector<Input> result;
   result.reserve(inputs.size());
   for (const ProcessInput& input : inputs) {
-    std::error_code relative_ec;
     const std::filesystem::path relative =
-        std::filesystem::relative(input.path, canonical_root, relative_ec);
-    if (relative_ec || relative.empty()) {
+        input.path.lexically_relative(canonical_root);
+    if (relative.empty()) {
       continue;
     }
     const std::filesystem::path normal = relative.lexically_normal();
