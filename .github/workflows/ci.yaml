@@ -104,8 +104,14 @@ jobs:
         -DCMAKE_CXX_COMPILER=clang++-19
         -DENABLE_CLANG_TIDY=ON
         -DCLANG_TIDY_EXE=/usr/bin/clang-tidy-19
-    - name: Build (runs clang-tidy)
-      run: cmake --build build
+    - uses: elliotgoodrich/trimja-action@20be5f7dcf268daeaca0074b8f38254687dfed00 # v3.0.1
+      with:
+        version: 1.5.1
+        path: build/build.ninja
+        build-configuration: clang-tidy
+        targets: clang_tidy
+    - name: Run clang-tidy
+      run: cmake --build build --target clang_tidy
 
   format:
     runs-on: ubuntu-24.04

@@ -84,7 +84,9 @@ cmake --build build
 
 Each experiment produces its own executable under `build/experiments/<name>/`.
 
-Pass `-DENABLE_CLANG_TIDY=ON` to run clang-tidy as part of the build.
+Pass `-DENABLE_CLANG_TIDY=ON` to run clang-tidy as part of the build. Build
+the `clang_tidy` target to only run clang-tidy, without linking anything or
+building the tests.
 
 ## Testing
 

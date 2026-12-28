@@ -17,6 +17,14 @@ if(ENABLE_CLANG_TIDY)
   find_program(CLANG_TIDY_EXE NAMES "clang-tidy")
   if(NOT CLANG_TIDY_EXE)
     message(WARNING "clang-tidy not found. Static analysis will be skipped.")
+  else()
+    # Like TRIMJA_TOOLCHAIN, for .clang-tidy edits and clang-tidy updates.
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS .clang-tidy)
+    file(READ .clang-tidy _tidy_config)
+    execute_process(COMMAND "${CLANG_TIDY_EXE}" --version
+      OUTPUT_VARIABLE _tidy_version COMMAND_ERROR_IS_FATAL ANY)
+    string(SHA256 _tidy_hash "${_tidy_version}${_tidy_config}")
+    string(SUBSTRING "${_tidy_hash}" 0 12 _tidy_hash)
   endif()
 endif()
 
@@ -189,6 +197,9 @@ add_link_options(
 function(makebelieve_apply_clang_tidy target)
   if(ENABLE_CLANG_TIDY AND CLANG_TIDY_EXE)
     set_target_properties(${target} PROPERTIES CXX_CLANG_TIDY "${CLANG_TIDY_EXE}")
+    target_compile_definitions(${target} PRIVATE "TRIMJA_CLANG_TIDY=${_tidy_hash}")
+    set_property(GLOBAL APPEND PROPERTY MAKEBELIEVE_TIDY_OBJECTS
+      "$<TARGET_OBJECTS:${target}>")
   endif()
 endfunction()
 
@@ -356,4 +367,11 @@ if(BUILD_TESTING)
       makebelieve_executable
     TARGETS ${integration_targets}
     FILES ${integration_files})
+endif()
+
+# Lints without linking: a link needs every object of the libraries it uses, so
+# trimja would keep them all when any one changes.
+if(ENABLE_CLANG_TIDY AND CLANG_TIDY_EXE)
+  get_property(_tidy_objects GLOBAL PROPERTY MAKEBELIEVE_TIDY_OBJECTS)
+  add_custom_target(clang_tidy DEPENDS ${_tidy_objects})
 endif()
