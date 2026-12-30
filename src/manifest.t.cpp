@@ -1096,6 +1096,24 @@ TEST(ManifestLink, ChecksCopiesAcrossFiles) {
   EXPECT_EQ(rules[1].command, "@/style.css");
 }
 
+// What a generated manifest may declare is not known until it is built, so a
+// copy of anything beneath its directory stands; one of anything else does not.
+TEST(ManifestLink, LeavesCopiesOfWhatAGeneratedManifestMayDeclare) {
+  const makebelieve::Manifest manifest = makebelieve::Manifest::parse(
+      "@/gen.makebelieve = run gen %out\n"
+      "@/blog/ = import @/gen.makebelieve\n"
+      "@/notes/ = import notes/build.makebelieve\n"
+      "@/a.txt = copy @/blog/a.txt\n"
+      "@/b.txt = copy @/blog\n"
+      "@/c.txt = copy @/blogs/c.txt\n"
+      "@/d.txt = copy @/notes/d.txt\n");
+  ASSERT_EQ(manifest.errors().size(), 3U);
+  EXPECT_EQ(manifest.errors()[0].line, 5U);
+  EXPECT_EQ(manifest.errors()[1].line, 6U);
+  EXPECT_EQ(manifest.errors()[2].line, 7U);
+  EXPECT_EQ(manifest.rules().size(), 2U);
+}
+
 // Only patterns over outputs can make a cycle, so thousands of other rules
 // cost nothing to check and leave the cycle's errors as they were.
 TEST(ManifestLink, FindsACycleAmongThousandsOfRules) {

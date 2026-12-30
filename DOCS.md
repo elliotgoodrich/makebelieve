@@ -62,7 +62,8 @@ rebuilt when its source changes even where command tracing is
 unavailable.
 
 A path under `@/` copies another output, which must be declared in the
-manifest. It is built first, and whenever it goes out of date, so does
+manifest, or by a [generated manifest](#generated-manifests) it imports.
+It is built first, and whenever it goes out of date, so does
 the copy:
 
 ```mb
@@ -557,7 +558,7 @@ An import can name an output, so that one command writes the rules for
 others:
 
 ```mb
-@/gen/blog.makebelieve = run ./list-posts.sh > %out
+@/gen/blog.makebelieve = capture ./list-posts.sh
 @/blog/ = import @/gen/blog.makebelieve
 ```
 
@@ -573,6 +574,11 @@ anything it read changes, and looks wait for that too, so what is there
 always follows what it last built. One generated manifest may declare
 another, for it or any other manifest to import, and looking in the
 directory the second fills waits for both.
+
+A `copy` of an output in a generated manifest's directory of outputs
+waits for the manifest too. Whether that output is declared is not known
+before then, so one that turns out not to be fails the copy's build, not
+the manifest the copy is in.
 
 A generated manifest whose build fails, or which has problems of its
 own, keeps the rules it last had - or none, if it never had any - and
