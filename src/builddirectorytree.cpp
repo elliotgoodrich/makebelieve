@@ -619,7 +619,12 @@ LoadedManifest load_manifest(
     loaded.generated_problems += text;
   }
 
-  for (const Manifest::Error& error : Manifest::link(rules)) {
+  std::vector<Path> generated;
+  generated.reserve(loaded.generated.size());
+  for (const LoadedManifest::Generated& one : loaded.generated) {
+    generated.push_back(one.prefix);
+  }
+  for (const Manifest::Error& error : Manifest::link(rules, generated)) {
     problem(std::format("{}:{}: {}", error.file, error.line, error.message));
   }
   if (problems.empty()) {
@@ -863,6 +868,10 @@ class BuildDirectoryTree::Impl {
   // output both active and stale changed after its build was claimed. Apart
   // from m_outputs, as a build outlives its output's rule.
   std::map<Path, ActiveBuild> m_active_builds;
+
+  // The build of each generated manifest that has finished, but whose rules are
+  // not in place yet, which a lookup waits for as if it were still under way.
+  std::unordered_map<Path, BuildCoordinator::AttemptPtr> m_applying;
 
   // When outputs with no `%build` of their own are built, though
   // BuildMode::all acts as BuildMode::predicted until m_started; see mode_of()
@@ -1405,6 +1414,7 @@ class BuildDirectoryTree::Impl {
 
   // As build_now, for a request already found to come from the build of
   // @a requester, or from none.
+  // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
   [[nodiscard]] exec::task<std::error_code> build_as(
       Path output,
       std::optional<Path> requester,
@@ -1898,6 +1908,10 @@ class BuildDirectoryTree::Impl {
         // takes a fresh one.
         if (!declared->stale &&
             declared->command.action != Manifest::Action::Tracing) {
+          if (const auto applying = m_applying.find(output);
+              applying != m_applying.end()) {
+            wait.attempt = applying->second;
+          }
           return wait;
         }
         launch = claim_build(output, *declared, ActiveBuild());
@@ -1929,24 +1943,50 @@ class BuildDirectoryTree::Impl {
       BuildCoordinator::AttemptPtr self,
       std::optional<TraceLane> lane,
       std::shared_ptr<std::shared_ptr<const OpenedFile>> copied) {
+    const Path reader = BuildCoordinator::output_of(self);
+    const std::expected<void, std::error_code> held =
+        co_await wait_for_holds(source, false, reader, lane);
     // Its input even if the copy fails, so the original building retries it -
-    // or, for a conflict, resolving it does.
-    if (is_conflicting(source)) {
-      co_return std::unexpected(BuildFailure(
-          std::make_error_code(std::errc::io_error), {as_input(source)}));
+    // or, for a conflict, resolving it does, and for one not declared, its
+    // being declared. Only now, as what declared it while this waited is no
+    // change to what this copies.
+    record_read(reader, source);
+    if (!held.has_value()) {
+      co_return std::unexpected(BuildFailure(held.error()));
     }
-    if (const std::error_code error = co_await wait_up_to_date(
-            source, BuildCoordinator::output_of(self), lane)) {
-      co_return std::unexpected(BuildFailure(error, {as_input(source)}));
+    if (is_conflicting(source)) {
+      co_return std::unexpected(
+          BuildFailure(std::make_error_code(std::errc::io_error)));
+    }
+    if (const std::string_view reason = why_not_copyable(source);
+        !reason.empty()) {
+      co_return std::unexpected(BuildFailure(
+          make_error_code(BuildError::copy_source_unreadable), {},
+          std::format("cannot copy [{}]: {}\n", as_input(source), reason)));
+    }
+    if (const std::error_code error =
+            co_await wait_up_to_date(source, reader, lane)) {
+      co_return std::unexpected(BuildFailure(error));
     }
     std::expected<std::shared_ptr<const OpenedFile>, std::error_code> opened =
         co_await m_structure.open(source);
     if (!opened.has_value()) {
-      co_return std::unexpected(
-          BuildFailure(opened.error(), {as_input(source)}));
+      co_return std::unexpected(BuildFailure(opened.error()));
     }
     *copied = std::move(*opened);
-    co_return BuildOutput{.inputs = {as_input(source)}};
+    co_return BuildOutput{};
+  }
+
+  // Why the output @a source, claimed by no more than one rule, cannot be
+  // copied - which the manifest is rejected for, unless a generated one could
+  // have declared it - or nothing if it can be.
+  [[nodiscard]] std::string_view why_not_copyable(const Path& source) {
+    const std::lock_guard lock(m_mutex);
+    const Output* const declared = find_output(source);
+    if (declared == nullptr) {
+      return "it is not declared";
+    }
+    return declared->command.directory_output ? "it is a directory output" : "";
   }
 
   // The outputs that hold a look at @a path - or, if @a listing, a listing of
@@ -2001,7 +2041,8 @@ class BuildDirectoryTree::Impl {
 
   // Whether an open of @a output would wait, or fail, rather than serve what
   // is there: it is claimed by more than one rule, or built by a command and
-  // stale or building.
+  // stale or building - or, for a generated manifest, its rules are not in
+  // place yet.
   // @pre m_mutex is held.
   [[nodiscard]] bool awaits_build(const Path& output) const {
     if (m_conflicts.contains(output)) {
@@ -2010,7 +2051,8 @@ class BuildDirectoryTree::Impl {
     const Output* const declared = find_output(output);
     return declared != nullptr &&
            declared->command.action != Manifest::Action::Status &&
-           (declared->stale || m_active_builds.contains(output));
+           (declared->stale || m_active_builds.contains(output) ||
+            m_applying.contains(output));
   }
 
   // Brings each output that holds a look at @a path, as held_outputs() gives
@@ -2026,6 +2068,18 @@ class BuildDirectoryTree::Impl {
       // Unlocked: it may read /proc.
       requester = m_coordinator->resolve(context.requester_pid);
     }
+    co_return co_await wait_for_holds(std::move(path), listing,
+                                      std::move(requester), context.trace_lane);
+  }
+
+  // As above, for a look already found to come from the build of
+  // @a requester, or from none.
+  // NOLINTNEXTLINE(misc-no-recursion): see launch_build.
+  exec::task<std::expected<void, std::error_code>> wait_for_holds(
+      Path path,
+      bool listing,
+      std::optional<Path> requester,
+      std::optional<TraceLane> lane) {
     std::unordered_set<Path> waited;
     if (requester.has_value()) {
       waited.insert(*requester);
@@ -2042,7 +2096,7 @@ class BuildDirectoryTree::Impl {
       const Path& output = *next;
       waited.insert(output);
       if (const std::error_code error =
-              co_await build_as(output, requester, context.trace_lane);
+              co_await build_as(output, requester, lane);
           error && !passed_over(output)) {
         co_return std::unexpected(error);
       }
@@ -2565,6 +2619,8 @@ class BuildDirectoryTree::Impl {
             append_unsettled(unsettled_report, output, declared->command,
                              declared->unsettled->builds);
           }
+        } else if (result.has_value() && m_generated.contains(output)) {
+          m_applying.insert_or_assign(output, attempt);
         }
       }
     }
@@ -2582,6 +2638,12 @@ class BuildDirectoryTree::Impl {
     // on it - a lookup in its directory of outputs - is released.
     if (result.has_value()) {
       reload_after_build(output);
+      const std::lock_guard lock(m_mutex);
+      // Another build of it may have finished since, and be waiting its turn.
+      if (const auto applying = m_applying.find(output);
+          applying != m_applying.end() && applying->second == attempt) {
+        m_applying.erase(applying);
+      }
     }
 
     // Only now the content is in place may a waiting open() be released.

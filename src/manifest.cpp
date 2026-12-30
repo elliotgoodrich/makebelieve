@@ -834,7 +834,13 @@ std::optional<Manifest::Import> Manifest::instantiate(const Import& import,
 
 Manifest Manifest::parse(std::string_view text) {
   Manifest manifest = parse_file(text, Context{});
-  std::vector<Error> errors = link(manifest.m_rules);
+  std::vector<Path> generated;
+  for (const Import& import : manifest.m_imports) {
+    if (import.path.is_within("@")) {
+      generated.push_back(import.prefix);
+    }
+  }
+  std::vector<Error> errors = link(manifest.m_rules, generated);
   manifest.m_errors.insert(manifest.m_errors.end(), errors.begin(),
                            errors.end());
   std::ranges::stable_sort(manifest.m_errors, {}, &Manifest::Error::line);
@@ -1721,7 +1727,8 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
   return manifest;
 }
 
-std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
+std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in,
+                                            std::span<const Path> generated) {
   std::vector<Error> errors;
   const auto reject = [&](const Rule& rule, std::string message) {
     errors.push_back(
@@ -1752,6 +1759,11 @@ std::vector<Manifest::Error> Manifest::link(std::vector<Rule>& rules_in) {
       continue;
     }
     const Path source = std::string_view(rule.command).substr(2);
+    if (std::ranges::any_of(generated, [&source](const Path& directory) {
+          return source != directory && source.is_within(directory);
+        })) {
+      continue;
+    }
     if (!files.contains(source)) {
       reject(rule, std::format("`@/{}` copies `@/{}`, which is not declared",
                                rule.output, source));

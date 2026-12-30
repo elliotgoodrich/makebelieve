@@ -314,8 +314,12 @@ class Manifest {
   /// outright, and no pattern over outputs may be able to produce, directly
   /// or through other patterns, an output its own pattern matches. Each rule
   /// failing that is removed from @a rules, and returned as an error in its
-  /// file.
-  [[nodiscard]] static std::vector<Error> link(std::vector<Rule>& rules);
+  /// file. A `copy` of anything beneath one of @a generated, the directories
+  /// of outputs that generated manifests fill, is left for its build to check,
+  /// as what they declare is not known until they are built.
+  [[nodiscard]] static std::vector<Error> link(
+      std::vector<Rule>& rules,
+      std::span<const Path> generated = {});
 
   /// The import the pattern import @a import stands for given the file
   /// @a path, relative to the root manifest's directory, with each capture's

@@ -5463,6 +5463,128 @@ CommandRunner building(std::map<Path, std::string> contents, int& runs) {
   };
 }
 
+// A copy, in the manifest importing it, of an output only a generated manifest
+// declares builds that manifest first, and follows what it then says.
+TEST_F(BuildDirectoryTreeTest, CopiesAnOutputAGeneratedManifestDeclares) {
+  source.write_file("gen.txt", "v1");
+  write_manifest(std::string(k_generating) +
+                 "@/copy.txt = copy @/blog/a.txt\n");
+  Generator generator;
+  generator.set("@/a.txt = run a %out\n");
+  std::vector<std::string> problems;
+  const BuildDirectoryTree tree(
+      source, generator.runner(),
+      [&](const std::string& text) { problems.push_back(text); });
+  EXPECT_EQ(generator.runs(), 0);
+  // Copied once: its source being declared meanwhile puts nothing out of date.
+  int published = 0;
+  {
+    const Subscription subscription =
+        tree.subscribe_to_changes([&published](const DirectoryTreeDiff& diff) {
+          published += diff.changed_paths.contains("copy.txt") ? 1 : 0;
+        });
+    EXPECT_EQ(read_output(tree, "copy.txt"), "ran a %out in @/gen");
+  }
+  EXPECT_EQ(published, 1);
+  EXPECT_EQ(generator.runs(), 1);
+
+  generator.set("@/a.txt = run other %out\n");
+  source.write_file("gen.txt", "v2");
+  EXPECT_EQ(read_output(tree, "copy.txt"), "ran other %out in @/gen");
+  EXPECT_EQ(problems, std::vector<std::string>{});
+}
+
+// One it turns out not to declare, or to declare as a directory, fails the
+// copy alone, until it does.
+TEST_F(BuildDirectoryTreeTest, ACopyOfWhatAGeneratedManifestLacksFails) {
+  source.write_file("gen.txt", "v1");
+  write_manifest(std::string(k_generating) +
+                 "@/copy.txt = copy @/blog/a.txt\n"
+                 "@/other.txt = run other %out\n");
+  Generator generator;
+  generator.set("@/b.txt = run b %out\n");
+  std::vector<std::string> problems;
+  const BuildDirectoryTree tree(
+      source, generator.runner(),
+      [&](const std::string& text) { problems.push_back(text); });
+  EXPECT_FALSE(DirectoryTreeUtil::open(tree, "copy.txt").has_value());
+  EXPECT_TRUE(tree.status_report().contains(
+      "cannot copy [@/blog/a.txt]: it is not declared"))
+      << tree.status_report();
+  EXPECT_EQ(read_output(tree, "other.txt"), "ran other %out in ");
+  EXPECT_TRUE(found(tree, "blog/b.txt"));
+
+  generator.set("@/a.txt/** = run a %out\n");
+  source.write_file("gen.txt", "v2");
+  EXPECT_FALSE(DirectoryTreeUtil::open(tree, "copy.txt").has_value());
+  EXPECT_TRUE(tree.status_report().contains(
+      "cannot copy [@/blog/a.txt]: it is a directory output"))
+      << tree.status_report();
+
+  generator.set("@/a.txt = run a %out\n");
+  source.write_file("gen.txt", "v3");
+  EXPECT_EQ(read_output(tree, "copy.txt"), "ran a %out in @/gen");
+  EXPECT_EQ(tree.status_report(), "");
+  EXPECT_EQ(problems, std::vector<std::string>{});
+}
+
+// A generated manifest reading a copy of what it alone could declare cannot
+// wait on itself, so the copy fails.
+TEST_F(BuildDirectoryTreeTest, AGeneratedManifestCopyingFromItselfFails) {
+  write_manifest(
+      "@/gen.makebelieve = copy @/blog/a.txt\n"
+      "@/blog/ = import @/gen.makebelieve\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(source, building({}, runs));
+  EXPECT_FALSE(DirectoryTreeUtil::open(tree, "gen.makebelieve").has_value());
+  EXPECT_FALSE(found(tree, "blog/a.txt"));
+  EXPECT_EQ(runs, 0);
+}
+
+// A look that comes once a generated manifest is built, but before its rules
+// are in place, waits for them as one that came while it was building does.
+TEST_F(BuildDirectoryTreeTest, LooksWaitForAGeneratedManifestsRules) {
+  using namespace std::chrono_literals;
+  // The problems of one manifest are reported as the other's rules are about to
+  // be put in place, which is when to look.
+  write_manifest(
+      "@/bad.makebelieve = run bad %out\n"
+      "@/bad/ = import @/bad.makebelieve\n"
+      "@/good.makebelieve = run good %out\n"
+      "@/good/ = import @/good.makebelieve\n"
+      "@/copy.txt = copy @/good/a.txt\n");
+  int runs = 0;
+  std::function<void()> on_problem;
+  const BuildDirectoryTree tree(
+      source,
+      building({{"bad.makebelieve", "not a rule\n"},
+                {"good.makebelieve", "@/a.txt = run a %out\n"},
+                {"good/a.txt", "a"}},
+               runs),
+      [&on_problem](const std::string&) {
+        if (on_problem) {
+          std::exchange(on_problem, nullptr)();
+        }
+      });
+  EXPECT_FALSE(found(tree, "bad/x.txt"));
+
+  std::future<bool> look;
+  std::future<std::string> copy;
+  on_problem = [&] {
+    look = std::async(std::launch::async,
+                      [&tree] { return found(tree, "good/a.txt"); });
+    copy = std::async(std::launch::async,
+                      [&tree] { return read_output(tree, "copy.txt"); });
+    // Time for either to go ahead without the rules, were it to.
+    EXPECT_EQ(look.wait_for(100ms), std::future_status::timeout);
+    EXPECT_EQ(copy.wait_for(100ms), std::future_status::timeout);
+  };
+  EXPECT_TRUE(found(tree, "good/a.txt"));
+  ASSERT_TRUE(look.valid());
+  EXPECT_TRUE(look.get());
+  EXPECT_EQ(copy.get(), "a");
+}
+
 constexpr std::string_view k_chained =
     "@/gen.makebelieve = run gen %out\n"
     "@/a/ = import @/z/inner.makebelieve\n"
@@ -5514,6 +5636,44 @@ TEST_F(BuildDirectoryTreeTest, LooksWaitForWhatAGeneratedManifestImports) {
                        runs));
   EXPECT_TRUE(found(tree, "z/sub/x.txt"));
   EXPECT_EQ(runs, 2);
+}
+
+// So does a copy, whether the manifest importing the last in the chain is the
+// one it is in or is generated too, and nothing else is built for it.
+TEST_F(BuildDirectoryTreeTest, CopiesWaitForAChainOfGeneratedManifests) {
+  const std::string unrelated =
+      "@/other.makebelieve = run other %out\n"
+      "@/other/ = import @/other.makebelieve\n";
+  {
+    write_manifest(std::string(k_chained) + unrelated +
+                   "@/copy.txt = copy @/a/x.txt\n");
+    int runs = 0;
+    const BuildDirectoryTree tree(
+        source,
+        building({{"gen.makebelieve", "@/inner.makebelieve = run inner %out\n"},
+                  {"z/inner.makebelieve", "@/x.txt = run x %out\n"},
+                  {"a/x.txt", "x"}},
+                 runs));
+    EXPECT_EQ(read_output(tree, "copy.txt"), "x");
+    EXPECT_EQ(runs, 3);
+  }
+  write_manifest(
+      "@/one.makebelieve = run one %out\n"
+      "@/z/ = import @/one.makebelieve\n" +
+      unrelated + "@/copy.txt = copy @/z/sub/deep/x.txt\n");
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, building({{"one.makebelieve",
+                         "@/two.makebelieve = run two %out\n"
+                         "@/sub/ = import @/two.makebelieve\n"},
+                        {"z/two.makebelieve",
+                         "@/three.makebelieve = run three %out\n"
+                         "@/deep/ = import @/three.makebelieve\n"},
+                        {"z/sub/three.makebelieve", "@/x.txt = run x %out\n"},
+                        {"z/sub/deep/x.txt", "x"}},
+                       runs));
+  EXPECT_EQ(read_output(tree, "copy.txt"), "x");
+  EXPECT_EQ(runs, 4);
 }
 
 // One in a chain that fails leaves what it would have filled empty, and is
