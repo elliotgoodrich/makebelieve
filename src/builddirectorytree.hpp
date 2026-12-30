@@ -166,6 +166,11 @@ class BuildDirectoryTree : public DirectoryTree {
   /// - but not of one that stops being claimed by more than one. Called on
   /// the source's watcher thread, or on the constructing thread for those
   /// there are from the start.
+  ///
+  /// Also told, once until it next settles or its rule changes, of an output
+  /// left out of date because something it reads changed during each of several
+  /// builds in a row, as when its command writes a file it reads. That is not
+  /// in @link status_report. Called as for a build that failed.
   using BuildFailureHandler = std::function<void(const std::string& report)>;
 
   /// How long a build of a `BuildMode::predicted` output that nobody waited on

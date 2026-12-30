@@ -2215,6 +2215,265 @@ TEST_F(BuildDirectoryTreeTest, AFailureWhoseInputChangedMidBuildIsRetried) {
   EXPECT_EQ(output_size(tree, "output.txt"), std::string("fixed").size());
 }
 
+// Whether @a holds comes to be true within a generous timeout, checking often.
+template <class Predicate>
+bool eventually(const Predicate& holds) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (!holds()) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
+
+// As counting_with_inputs, but calling @a edit during its first build, as a
+// change to the source landing while that runs.
+CommandRunner edited_during_first(int& runs,
+                                  std::vector<Input> inputs,
+                                  std::function<void()> edit) {
+  return [&runs, inputs = std::move(inputs),
+          edit = std::move(edit)](const Command& /*command*/) {
+    if (++runs == 1) {
+      edit();
+    }
+    return TestSupportUtil::finished(BuildOutput{
+        .content = "build " + std::to_string(runs), .inputs = inputs});
+  };
+}
+
+// What a first build reads is known only once it ends, but a change to it
+// meanwhile counts all the same, so the open waiting gets the build after it.
+TEST_F(BuildDirectoryTreeTest, AnInputEditedDuringAFirstBuildRebuilds) {
+  source.write_file("input.txt", "old");
+  write_manifest("@/output.txt = run build %out\n");
+
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, edited_during_first(runs, {"input.txt"}, [this] {
+        source.write_file("input.txt", "newer");
+      }));
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
+
+  // That build saw the change, so is up to date.
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
+// Each kind of change is matched as one after the build is.
+TEST_F(BuildDirectoryTreeTest, AnEntryAddedDuringAFirstBuildRebuildsAListing) {
+  source.make_directory("src");
+  write_manifest("@/output.txt = run build %out\n");
+
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, edited_during_first(runs, {Input("src", true)}, [this] {
+        source.write_file("src/new.txt", "new");
+      }));
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
+TEST_F(BuildDirectoryTreeTest, AMissingPathAppearingDuringAFirstBuildRebuilds) {
+  write_manifest("@/output.txt = run build %out\n");
+
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source,
+      edited_during_first(runs, {Path("generated") / "missing.h"},
+                          [this] { source.make_directory("generated"); }));
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
+TEST_F(BuildDirectoryTreeTest, AnUnrelatedEditDuringAFirstBuildDoesNotRebuild) {
+  source.make_directory("src");
+  source.write_file("src/a.txt", "a");
+  source.write_file("input.txt", "v1");
+  source.write_file("other.txt", "v1");
+  write_manifest("@/output.txt = run build %out\n");
+
+  int runs = 0;
+  // Only looks at `src`, whose entries it so does not depend on.
+  const BuildDirectoryTree tree(
+      source, edited_during_first(runs, {"input.txt", "src"}, [this] {
+        source.write_file("other.txt", "v2");
+        source.write_file("src/a.txt", "changed");
+        source.write_file("src/b.txt", "new");
+      }));
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+  EXPECT_EQ(runs, 1);
+}
+
+// A change is held against only the builds it landed during, not one started
+// since, though another build under way still has it to answer for.
+TEST_F(BuildDirectoryTreeTest, AnEditBeforeAFirstBuildDoesNotRebuildIt) {
+  source.write_file("input.txt", "v1");
+  write_manifest(
+      "@/slow.txt = run slow %out\n"
+      "@/output.txt = run build %out\n");
+
+  const DeferredRunner slow;
+  int runs = 0;
+  const BuildDirectoryTree tree(
+      source, [&, held = slow.runner()](Command command) {
+        if (command.output == "slow.txt") {
+          return held(std::move(command));
+        }
+        ++runs;
+        return TestSupportUtil::finished(BuildOutput{
+            .content = std::string("built"), .inputs = {"input.txt"}});
+      });
+  std::thread reader(
+      [&] { EXPECT_EQ(read_output(tree, "slow.txt"), "slow 2"); });
+  ASSERT_TRUE(slow.wait_for_runs(1));
+  source.write_file("input.txt", "v2");
+
+  EXPECT_EQ(read_output(tree, "output.txt"), "built");
+  EXPECT_EQ(runs, 1);
+
+  slow.complete(
+      BuildOutput{.content = std::string("slow 1"), .inputs = {"input.txt"}});
+  ASSERT_TRUE(slow.wait_for_runs(2));
+  slow.complete(
+      BuildOutput{.content = std::string("slow 2"), .inputs = {"input.txt"}});
+  reader.join();
+}
+
+// A rebuild may read what the build before it did not.
+TEST_F(BuildDirectoryTreeTest, ANewInputEditedDuringARebuildRebuilds) {
+  source.write_file("a.txt", "v1");
+  source.write_file("b.txt", "v1");
+  write_manifest("@/output.txt = run build %out\n");
+
+  const DeferredRunner builds;
+  const BuildDirectoryTree tree(source, builds.runner());
+  const auto result = [](std::string bytes, std::vector<Input> inputs) {
+    return BuildOutput{.content = std::move(bytes),
+                       .inputs = std::move(inputs)};
+  };
+  std::thread first([&] { EXPECT_EQ(read_output(tree, "output.txt"), "1"); });
+  ASSERT_TRUE(builds.wait_for_runs(1));
+  builds.complete(result("1", {"a.txt"}));
+  first.join();
+
+  source.write_file("a.txt", "v2");
+  ASSERT_TRUE(builds.wait_for_runs(2));
+  source.write_file("b.txt", "v2");
+  EXPECT_EQ(builds.runs(), 2);
+  builds.complete(result("2", {"a.txt", "b.txt"}));
+
+  ASSERT_TRUE(builds.wait_for_runs(3));
+  builds.complete(result("3", {"a.txt", "b.txt"}));
+  EXPECT_EQ(read_output(tree, "output.txt"), "3");
+  EXPECT_EQ(builds.runs(), 3);
+}
+
+// The edit may be what fixes the failure - even building once, when a failure
+// otherwise stands.
+TEST_F(BuildDirectoryTreeTest, AnInputEditedDuringAFailingFirstBuildRetriesIt) {
+  write_manifest("@/output.txt = run build %out\n");
+  for (const BuildMode mode : {BuildMode::predicted, BuildMode::once}) {
+    source.write_file("input.txt", "broken");
+    int runs = 0;
+    const BuildDirectoryTree tree(
+        source,
+        [&](const Command& /*command*/) {
+          if (++runs > 1) {
+            return TestSupportUtil::finished(built("fixed"));
+          }
+          source.write_file("input.txt", "mended");
+          return TestSupportUtil::finished(std::unexpected(
+              BuildFailure(exit_status_error(1), {"input.txt"})));
+        },
+        {}, nullptr, {}, mode);
+    EXPECT_EQ(read_output(tree, "output.txt"), "fixed");
+    EXPECT_EQ(runs, 2);
+  }
+}
+
+// A command that writes what it reads changes its own input every time, which
+// cannot be told from an edit. It is not rebuilt for that without end.
+TEST_F(BuildDirectoryTreeTest, AFirstBuildWritingItsInputIsNotRebuiltForever) {
+  source.write_file("input.txt", "");
+  write_manifest("@/output.txt = run build %out\n");
+
+  int runs = 0;
+  std::vector<std::string> reports;
+  const BuildDirectoryTree tree(
+      source,
+      [&](const Command& /*command*/) {
+        // Ends, so that a loop fails this test rather than hangs it.
+        if (++runs < 50) {
+          source.write_file("input.txt", std::to_string(runs));
+        }
+        return TestSupportUtil::finished(
+            BuildOutput{.content = "build " + std::to_string(runs),
+                        .inputs = {"input.txt"}});
+      },
+      {}, nullptr,
+      [&reports](const std::string& report) { reports.push_back(report); },
+      BuildMode::all);
+
+  // Nobody waits on these.
+  tree.start();
+  EXPECT_EQ(runs, 4);
+  ASSERT_EQ(reports.size(), 1U);
+  EXPECT_TRUE(reports[0].starts_with("@/output.txt is out of date but"))
+      << reports[0];
+  EXPECT_TRUE(reports[0].contains("last 4 builds: run build %out\n"))
+      << reports[0];
+}
+
+// Nor does an open wait for it to settle without end: it gets what the build
+// after a few abandoned ones built, which is not followed by another.
+TEST_F(BuildDirectoryTreeTest, AnOpenOfWhatWritesItsInputEnds) {
+  source.write_file("input.txt", "");
+  write_manifest("@/output.txt = run build %out\n");
+
+  exec::static_thread_pool threads(2);
+  BuildCoordinator coordinator(unlimited_permits(), BuildProcessTracker::none(),
+                               threads.get_scheduler());
+  const DeferredRunner builds;
+  std::vector<std::string> reports;
+  const BuildDirectoryTree tree(
+      source, builds.runner(), coordinator, {}, nullptr,
+      [&reports](const std::string& report) { reports.push_back(report); });
+
+  // Told of it the first time only, though each open tries again.
+  for (const int before : {0, 4}) {
+    std::thread reader([&] {
+      EXPECT_EQ(read_output(tree, "output.txt"), std::to_string(before + 4));
+    });
+    for (int i = before + 1; i <= before + 4; ++i) {
+      ASSERT_TRUE(builds.wait_for_runs(i));
+      ASSERT_TRUE(eventually([&] { return coordinator.stats().waits == 1; }));
+      // Once its input is known, the edit itself stops all but the last.
+      const int stopped = builds.stopped();
+      source.write_file("input.txt", std::to_string(i));
+      if (builds.stopped() == stopped) {
+        builds.complete(
+            BuildOutput{.content = std::to_string(i), .inputs = {"input.txt"}});
+      }
+    }
+    reader.join();
+    EXPECT_EQ(builds.runs(), before + 4);
+    EXPECT_EQ(reports.size(), 1U);
+  }
+
+  // A build that settles is the end of it.
+  std::thread reader([&] { EXPECT_EQ(read_output(tree, "output.txt"), "9"); });
+  ASSERT_TRUE(builds.wait_for_runs(9));
+  builds.complete(
+      BuildOutput{.content = std::string("9"), .inputs = {"input.txt"}});
+  reader.join();
+  EXPECT_EQ(builds.runs(), 9);
+  EXPECT_EQ(reports.size(), 1U);
+}
+
 // A runner whose builds of the outputs in @a failures fail as given there, and
 // whose others build "built", counting them all in @a runs.
 CommandRunner failing(int& runs,
@@ -2377,20 +2636,6 @@ TEST_F(BuildDirectoryTreeTest, TellsTheBuildFailureHandlerOfEachFailure) {
                 "@/bad.txt failed (exit 2): run build %out\n    no\n"}));
   EXPECT_EQ(tree.status_report(),
             "@/bad.txt failed (exit 2): run build %out\n    no\n");
-}
-
-// Whether @a holds comes to be true within a generous timeout, checking often.
-template <class Predicate>
-bool eventually(const Predicate& holds) {
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (!holds()) {
-    if (std::chrono::steady_clock::now() > deadline) {
-      return false;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  return true;
 }
 
 // A build under way is reported as building, then leaves the report once it
@@ -3770,6 +4015,48 @@ TEST_F(BuildDirectoryTreeCacheTest, AnInputChangedMeanwhileRebuilds) {
   EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
 }
 
+// Content built from an input since edited is not recorded as built from what
+// that input holds now, so a restart does not serve it.
+TEST_F(BuildDirectoryTreeCacheTest, AnInputEditedDuringAFirstBuildIsNotLost) {
+  source.write_file("input.txt", "old");
+  write_manifest("@/output.txt = run build %out\n");
+  int runs = 0;
+  const auto runner = [&] {
+    return edited_during_first(runs, {"input.txt"}, [this] {
+      source.write_file("input.txt", "newer");
+    });
+  };
+  EXPECT_EQ(first_run(runner(), {"output.txt"}),
+            (std::vector<std::string>{"build 2"}));
+
+  const BuildDirectoryTree tree(source, runner(), {}, &reopen());
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
+// Nor is content served meanwhile, as nothing waited for its build.
+TEST_F(BuildDirectoryTreeCacheTest, ABuildOutOfDateAsItEndsIsNotRecorded) {
+  source.write_file("input.txt", "old");
+  write_manifest("@/output.txt = run build %out\n");
+  const DeferredRunner builds;
+  const auto result = [](std::string bytes) {
+    return BuildOutput{.content = std::move(bytes), .inputs = {"input.txt"}};
+  };
+  const BuildDirectoryTree tree(source, builds.runner(), {}, &*cache, {},
+                                BuildMode::all);
+  tree.start();
+  ASSERT_TRUE(builds.wait_for_runs(1));
+  source.write_file("input.txt", "newer");
+  builds.complete(result("old"));
+  EXPECT_TRUE(recorded().empty());
+
+  ASSERT_TRUE(builds.wait_for_runs(2));
+  builds.complete(result("newer"));
+  EXPECT_EQ(read_output(tree, "output.txt"), "newer");
+  EXPECT_EQ(recorded(), (std::vector<Path>{"output.txt"}));
+  EXPECT_EQ(builds.runs(), 2);
+}
+
 TEST_F(BuildDirectoryTreeCacheTest, ADeletedInputRebuilds) {
   source.write_file("input.txt", "v1");
   write_manifest("@/output.txt = run build input.txt %out\n");
@@ -4702,6 +4989,143 @@ TEST_F(BuildDirectoryTreeMountLookupTest,
   tree = &mounted;
   EXPECT_EQ(read_output(mounted, "reader.txt"), "build 2");
   EXPECT_EQ(runs, 2);
+}
+
+// An output opened during a first build is an input of it too, so an edit that
+// puts that output out of date meanwhile does the same to what read it.
+TEST_F(BuildDirectoryTreeMountLookupTest,
+       AnOutputReadThenOutOfDateDuringAFirstBuildRebuilds) {
+  source.write_file("input.txt", "old");
+  write_manifest("@/reader.txt = run read %out\n@/other.txt = run o %out\n");
+  const BuildDirectoryTree mounted(
+      source,
+      [this](const Command& command) {
+        if (command.output != "reader.txt") {
+          return TestSupportUtil::finished(BuildOutput{
+              .content = std::string("other"), .inputs = {"input.txt"}});
+        }
+        ++runs;
+        const auto opened = stdexec::sync_wait(tree->open(
+            "other.txt", OpenContext{.requester_pid = k_reader_pid}));
+        EXPECT_TRUE(opened.has_value() && std::get<0>(*opened).has_value());
+        if (runs == 1) {
+          source.write_file("input.txt", "newer");
+        }
+        return TestSupportUtil::finished(
+            built("build " + std::to_string(runs)));
+      },
+      coordinator);
+  tree = &mounted;
+  EXPECT_EQ(read_output(mounted, "reader.txt"), "build 2");
+  EXPECT_EQ(runs, 2);
+}
+
+// So is an output looked for and not found, which a new rule then declares -
+// but one looked for only after that saw it as it is.
+TEST_F(BuildDirectoryTreeMountLookupTest,
+       ARuleAddedDuringAFirstBuildRebuildsOnlyWhatLookedBefore) {
+  const std::string_view rules = "@/reader.txt = run read %out\n";
+  for (const bool looks_before : {true, false}) {
+    write_manifest(rules);
+    runs = 0;
+    const BuildDirectoryTree mounted(
+        source,
+        [&](const Command&) {
+          ++runs;
+          const OpenContext context{.requester_pid = k_reader_pid};
+          if (looks_before) {
+            static_cast<void>(tree->ls_sync("", context));
+          }
+          if (runs == 1) {
+            write_manifest(std::string(rules) + "@/later.txt = run l %out\n");
+          }
+          static_cast<void>(tree->ls_sync("", context));
+          return TestSupportUtil::finished(
+              built("build " + std::to_string(runs)));
+        },
+        coordinator);
+    tree = &mounted;
+    EXPECT_EQ(read_output(mounted, "reader.txt"),
+              looks_before ? "build 2" : "build 1");
+  }
+}
+
+// What reads an output whose command writes its own input goes out of date
+// each time that builds, and is not rebuilt for that without end either.
+TEST_F(BuildDirectoryTreeMountLookupTest,
+       AReaderOfAnOutputWritingItsInputIsNotRebuiltForever) {
+  source.write_file("input.txt", "");
+  const auto rules = [](std::string_view command) {
+    return std::format(
+        "@/reader.txt = run read %out\n"
+        "    %build = all\n"
+        "@/other.txt = run {} %out\n",
+        command);
+  };
+  write_manifest(rules("settle"));
+
+  const DeferredRunner readers;
+  const DeferredRunner others;
+  const BuildDirectoryTree mounted(
+      source,
+      [read = readers.runner(), other = others.runner()](Command command) {
+        return command.output == "reader.txt" ? read(std::move(command))
+                                              : other(std::move(command));
+      },
+      coordinator, {}, nullptr, {}, BuildMode::requested);
+
+  // Each build of the reader opens the other output.
+  std::atomic<bool> done = false;
+  std::atomic<int> read = 0;
+  std::thread reading([&] {
+    while (!done) {
+      if (readers.runs() == read) {
+        std::this_thread::yield();
+        continue;
+      }
+      const auto opened = stdexec::sync_wait(mounted.open(
+          "other.txt", OpenContext{.requester_pid = k_reader_pid}));
+      EXPECT_TRUE(opened.has_value() && std::get<0>(*opened).has_value());
+      ++read;
+      readers.complete(built("read"));
+    }
+  });
+  // Settled, so far.
+  mounted.start();
+  EXPECT_TRUE(others.wait_for_runs(1));
+  others.complete(built("settled"));
+  EXPECT_TRUE(eventually([&] { return mounted.status_report().empty(); }));
+  EXPECT_EQ(readers.runs(), 1);
+
+  write_manifest(rules("write-input"));
+  for (int i = 2;; ++i) {
+    if (!eventually([&] {
+          return others.runs() >= i || mounted.status_report().empty();
+        }) ||
+        others.runs() < i) {
+      break;
+    }
+    // Only once waited on, or an open yet to come back from the build before
+    // would start another.
+    EXPECT_TRUE(eventually([&] { return coordinator.stats().waits == 1; }));
+    // Ends, so that a loop fails this test rather than hangs it.
+    if (i >= 50) {
+      others.complete(built("settled"));
+      continue;
+    }
+    const int stopped = others.stopped();
+    source.write_file("input.txt", std::to_string(i));
+    if (others.stopped() == stopped) {
+      others.complete(
+          BuildOutput{.content = std::to_string(i), .inputs = {"input.txt"}});
+    }
+  }
+  EXPECT_TRUE(mounted.status_report().empty());
+  EXPECT_EQ(readers.runs(), 5);
+  EXPECT_EQ(others.runs(), 17);
+
+  done = true;
+  reading.join();
 }
 
 // A lookup from no build of ours - a person at a shell, say - records nothing.
