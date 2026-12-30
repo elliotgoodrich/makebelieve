@@ -149,6 +149,10 @@ constexpr std::chrono::seconds k_racy_window(2);
 // so an output that changes faster than it builds is still served.
 constexpr unsigned k_max_abandoned_in_a_row = 3;
 
+// How many builds of an output in a row may be followed by another, asked for
+// by nobody, because each ended out of date; see Output::unsettled.
+constexpr unsigned k_max_unsettled_in_a_row = 3;
+
 // The error a wait on an abandoned build gets, which never leaves the tree:
 // the waiter goes on to wait for the build that replaced it.
 class SupersededCategory final : public std::error_category {
@@ -814,6 +818,10 @@ class BuildDirectoryTree::Impl {
     BuildCoordinator::AttemptPtr attempt;
     BuildCoordinator::AttemptPtr next;
 
+    // The moment this was claimed, so a change at it or after may have landed
+    // once the command had read what it changed.
+    std::uint64_t began = 0;
+
     // The output's generation when this started, so its result is kept in the
     // cache only if nothing invalidated it since.
     std::uint64_t generation = 0;
@@ -834,9 +842,16 @@ class BuildDirectoryTree::Impl {
     // Set when the coordinator starts the command.
     bool running = false;
 
-    // Outputs opened, looked up or listed through us, mapped to whether they
-    // were listed. Tracing sees only the source.
-    std::unordered_map<Path, bool> reads;
+    // How it looked at an output, and the moment it first did: a change before
+    // that is one it saw.
+    struct Read {
+      bool listed = false;
+      std::uint64_t since = 0;
+    };
+
+    // Outputs opened, looked up or listed through us. Tracing sees only the
+    // source.
+    std::unordered_map<Path, Read> reads;
 
     // Outputs it looked up while they were out of date that have been built
     // since, and that it has not opened since looking. Any left once it is done
@@ -871,6 +886,15 @@ class BuildDirectoryTree::Impl {
   // The inputs each output's last build read, matched against a change to find
   // what to rebuild.
   DependencyIndex m_dependencies;
+
+  // Counts each build claimed and each output a build looks at, to tell which
+  // of those a change came after.
+  std::uint64_t m_moment = 0;
+
+  // What has changed while builds run, by the moment it did, as what a build
+  // reads is in m_dependencies only once it ends: changed_since() then matches
+  // it against these. Kept only while a build claimed no later is under way.
+  std::map<std::uint64_t, DirectoryTreeDiff> m_recent_changes;
 
   // Where builds are kept across runs; may be null.
   BuildCache* m_cache;
@@ -976,6 +1000,15 @@ class BuildDirectoryTree::Impl {
     bool stands = false;
   };
 
+  // An output whose builds keep ending out of date; see Output::unsettled.
+  struct Unsettled {
+    // How many have, in a row.
+    unsigned builds = 0;
+
+    // Whether the build failure handler was told it is no longer rebuilt.
+    bool told = false;
+  };
+
   // A declared output, from when its rule appears until it goes. One whose rule
   // changes is the same output, unless it was a file and is now a directory, or
   // the other way about.
@@ -1007,6 +1040,14 @@ class BuildDirectoryTree::Impl {
     // m_last_generation when it was declared or last went stale through
     // invalidate(): a build started at one describes it only while that stands.
     std::uint64_t generation = 0;
+
+    // Set once a change is found, only as a build ends, to have put it out of
+    // date - or an output it reads was put out of date while this was set for
+    // that - until a build ends still up to date. A command that writes what
+    // it reads never settles, so past k_max_unsettled_in_a_row this is no
+    // longer rebuilt as such a build ends, but only once opened or something
+    // else changes.
+    std::optional<Unsettled> unsettled;
 
     // When it was first built, since it was last opened, by a build nobody
     // waited on while its mode was BuildMode::predicted: the start of the time
@@ -1287,8 +1328,8 @@ class BuildDirectoryTree::Impl {
     if (active == m_active_builds.end()) {
       return;
     }
-    bool& was_listed = active->second.reads[as_input(output)];
-    was_listed = was_listed || listed;
+    ActiveBuild::Read& read = note_read(active->second, output);
+    read.listed = read.listed || listed;
     // What it saw of an output that is not yet what it will be.
     if (output == *reader) {
       return;
@@ -2133,6 +2174,16 @@ class BuildDirectoryTree::Impl {
            m_conflicts.contains(output);
   }
 
+  // The entry in the reads of @a build for @a output, made now if this is the
+  // first time it looks at it. @pre m_mutex is held.
+  ActiveBuild::Read& note_read(ActiveBuild& build, const Path& output) {
+    const auto [read, is_new] = build.reads.try_emplace(as_input(output));
+    if (is_new) {
+      read->second.since = ++m_moment;
+    }
+    return read->second;
+  }
+
   // Records that the build of @a reader opened @a output, if that build is one
   // of ours under way.
   // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): named by the comment
@@ -2140,7 +2191,7 @@ class BuildDirectoryTree::Impl {
     const std::lock_guard lock(m_mutex);
     if (const auto active = m_active_builds.find(reader);
         active != m_active_builds.end()) {
-      active->second.reads.try_emplace(as_input(output), false);
+      note_read(active->second, output);
       active->second.saw_replaced.erase(output);
     }
     // It reads the output once up to date, whatever it saw before.
@@ -2162,6 +2213,7 @@ class BuildDirectoryTree::Impl {
     build.attempt = previous.next != nullptr
                         ? std::move(previous.next)
                         : m_coordinator->create_attempt(output);
+    build.began = ++m_moment;
     build.generation = declared.generation;
     build.waiters = previous.waiters != nullptr
                         ? std::move(previous.waiters)
@@ -2317,32 +2369,40 @@ class BuildDirectoryTree::Impl {
   void finish_build(const Path& output,
                     std::optional<TraceLane> lane,
                     Outcome result) {
-    // It can no longer open what it saw out of date. Before anything is
-    // published, so that whatever waits on it goes on to the next build. One
-    // stopped built nothing, and may have been as the tree is going.
-    const bool saw_replaced = [&] {
-      const std::lock_guard lock(m_mutex);
-      return !m_active_builds.at(output).saw_replaced.empty();
-    }();
-    if (saw_replaced &&
-        (result.has_value() ||
-         result.error().error != std::errc::operation_canceled)) {
-      invalidate({output});
-    }
+    // A build stopped built nothing, and may have been as the tree is going.
+    const bool canceled = !result.has_value() &&
+                          result.error().error == std::errc::operation_canceled;
+    const std::vector<Input>& inputs =
+        result.has_value() ? result->inputs : result.error().inputs;
     bool abandoned = false;
-    {
-      const std::lock_guard lock(m_mutex);
-      const ActiveBuild& build = m_active_builds.at(output);
-      abandoned = build.abandoned;
-      // Built for nobody, so it is up to its readers - told as it is
-      // published - to show they still want it. Before it is published, so a
-      // read of what it built counts.
-      if (Output* const declared = find_output(output);
-          declared != nullptr &&
-          mode_of(declared->build) == BuildMode::predicted && !abandoned &&
-          !is_waited_on(build) && !declared->unread_since.has_value()) {
-        declared->unread_since = std::chrono::steady_clock::now();
+    // Found out of date before anything is published, so that whatever waits
+    // on it goes on to the next build. Repeated at most once, as it is stale
+    // after that.
+    while (true) {
+      {
+        const std::lock_guard lock(m_mutex);
+        const ActiveBuild& build = m_active_builds.at(output);
+        Output* const declared = find_output(output);
+        abandoned = build.abandoned;
+        if (abandoned || canceled || declared == nullptr || declared->stale ||
+            Manifest::is_report(declared->command.action) ||
+            !ended_out_of_date(output, *declared, build, inputs)) {
+          // In the same breath, so that a change is either among those just
+          // looked through or finds what this read.
+          if (!abandoned && declared != nullptr) {
+            record_inputs(output, *declared, result);
+            // Built for nobody, so it is up to its readers - told as it is
+            // published - to show they still want it. Before it is published,
+            // so a read of what it built counts.
+            if (mode_of(declared->build) == BuildMode::predicted &&
+                !is_waited_on(build) && !declared->unread_since.has_value()) {
+              declared->unread_since = std::chrono::steady_clock::now();
+            }
+          }
+          break;
+        }
       }
+      invalidate({output});
     }
     if (abandoned) {
       // Built from what the output no longer is, so nothing of it is kept:
@@ -2377,7 +2437,6 @@ class BuildDirectoryTree::Impl {
             result->file = DirectoryTreeUtil::memory_file(
                 std::move(report), std::chrono::file_clock::time_point());
           }
-          add_reads(output, result->inputs);
           if (m_cache != nullptr &&
               !Manifest::is_report(built->command.action)) {
             // Before any waiter is released, so a build reading this output
@@ -2395,7 +2454,6 @@ class BuildDirectoryTree::Impl {
                         .mtime = mtime,
                         .generation = m_active_builds.at(output).generation};
           }
-          m_dependencies.replace(output, result->inputs);
         }
       }
       // Outside m_mutex: write_file notifies subscribers, who may read back
@@ -2426,19 +2484,11 @@ class BuildDirectoryTree::Impl {
     std::error_code orphaned_error =
         std::make_error_code(std::errc::no_such_file_or_directory);
     std::string failure_report;
+    std::string unsettled_report;
     {
       const std::lock_guard lock(m_mutex);
       Output* const declared = find_output(output);
-      // A failure that read nothing - one stopped, or that never got to run
-      // its command - says nothing of what the output depends on, so keeps
-      // the dependencies it had. Never cached: a failure is not kept.
       if (!abandoned) {
-        if (!result.has_value() && declared != nullptr) {
-          add_reads(output, result.error().inputs);
-          if (!result.error().inputs.empty()) {
-            m_dependencies.replace(output, result.error().inputs);
-          }
-        }
         failure_report = record_outcome(
             output, declared, m_active_builds.at(output).command, result);
       }
@@ -2457,6 +2507,7 @@ class BuildDirectoryTree::Impl {
         }
       }
       ActiveBuild ended = std::move(m_active_builds.extract(output).mapped());
+      drop_recent_changes();
       attempt = std::move(ended.attempt);
       if (declared == nullptr) {
         // Removed mid-build: nothing to record or rebuild, and whatever waits
@@ -2475,13 +2526,18 @@ class BuildDirectoryTree::Impl {
         // while its build runs, so one stale now changed mid-build: rebuild it
         // if it is rebuilt unasked, or if an open waits on the next build. A
         // failure is retried the same way, as the change may be its fix -
-        // unless it was stopped, as the tree is going. An output whose first
-        // build is running has no inputs recorded yet, so a change to them goes
-        // unseen.
+        // unless it was stopped, as the tree is going. A change to an input no
+        // earlier build is known to have read was found as this one ended,
+        // above.
         const bool changed = declared->stale;
-        const bool stopped =
-            !result.has_value() &&
-            result.error().error == std::errc::operation_canceled;
+        const bool stopped = canceled && !abandoned;
+        if (declared->unsettled.has_value() && !stopped) {
+          if (changed || abandoned) {
+            ++declared->unsettled->builds;
+          } else {
+            declared->unsettled.reset();
+          }
+        }
         if (!changed && !stopped && !ended.saw_replaced.empty()) {
           outdated.push_back(output);
         }
@@ -2499,17 +2555,27 @@ class BuildDirectoryTree::Impl {
         if (!abandoned) {
           ended.abandoned_in_a_row = 0;
         }
-        if (abandoned || ended.next != nullptr ||
-            (changed && !stopped && rebuilds_unasked(output, *declared))) {
+        if (abandoned || ended.next != nullptr) {
           next = claim_build(output, *declared, std::move(ended));
+        } else if (changed && !stopped && rebuilds_unasked(output, *declared)) {
+          if (!declared->unsettled.has_value() ||
+              declared->unsettled->builds <= k_max_unsettled_in_a_row) {
+            next = claim_build(output, *declared, std::move(ended));
+          } else if (!std::exchange(declared->unsettled->told, true)) {
+            append_unsettled(unsettled_report, output, declared->command,
+                             declared->unsettled->builds);
+          }
         }
       }
     }
     // Before the release, so whoever opened the output can find it reported.
     // Finished, so no longer building, whatever happened.
     status_changed();
-    if (!failure_report.empty() && m_on_build_failure) {
-      m_on_build_failure(failure_report);
+    for (const std::string* const report :
+         {&failure_report, &unsettled_report}) {
+      if (!report->empty() && m_on_build_failure) {
+        m_on_build_failure(*report);
+      }
     }
 
     // A generated manifest's rules are in place too before anything waiting
@@ -2628,6 +2694,24 @@ class BuildDirectoryTree::Impl {
     append_command(report, command);
     report += '\n';
     append_indented(report, failure.standard_error);
+  }
+
+  // Appends that @a output, built by @a command, is no longer rebuilt unasked,
+  // as each of its last @a builds builds ended out of date.
+  static void append_unsettled(std::string& report,
+                               const Path& output,
+                               const Command& command,
+                               unsigned builds) {
+    append_output(report, output);
+    report += std::format(
+        " is out of date but will not be rebuilt until it is opened or an "
+        "input changes, as something it reads changed during each of its last "
+        "{} builds: ",
+        builds);
+    append_command(report, command);
+    report +=
+        "\n    a command that writes a file it reads, or reads an output whose "
+        "command does, is never up to date\n";
   }
 
   // Appends that @a output is claimed by more than one rule, as a report gives
@@ -3379,21 +3463,89 @@ class BuildDirectoryTree::Impl {
     return any;
   }
 
-  // Adds to @a into every output that depends on something @a diff changes,
-  // whose paths are as inputs name them: source paths, or `@/` and an output.
-  // @pre m_mutex is held.
-  void add_affected(std::vector<Path>& into,
-                    const DirectoryTreeDiff& diff) const {
+  // Adds to @a into every output that depends on something @a diff changes, as
+  // note_change() has it, by what @a dependencies says each read.
+  static void add_affected(std::vector<Path>& into,
+                           const DependencyIndex& dependencies,
+                           const DirectoryTreeDiff& diff) {
     for (const Path& path : diff.changed_paths) {
-      m_dependencies.add_readers(into, path, false);
+      dependencies.add_readers(into, path, false);
     }
     // A change to a directory's entries leaves the rest of it alone.
     for (const Path& path : diff.changed_listings) {
-      m_dependencies.add_readers(into, path, true);
+      dependencies.add_readers(into, path, true);
     }
     for (const Path& path : diff.changed_subtrees) {
-      m_dependencies.add_subtree_readers(into, path);
+      dependencies.add_subtree_readers(into, path);
     }
+  }
+
+  // Adds to @a into every output known to depend on something @a diff changes,
+  // whose paths are as inputs name them: source paths, or `@/` and an output -
+  // and keeps it for the builds under way, whose inputs are not known yet.
+  // @pre m_mutex is held.
+  void note_change(std::vector<Path>& into, const DirectoryTreeDiff& diff) {
+    if (!m_active_builds.empty()) {
+      DirectoryTreeDiff& changes = m_recent_changes[m_moment];
+      changes.changed_paths.insert(diff.changed_paths.begin(),
+                                   diff.changed_paths.end());
+      changes.changed_listings.insert(diff.changed_listings.begin(),
+                                      diff.changed_listings.end());
+      changes.changed_subtrees.insert(diff.changed_subtrees.begin(),
+                                      diff.changed_subtrees.end());
+    }
+    add_affected(into, m_dependencies, diff);
+  }
+
+  // Whether any of @a inputs, as the build of @a output read them, has changed
+  // at @a moment or since. @pre m_mutex is held, and that build is under way.
+  [[nodiscard]] bool changed_since(std::uint64_t moment,
+                                   const Path& output,
+                                   const std::vector<Input>& inputs) const {
+    auto changes = m_recent_changes.lower_bound(moment);
+    if (changes == m_recent_changes.end()) {
+      return false;
+    }
+    DependencyIndex read;
+    read.replace(output, inputs);
+    std::vector<Path> affected;
+    for (; affected.empty() && changes != m_recent_changes.end(); ++changes) {
+      add_affected(affected, read, changes->second);
+    }
+    return !affected.empty();
+  }
+
+  // Whether @a build, that of @a declared at @a output, ended having seen
+  // something that is no longer so: an output it looked up and never opened
+  // that has been built since, or - which marks @a declared as unsettled - one
+  // of @a inputs, which it read from the source, or of what it read through
+  // us. @pre m_mutex is held.
+  [[nodiscard]] bool ended_out_of_date(const Path& output,
+                                       Output& declared,
+                                       const ActiveBuild& build,
+                                       const std::vector<Input>& inputs) const {
+    if (changed_since(build.began, output, inputs) ||
+        std::ranges::any_of(build.reads, [&](const auto& entry) {
+          const auto& [path, read] = entry;
+          return changed_since(read.since, output, {Input(path, read.listed)});
+        })) {
+      if (!declared.unsettled.has_value()) {
+        declared.unsettled = Unsettled{};
+      }
+      return true;
+    }
+    return !build.saw_replaced.empty();
+  }
+
+  // Drops the changes that landed before every build under way was claimed.
+  // @pre m_mutex is held.
+  void drop_recent_changes() {
+    std::uint64_t oldest = m_moment + 1;
+    for (const ActiveBuild& build : m_active_builds | std::views::values) {
+      oldest = std::min(oldest, build.began);
+    }
+    m_recent_changes.erase(m_recent_changes.begin(),
+                           m_recent_changes.lower_bound(oldest));
   }
 
   // Whether @a diff changes which files a pattern could match: the entries
@@ -3411,10 +3563,34 @@ class BuildDirectoryTree::Impl {
   void add_reads(const Path& output, std::vector<Input>& inputs) const {
     if (const auto active = m_active_builds.find(output);
         active != m_active_builds.end()) {
-      for (const auto& [path, listed] : active->second.reads) {
-        inputs.emplace_back(path, listed);
+      for (const auto& [path, read] : active->second.reads) {
+        inputs.emplace_back(path, read.listed);
       }
       merge_inputs(inputs);
+    }
+  }
+
+  // Records what the build of @a declared, the output at @a output, read as
+  // its inputs, adding to those in @a result what it read through us.
+  // @pre As add_reads().
+  void record_inputs(const Path& output,
+                     const Output& declared,
+                     Outcome& result) {
+    if (result.has_value()) {
+      add_reads(output, result->inputs);
+      // Unless its rule now makes it a directory where it was a file, or the
+      // other way about, when what was built is dropped.
+      if (declared.command.directory_output == result->snapshot.has_value()) {
+        m_dependencies.replace(output, result->inputs);
+      }
+      return;
+    }
+    // A failure that read nothing - one stopped, or that never got to run its
+    // command - says nothing of what the output depends on, so keeps the
+    // dependencies it had.
+    add_reads(output, result.error().inputs);
+    if (!result.error().inputs.empty()) {
+      m_dependencies.replace(output, result.error().inputs);
     }
   }
 
@@ -3662,6 +3838,10 @@ class BuildDirectoryTree::Impl {
             // A failure of what it used to run says nothing of what it runs
             // now; one that is watched rebuilds at once, showing as building.
             declared.failure.reset();
+            // Nor does how often that ended out of date.
+            if (declared.unsettled.has_value()) {
+              declared.unsettled = Unsettled{};
+            }
             if (is_report) {
               declared.hash.clear();
             }
@@ -3807,7 +3987,7 @@ class BuildDirectoryTree::Impl {
         came_or_went(directory);
       }
       const std::lock_guard lock(m_mutex);
-      add_affected(changed, outputs_changed);
+      note_change(changed, outputs_changed);
     }
 
     forget_in_cache(removed);
@@ -3842,22 +4022,22 @@ class BuildDirectoryTree::Impl {
                    diff.changed_paths.size() + diff.changed_listings.size() +
                        diff.changed_subtrees.size(),
                    "everything_dirty", diff.everything_dirty);
+    std::vector<Path> affected;
+    if (!diff.everything_dirty) {
+      // Before any build is started below, which sees the change.
+      const std::lock_guard lock(m_mutex);
+      note_change(affected, diff);
+    }
     if (diff.everything_dirty || changes_manifest(diff)) {
       reload_manifest();
     } else if (changes_pattern_directory(diff)) {
       apply_rules(expand_rules(m_source, m_rules));
     }
 
-    std::vector<Path> affected;
-    {
+    if (diff.everything_dirty) {
+      // Which inputs changed is unknown, so every output might be stale.
       const std::lock_guard lock(m_mutex);
-      if (diff.everything_dirty) {
-        // Which inputs changed is unknown, so every output might be stale.
-        affected =
-            m_outputs | std::views::keys | std::ranges::to<std::vector>();
-      } else {
-        add_affected(affected, diff);
-      }
+      affected = m_outputs | std::views::keys | std::ranges::to<std::vector>();
     }
     invalidate(std::move(affected));
   }
@@ -3972,12 +4152,21 @@ class BuildDirectoryTree::Impl {
           // One in flight re-runs as it finishes, as it is stale.
           unasked.push_back(output);
         }
-        if (declared->command.directory_output) {
-          // Whatever read anything inside it, as what changes there is not
-          // known until it is built.
-          m_dependencies.add_subtree_readers(outputs, as_input(output));
-        } else {
-          m_dependencies.add_readers(outputs, as_input(output), false);
+        // For a directory output, whatever read anything inside it, as what
+        // changes there is not known until it is built.
+        DirectoryTreeDiff change;
+        (declared->command.directory_output ? change.changed_subtrees
+                                            : change.changed_paths)
+            .insert(as_input(output));
+        std::vector<Path> readers;
+        note_change(readers, change);
+        for (Path& reader : readers) {
+          if (Output* const reading = find_output(reader);
+              reading != nullptr && declared->unsettled.has_value() &&
+              !reading->unsettled.has_value()) {
+            reading->unsettled = Unsettled{};
+          }
+          outputs.push_back(std::move(reader));
         }
       }
     }

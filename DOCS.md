@@ -695,7 +695,12 @@ rewritten. If the output keeps changing, after three
 builds in a row are abandoned the next is let finish, and whatever waits
 gets what it built, so an output that changes faster than it builds is
 still served. A build nothing is waiting for - one started only because an
-input changed - finishes, and is followed by another.
+input changed - finishes, and is followed by another. That ends after a few
+in a row if the change was to something no earlier build had read, as with a
+command that writes a file it also reads: the output is then left out of date
+until it is opened or something else it read changes, and the terminal running
+the mount says so, once until that output is next built without its inputs
+changing.
 
 Builds that something is waiting for go first. Opening an output whose build
 has yet to start moves it ahead of every build nobody is waiting for - those
