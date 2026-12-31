@@ -497,11 +497,21 @@ void BuildCache::store_file(const Command& command,
     std::filesystem::remove(file, ignored);
   });
   const std::lock_guard lock(m_mutex);
-  place(std::string(hash), [&file](const std::filesystem::path& scratch) {
-    std::error_code error;
-    std::filesystem::rename(file, scratch, error);
-    return error;
-  });
+  // One already in scratch, whole, is renamed straight into place.
+  std::error_code error = std::make_error_code(std::errc::invalid_argument);
+  if (is_hash(hash) && file.parent_path() == m_scratch) {
+    const std::filesystem::path object = m_objects / std::string(hash);
+    if (!std::filesystem::exists(object, error) && !error) {
+      std::filesystem::rename(file, object, error);
+    }
+  }
+  if (error) {
+    place(std::string(hash), [&file](const std::filesystem::path& scratch) {
+      std::error_code failed;
+      std::filesystem::rename(file, scratch, failed);
+      return failed;
+    });
+  }
   record(command, std::string(hash), mtime, inputs);
 }
 
