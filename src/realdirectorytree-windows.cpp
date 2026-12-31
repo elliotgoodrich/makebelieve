@@ -40,7 +40,12 @@ constexpr DWORD k_watch_filter =
     FILE_NOTIFY_CHANGE_ATTRIBUTES | FILE_NOTIFY_CHANGE_SIZE |
     FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION;
 
-constexpr DWORD k_watch_buffer_bytes = 64 * 1024;
+// How much the system may note between one read of it and the next, past which
+// it tells only that something changed and every output is rebuilt: enough for
+// the thousands of files that a checkout or a package install changes at once.
+// A directory on another machine allows no more than the smaller.
+constexpr DWORD k_watch_buffer_bytes = 4 * 1024 * 1024;
+constexpr DWORD k_remote_watch_buffer_bytes = 64 * 1024;
 
 [[noreturn]] void throw_last_error(const char* what) {
   throw std::system_error(static_cast<int>(GetLastError()),
@@ -331,9 +336,15 @@ void RealDirectoryTree::Impl::start_watcher() const {
 
   // Issued, on the context's thread, before this returns, so a change made
   // once the subscription is in place is caught.
-  const std::optional issued = stdexec::sync_wait(
-      stdexec::schedule(m_io.get_scheduler()) |
-      stdexec::then([this]() noexcept { return issue_read(); }));
+  const std::optional issued =
+      stdexec::sync_wait(stdexec::schedule(m_io.get_scheduler()) |
+                         stdexec::then([this]() noexcept {
+                           if (issue_read()) {
+                             return true;
+                           }
+                           m_buffer.resize(k_remote_watch_buffer_bytes);
+                           return issue_read();
+                         }));
   if (!issued.has_value() || !std::get<0>(*issued)) {
     throw_last_error("ReadDirectoryChangesW");
   }
