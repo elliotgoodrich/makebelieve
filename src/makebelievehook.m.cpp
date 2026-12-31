@@ -51,6 +51,7 @@
 
 #include <cstddef>
 #include <cwctype>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -180,26 +181,40 @@ void report_failure() {
   }
 }
 
+// The log, once this process has had something to append to it, and until it
+// exits: opening it for every line would cost far more than the line does.
+// Guarded by g_logged_lock.
+HANDLE g_log = INVALID_HANDLE_VALUE;
+
 /// Appends @a text, and a newline, to the log, reporting a failure - a lost
-/// dependency - if it cannot.
+/// dependency - if it cannot. @pre g_logged_lock is held.
 ///
 /// Opening the log reaches the now-hooked NtCreateFile, but this only runs from
 /// inside a recording, where g_recording is set, so the re-entry skips
 /// recording rather than looping.
 void append_log_line(std::wstring_view text) {
-  const HANDLE h = ::CreateFileW(g_log_path.c_str(), FILE_APPEND_DATA,
-                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h == INVALID_HANDLE_VALUE) {
-    report_failure();
-    return;
+  if (g_log == INVALID_HANDLE_VALUE) {
+    // Shared for deletion, so the run can remove the log however long a
+    // process it left behind keeps this open.
+    const HANDLE log =
+        ::CreateFileW(g_log_path.c_str(), FILE_APPEND_DATA,
+                      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                      nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (log == INVALID_HANDLE_VALUE) {
+      report_failure();
+      return;
+    }
+    // A command that closes handles it does not own must not close this one,
+    // whose value could then name a file of its own.
+    ::SetHandleInformation(log, HANDLE_FLAG_PROTECT_FROM_CLOSE,
+                           HANDLE_FLAG_PROTECT_FROM_CLOSE);
+    g_log = log;
   }
-  const ScopeGuard close_log([h] { ::CloseHandle(h); });
   std::string line = StringUtil::to_utf8(text);
   line.push_back('\n');
   DWORD written = 0;
-  if (!::WriteFile(h, line.data(), static_cast<DWORD>(line.size()), &written,
-                   nullptr) ||
+  if (!::WriteFile(g_log, line.data(), static_cast<DWORD>(line.size()),
+                   &written, nullptr) ||
       written != line.size()) {
     report_failure();
   }
@@ -241,14 +256,15 @@ constexpr std::wstring_view k_extended_prefix = L"\\\\?\\";
 /// prefix is dropped, so a UNC result (`\\?\UNC\...`) keeps its remainder and
 /// simply won't match a drive-letter root, which is correct - it is outside.
 std::optional<std::wstring> final_path(HANDLE handle) {
-  std::vector<wchar_t> full(32768);
+  // Left uninitialized: this runs for every open the command makes.
+  constexpr DWORD k_capacity = 32768;
+  const auto full = std::make_unique_for_overwrite<wchar_t[]>(k_capacity);
   const DWORD full_len = ::GetFinalPathNameByHandleW(
-      handle, full.data(), static_cast<DWORD>(full.size()),
-      FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
-  if (full_len == 0 || full_len >= full.size()) {
+      handle, full.get(), k_capacity, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+  if (full_len == 0 || full_len >= k_capacity) {
     return std::nullopt;
   }
-  std::wstring_view resolved(full.data(), full_len);
+  std::wstring_view resolved(full.get(), full_len);
   if (resolved.starts_with(k_extended_prefix)) {
     resolved.remove_prefix(k_extended_prefix.size());
   }

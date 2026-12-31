@@ -1081,7 +1081,7 @@ TEST_F(ProcessUtil, AReadThatCannotBeLoggedFailsTheRun) {
   write_input("input.txt", "hello world");
 
   const makebelieve::ProcessUtil::Result result = run(
-      R"cmd(powershell.exe -NoProfile -NonInteractive -Command "$lock = [IO.File]::Open($env:MAKEBELIEVE_TRACE_LOG, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); try { [Console]::Write([IO.File]::ReadAllText((Join-Path (Get-Location) 'input.txt'))) } finally { $lock.Dispose() }")cmd");
+      R"cmd(powershell.exe -NoProfile -NonInteractive -Command "$lock = [IO.File]::Open($env:MAKEBELIEVE_TRACE_LOG, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]'ReadWrite, Delete'); $lock.Lock(0, [Int64]::MaxValue); try { [Console]::Write([IO.File]::ReadAllText((Join-Path (Get-Location) 'input.txt'))) } finally { $lock.Dispose() }")cmd");
 
   ASSERT_FALSE(result.has_value());
   EXPECT_EQ(result.error(), std::errc::io_error);
@@ -1162,7 +1162,7 @@ TEST_F(ProcessUtil, AReadThatCannotBeLoggedEndsTheCommand) {
 
   const auto start = std::chrono::steady_clock::now();
   const makebelieve::ProcessUtil::Result result = run(
-      R"cmd(powershell.exe -NoProfile -NonInteractive -Command "$lock = [IO.File]::Open($env:MAKEBELIEVE_TRACE_LOG, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read); try { [IO.File]::ReadAllText((Join-Path (Get-Location) 'input.txt')) | Out-Null; Start-Sleep -Seconds 20 } finally { $lock.Dispose() }")cmd");
+      R"cmd(powershell.exe -NoProfile -NonInteractive -Command "$lock = [IO.File]::Open($env:MAKEBELIEVE_TRACE_LOG, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]'ReadWrite, Delete'); $lock.Lock(0, [Int64]::MaxValue); try { [IO.File]::ReadAllText((Join-Path (Get-Location) 'input.txt')) | Out-Null; Start-Sleep -Seconds 20 } finally { $lock.Dispose() }")cmd");
   const auto elapsed = std::chrono::steady_clock::now() - start;
 
   ASSERT_FALSE(result.has_value());
