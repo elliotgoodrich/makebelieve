@@ -361,6 +361,24 @@ TEST_F(BuildCacheTest, HashesAnOpenedFileAsItsBytes) {
   EXPECT_EQ(BuildCache::hash(**opened), hash);
 }
 
+// However its size falls against the pieces it is read in.
+TEST_F(BuildCacheTest, HashesFilesOfAnySize) {
+  BuildCache cache(directory);
+  constexpr std::size_t k_first = std::size_t{1} << 16;
+  constexpr std::size_t k_rest = std::size_t{1} << 20;
+  for (const std::size_t size :
+       {std::size_t{0}, k_first - 1, k_first, k_first + 1, k_first + k_rest,
+        k_first + k_rest + 1}) {
+    std::string bytes(size, 'x');
+    if (!bytes.empty()) {
+      bytes.back() = 'y';
+    }
+    const std::string hash = cache.store(run("x", "c"), bytes, k_built, {});
+    EXPECT_EQ(hash, BuildCache::hash(bytes));
+    EXPECT_TRUE(cache.open(hash).has_value()) << size;
+  }
+}
+
 // Whatever a run left in scratch is gone by the next.
 TEST_F(BuildCacheTest, OpeningEmptiesTheScratchDirectory) {
   {

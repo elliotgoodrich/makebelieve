@@ -294,13 +294,23 @@ std::error_code DirectoryTreeUtil::write_file(const std::filesystem::path& path,
   // Big enough that a large file takes few reads, small enough that a piece
   // never holds much of one in memory.
   constexpr std::size_t k_piece_bytes = std::size_t{1} << 20;
+  // The first is smaller, as a buffer that big costs more to have than a small
+  // file does to copy.
+  constexpr std::size_t k_first_piece_bytes = std::size_t{1} << 16;
   Offset offset = 0;
+  std::size_t size = k_first_piece_bytes;
+  bool ended = false;
   return FileSystemUtil::write_file(
       path, [&]() -> std::expected<std::string, std::error_code> {
+        if (ended) {
+          return std::string();
+        }
         std::expected<std::string, std::error_code> piece =
-            wait_read(file.read(offset, k_piece_bytes));
+            wait_read(file.read(offset, size));
         if (piece.has_value()) {
           offset += static_cast<Offset>(piece->size());
+          ended = piece->size() < size;  // a short read is the end of the file
+          size = k_piece_bytes;
         }
         return piece;
       });

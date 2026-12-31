@@ -207,8 +207,11 @@ class Transaction {
   }
 };
 
-// How much of a file BuildCache::hash reads at a time.
+// How much of a file BuildCache::hash reads at a time, once its first piece
+// has shown it is not small: a buffer this big costs more to have than a small
+// file does to read.
 constexpr std::size_t k_hash_piece_bytes = std::size_t{1} << 20;
+constexpr std::size_t k_hash_first_piece_bytes = std::size_t{1} << 16;
 
 // Formats @a hash as BuildCache names content by it.
 std::string to_text(const XXH128_hash_t& hash) {
@@ -724,17 +727,20 @@ std::expected<std::string, std::error_code> BuildCache::hash(
     const OpenedFile& file) {
   XXH3_state_t state;
   XXH3_128bits_reset(&state);
+  std::size_t size = k_hash_first_piece_bytes;
   for (Offset offset = 0;;) {
     const std::expected<std::string, std::error_code> piece =
-        DirectoryTreeUtil::wait_read(file.read(offset, k_hash_piece_bytes));
+        DirectoryTreeUtil::wait_read(file.read(offset, size));
     if (!piece.has_value()) {
       return std::unexpected(piece.error());
     }
-    if (piece->empty()) {
+    XXH3_128bits_update(&state, piece->data(), piece->size());
+    // A short read is the end of the file.
+    if (piece->size() < size) {
       return to_text(XXH3_128bits_digest(&state));
     }
-    XXH3_128bits_update(&state, piece->data(), piece->size());
     offset += static_cast<Offset>(piece->size());
+    size = k_hash_piece_bytes;
   }
 }
 
