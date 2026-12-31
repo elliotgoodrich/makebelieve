@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -78,6 +79,10 @@ constexpr ULONG k_notify_timeout_ms = 500;
 constexpr int k_notify_attempts = 5;
 constexpr std::chrono::milliseconds k_notify_retry_delay{50};
 
+// How many threads open and read files, so that one slow open or large read
+// does not hold up every other. Each spends most of its time in the kernel.
+constexpr std::size_t k_file_io_threads = 4;
+
 // Full access for everyone, which is not the contradiction it looks like:
 // ReadOnlyVolume below is what actually makes the projection read-only, at the
 // volume level, and it does so whatever this says. Narrowing this instead
@@ -117,6 +122,15 @@ static_assert(sizeof(FSP_FSCTL_NOTIFY_INFO) ==
 
 using DirEntryBuffer = RecordBuffer<FSP_FSCTL_DIR_INFO, k_max_component_length>;
 using NotifyBuffer = RecordBuffer<FSP_FSCTL_NOTIFY_INFO, MAX_PATH>;
+
+// Puts the calling thread, which answers requests, ahead of the builds that
+// may be keeping every processor busy: it does little for each, and whatever
+// asked waits for it.
+void answer_promptly() noexcept {
+  thread_local const bool raised =
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) != 0;
+  static_cast<void>(raised);
+}
 
 [[noreturn]] void throw_status(NTSTATUS status, const char* what) {
   // The tree, the standard library and every caller above us deal in Win32
@@ -489,6 +503,11 @@ class VirtualFileSystem::Impl {
     }
     m_mounted = true;
 
+    for (IoContext& io : m_file_io) {
+      stdexec::sync_wait(stdexec::schedule(io.get_scheduler()) |
+                         stdexec::then(answer_promptly));
+    }
+
     // Dispatchers only accept requests; file coroutines defer their replies.
     if (const NTSTATUS status = FspFileSystemStartDispatcher(m_filesystem, 2);
         !NT_SUCCESS(status)) {
@@ -834,6 +853,7 @@ class VirtualFileSystem::Impl {
   static NTSTATUS dispatch_open(FSP_FILE_SYSTEM* fs,
                                 FSP_FSCTL_TRANSACT_REQ* request,
                                 FSP_FSCTL_TRANSACT_RSP* response) noexcept {
+    answer_promptly();
     auto* self = static_cast<Impl*>(fs->UserContext);
     // Where a create carries the name it opens, which is cut short in place
     // while WinFsp checks the directories on the way to it.
@@ -866,8 +886,8 @@ class VirtualFileSystem::Impl {
       // further than this, so a build depends on what it finds here.
       StatusSender looked = self->m_tree.status(handle->key, handle->requester);
       SenderUtil::start_eagerly(
-          std::move(looked), self->m_request_stop.get_token(),
-          self->m_file_io.get_scheduler(), self->m_requests.get_token(),
+          std::move(looked), self->m_request_stop.get_token(), self->file_io(),
+          self->m_requests.get_token(),
           [self, pending, handle, caller, &result](
               FileOutcome<EntryInfo> outcome, bool at_once) noexcept {
             const NTSTATUS settled =
@@ -926,8 +946,7 @@ class VirtualFileSystem::Impl {
         return list_ahead(pending, handle);
       }
       stdexec::spawn(
-          stdexec::starts_on(m_file_io.get_scheduler(),
-                             read_open(pending, handle, caller)) |
+          stdexec::starts_on(file_io(), read_open(pending, handle, caller)) |
               stdexec::upon_error([](std::exception_ptr) noexcept {}),
           m_requests.get_token());
       return STATUS_PENDING;
@@ -956,7 +975,7 @@ class VirtualFileSystem::Impl {
     NTSTATUS result = STATUS_PENDING;
     SenderUtil::start_eagerly(
         m_tree.ls(handle->key, handle->requester), m_request_stop.get_token(),
-        m_file_io.get_scheduler(), m_requests.get_token(),
+        file_io(), m_requests.get_token(),
         [pending, handle, &result](FileOutcome<std::vector<TreeEntry>> listing,
                                    bool at_once) noexcept {
           // An error is what the listing comes to, not the open.
@@ -1074,9 +1093,9 @@ class VirtualFileSystem::Impl {
     auto pending = std::make_shared<PendingResponse>(*this, *response);
     try {
       stdexec::spawn(
-          stdexec::starts_on(m_file_io.get_scheduler(),
-                             finish_read(pending, handle->file, handle->key,
-                                         buffer, offset, length)) |
+          stdexec::starts_on(
+              file_io(), finish_read(pending, handle->file, handle->key, buffer,
+                                     offset, length)) |
               stdexec::upon_error([](std::exception_ptr) noexcept {}),
           m_requests.get_token());
     } catch (...) {
@@ -1162,7 +1181,7 @@ class VirtualFileSystem::Impl {
       pending = std::make_shared<PendingResponse>(*self, *response);
       SenderUtil::start_eagerly(
           self->m_tree.status(handle->key, handle->requester),
-          self->m_request_stop.get_token(), self->m_file_io.get_scheduler(),
+          self->m_request_stop.get_token(), self->file_io(),
           self->m_requests.get_token(),
           [pending, &result](FileOutcome<EntryInfo> outcome,
                              bool at_once) noexcept {
@@ -1563,7 +1582,18 @@ class VirtualFileSystem::Impl {
 
   stdexec::inplace_stop_source m_request_stop;
   stdexec::counting_scope m_requests;
-  IoContext m_file_io;
+
+  // Where files are opened and read, each of which holds its thread until it
+  // is done, so requests take the next in turn.
+  std::array<IoContext, k_file_io_threads> m_file_io;
+  std::atomic<std::size_t> m_next_file_io = 0;
+
+  // The next of m_file_io in turn, to serve a request on.
+  [[nodiscard]] auto file_io() {
+    const std::size_t next =
+        m_next_file_io.fetch_add(1, std::memory_order_relaxed);
+    return m_file_io[next % m_file_io.size()].get_scheduler();
+  }
   std::unordered_map<Path, int> m_open_counts;
 
   // The queue on_tree_changed hands the notifier. m_pending coalesces: a path
