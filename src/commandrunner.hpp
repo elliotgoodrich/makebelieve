@@ -144,7 +144,8 @@ using BuildSender = exec::any_sender<exec::any_receiver<
 }
 
 /// Carries out one rule, returning the build as a sender that the caller -
-/// a `BuildDirectoryTree` - starts. A `Manifest::is_report` rule never
+/// a `BuildDirectoryTree` - starts. It is called only once the build may run,
+/// so may look at the source there and then. A `Manifest::is_report` rule never
 /// reaches it. The sender may complete inline, from within `start`, or later on
 /// any thread. Any sender whose completions fit @link BuildSender converts to
 /// it, so a runner with its answer to hand can return `stdexec::just(result)`.

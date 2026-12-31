@@ -2705,6 +2705,50 @@ TEST_F(BuildDirectoryTreeTest, AStatusOutputShowsABuildWaitingItsTurn) {
             "@/a.txt failed (exit 1): run build a %out\n");
 }
 
+// A build waiting its turn has read nothing yet, so a change to what it reads
+// is one it will see: it runs once, where one already running runs again.
+TEST_F(BuildDirectoryTreeTest, AChangeBeforeABuildsTurnDoesNotRepeatIt) {
+  source.write_file("input.txt", "1");
+  write_manifest(
+      "@/a.txt = run build a %out\n"
+      "@/b.txt = run build b %out\n");
+
+  exec::static_thread_pool threads(1);
+  BuildQueue queue(1, threads.get_scheduler());
+  BuildCoordinator coordinator(permits_from(queue), BuildProcessTracker::none(),
+                               threads.get_scheduler());
+  const DeferredRunner builds;
+  const BuildDirectoryTree tree(source, builds.runner(), coordinator, {},
+                                nullptr, {}, BuildMode::all);
+  const auto reading = [](std::string bytes) {
+    return BuildOutput{.content = std::move(bytes), .inputs = {"input.txt"}};
+  };
+  tree.start();
+  ASSERT_TRUE(builds.wait_for_runs(1));
+
+  // What neither is known to read yet: only the one running may have missed it.
+  source.write_file("input.txt", "2");
+  builds.complete(reading("first"));
+  ASSERT_TRUE(builds.wait_for_runs(2));
+  builds.complete(reading("second"));
+  ASSERT_TRUE(builds.wait_for_runs(3));
+  builds.complete(reading("third"));
+  ASSERT_TRUE(eventually([&] { return tree.status_report().empty(); }));
+  EXPECT_EQ(builds.runs(), 3);
+
+  // What both are known to read.
+  source.write_file("input.txt", "3");
+  ASSERT_TRUE(builds.wait_for_runs(4));
+  source.write_file("input.txt", "4");
+  builds.complete(reading("fourth"));
+  ASSERT_TRUE(builds.wait_for_runs(5));
+  builds.complete(reading("fifth"));
+  ASSERT_TRUE(builds.wait_for_runs(6));
+  builds.complete(reading("sixth"));
+  ASSERT_TRUE(eventually([&] { return tree.status_report().empty(); }));
+  EXPECT_EQ(builds.runs(), 6);
+}
+
 // Whatever watches the report hears that it changed once after each read of
 // it, however much changes before the next: the first change is announced, and
 // nothing more until it is read again - which is no announcement either.

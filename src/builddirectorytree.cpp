@@ -823,8 +823,8 @@ class BuildDirectoryTree::Impl {
     BuildCoordinator::AttemptPtr attempt;
     BuildCoordinator::AttemptPtr next;
 
-    // The moment this was claimed, so a change at it or after may have landed
-    // once the command had read what it changed.
+    // The moment the command started, so a change at it or after may have
+    // landed once it had read what changed, and one before is one it saw.
     std::uint64_t began = 0;
 
     // The output's generation when this started, so its result is kept in the
@@ -869,6 +869,9 @@ class BuildDirectoryTree::Impl {
   // from m_outputs, as a build outlives its output's rule.
   std::map<Path, ActiveBuild> m_active_builds;
 
+  // When each of those whose command has started began, which no two share.
+  std::set<std::uint64_t> m_running_since;
+
   // The build of each generated manifest that has finished, but whose rules are
   // not in place yet, which a lookup waits for as if it were still under way.
   std::unordered_map<Path, BuildCoordinator::AttemptPtr> m_applying;
@@ -896,7 +899,7 @@ class BuildDirectoryTree::Impl {
   // what to rebuild.
   DependencyIndex m_dependencies;
 
-  // Counts each build claimed and each output a build looks at, to tell which
+  // Counts each build started and each output a build looks at, to tell which
   // of those a change came after.
   std::uint64_t m_moment = 0;
 
@@ -2267,7 +2270,6 @@ class BuildDirectoryTree::Impl {
     build.attempt = previous.next != nullptr
                         ? std::move(previous.next)
                         : m_coordinator->create_attempt(output);
-    build.began = ++m_moment;
     build.generation = declared.generation;
     build.waiters = previous.waiters != nullptr
                         ? std::move(previous.waiters)
@@ -2359,28 +2361,34 @@ class BuildDirectoryTree::Impl {
       const bool copies_output =
           launch.command.action == Manifest::Action::Copy &&
           launch.command.text.starts_with(k_generated_prefix);
-      BuildSender work =
-          copies_output
-              ? BuildSender(stdexec::write_env(
-                    copy_output(std::string_view(launch.command.text)
-                                    .substr(k_generated_prefix.size()),
-                                launch.attempt, lane, copied),
-                    stdexec::prop{stdexec::get_start_scheduler,
-                                  stdexec::inline_scheduler{}}))
-              : m_runner(std::move(launch.command));
-      // Running once it has a permit, which is when the coordinator starts it.
+      std::optional<BuildSender> copy;
+      if (copies_output) {
+        copy.emplace(stdexec::write_env(
+            copy_output(std::string_view(launch.command.text)
+                            .substr(k_generated_prefix.size()),
+                        launch.attempt, lane, copied),
+            stdexec::prop{stdexec::get_start_scheduler,
+                          stdexec::inline_scheduler{}}));
+      }
+      // Running once it has a permit, which is when the coordinator starts it -
+      // and only then is the runner called, as it may look at what it builds
+      // from as soon as it is.
       BuildSender running =
           stdexec::just() |
-          stdexec::let_value([this, output, work = std::move(work)]() mutable {
+          stdexec::let_value([this, output, copy = std::move(copy),
+                              command = std::move(launch.command)]() mutable {
             {
               const std::lock_guard lock(m_mutex);
               if (const auto active = m_active_builds.find(output);
                   active != m_active_builds.end()) {
                 active->second.running = true;
+                active->second.began = ++m_moment;
+                m_running_since.insert(m_running_since.end(), m_moment);
               }
             }
             status_changed();
-            return std::move(work);
+            return copy.has_value() ? std::move(*copy)
+                                    : m_runner(std::move(command));
           });
       build.emplace(m_coordinator->run(launch.attempt, std::move(running)));
     } catch (...) {
@@ -2561,6 +2569,7 @@ class BuildDirectoryTree::Impl {
         }
       }
       ActiveBuild ended = std::move(m_active_builds.extract(output).mapped());
+      m_running_since.erase(ended.began);
       drop_recent_changes();
       attempt = std::move(ended.attempt);
       if (declared == nullptr) {
@@ -3547,7 +3556,8 @@ class BuildDirectoryTree::Impl {
   // and keeps it for the builds under way, whose inputs are not known yet.
   // @pre m_mutex is held.
   void note_change(std::vector<Path>& into, const DirectoryTreeDiff& diff) {
-    if (!m_active_builds.empty()) {
+    // One yet to start will see it.
+    if (!m_running_since.empty()) {
       DirectoryTreeDiff& changes = m_recent_changes[m_moment];
       changes.changed_paths.insert(diff.changed_paths.begin(),
                                    diff.changed_paths.end());
@@ -3599,15 +3609,14 @@ class BuildDirectoryTree::Impl {
     return !build.saw_replaced.empty();
   }
 
-  // Drops the changes that landed before every build under way was claimed.
+  // Drops the changes that landed before every build running started.
   // @pre m_mutex is held.
   void drop_recent_changes() {
-    std::uint64_t oldest = m_moment + 1;
-    for (const ActiveBuild& build : m_active_builds | std::views::values) {
-      oldest = std::min(oldest, build.began);
-    }
-    m_recent_changes.erase(m_recent_changes.begin(),
-                           m_recent_changes.lower_bound(oldest));
+    m_recent_changes.erase(
+        m_recent_changes.begin(),
+        m_running_since.empty()
+            ? m_recent_changes.end()
+            : m_recent_changes.lower_bound(*m_running_since.begin()));
   }
 
   // Whether @a diff changes which files a pattern could match: the entries
@@ -4194,15 +4203,26 @@ class BuildDirectoryTree::Impl {
             declared->command.action == Manifest::Action::Status) {
           continue;
         }
-        declared->stale = true;
+        const auto active = m_active_builds.find(output);
+        const bool building = active != m_active_builds.end();
+        // One whose command has yet to start will see the change, so it is
+        // left as though it had been claimed after it.
+        const bool will_see = building && !declared->stale &&
+                              !active->second.running &&
+                              !active->second.abandoned &&
+                              !Manifest::is_report(declared->command.action) &&
+                              active->second.command == declared->command;
+        declared->stale = !will_see;
         if (declared->failure.has_value()) {
           declared->failure->stands = false;
         }
         declared->generation = ++m_last_generation;
-        const auto active = m_active_builds.find(output);
-        const bool building = active != m_active_builds.end();
+        if (will_see) {
+          active->second.generation = declared->generation;
+        }
         const bool abandons =
-            building && abandon_locked(active->second, *declared, abandoned);
+            building && !will_see &&
+            abandon_locked(active->second, *declared, abandoned);
         if (abandons || !rebuilds_unasked(output, *declared)) {
           // Even one whose build goes on: it may fail, and publish nothing. Not
           // one left unread too long, as its readers were told it changed
