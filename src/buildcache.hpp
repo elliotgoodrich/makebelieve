@@ -251,6 +251,11 @@ class BuildCache {
   mutable std::mutex m_mutex;
   sqlite3* m_db = nullptr;
 
+  // The statements each build stored or dropped runs, kept prepared, as
+  // preparing one costs more than running it. Gone before m_db is closed.
+  struct Statements;
+  std::unique_ptr<Statements> m_statements;
+
   // Held open and exclusively locked for as long as this cache lives, keeping
   // out a second one while leaving m_db open to readers.
   sqlite3* m_lock = nullptr;

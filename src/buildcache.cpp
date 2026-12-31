@@ -118,6 +118,13 @@ class Statement {
 
   ~Statement() { sqlite3_finalize(m_statement); }
 
+  // Lets go of what it read and was bound, once run, so that one kept prepared
+  // holds no snapshot of the database open.
+  void reset() {
+    sqlite3_reset(m_statement);
+    sqlite3_clear_bindings(m_statement);
+  }
+
   Statement(const Statement&) = delete;
   Statement& operator=(const Statement&) = delete;
   Statement(Statement&&) = delete;
@@ -147,6 +154,7 @@ class Statement {
 
   // Runs a statement that returns no rows.
   void run() {
+    const ScopeGuard done([this] { reset(); });
     while (step()) {
     }
   }
@@ -338,6 +346,38 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
 
 }  // namespace
 
+struct BuildCache::Statements {
+  Statement remove_inputs;
+  Statement remove_entries;
+  Statement remove_output;
+  Statement insert_output;
+  Statement insert_entry;
+  Statement insert_input;
+  Statement hashes_of;
+  Statement find_hash;
+
+  explicit Statements(sqlite3* db)
+      : remove_inputs(db, "DELETE FROM inputs WHERE output = ?"),
+        remove_entries(db, "DELETE FROM entries WHERE output = ?"),
+        remove_output(db, "DELETE FROM outputs WHERE path = ?"),
+        insert_output(db,
+                      "INSERT OR REPLACE INTO outputs(path, action, command, "
+                      "directory, directory_output, hash, mtime) VALUES (?, ?, "
+                      "?, ?, ?, ?, ?)"),
+        insert_entry(db,
+                     "INSERT OR IGNORE INTO entries(output, path, hash, mtime, "
+                     "written, written_size) VALUES (?, ?, ?, ?, ?, ?)"),
+        insert_input(db,
+                     "INSERT OR IGNORE INTO inputs(output, path, kind, mtime, "
+                     "size, hash) VALUES (?, ?, ?, ?, ?, ?)"),
+        hashes_of(db,
+                  "SELECT hash FROM outputs WHERE path = ?1 UNION SELECT hash "
+                  "FROM entries WHERE output = ?1"),
+        find_hash(db,
+                  "SELECT 1 FROM outputs WHERE hash = ?1 UNION ALL SELECT 1 "
+                  "FROM entries WHERE hash = ?1 LIMIT 1") {}
+};
+
 BuildCache::BuildCache(std::filesystem::path directory)
     : m_directory(std::move(directory)),
       m_objects(m_directory / "objects"),
@@ -346,6 +386,7 @@ BuildCache::BuildCache(std::filesystem::path directory)
   mark_as_cache(m_directory);
 
   ScopeGuard close_on_failure([this] {
+    m_statements.reset();
     sqlite3_close(m_db);
     sqlite3_close(m_lock);
   });
@@ -408,10 +449,12 @@ BuildCache::BuildCache(std::filesystem::path directory)
     std::filesystem::remove_all(m_scratch, ignored);
   }
   std::filesystem::create_directories(m_scratch);
+  m_statements = std::make_unique<Statements>(m_db);
   close_on_failure.dismiss();
 }
 
 BuildCache::~BuildCache() {
+  m_statements.reset();
   // In this order, so the next instance cannot get in before this one is done.
   sqlite3_close(m_db);
   sqlite3_close(m_lock);
@@ -586,33 +629,23 @@ void BuildCache::record(const Command& command,
   try {
     Transaction transaction(m_db);
     previous = hashes_of(output);
-    Statement(m_db, "DELETE FROM inputs WHERE output = ?").bind(output).run();
-    Statement(m_db, "DELETE FROM entries WHERE output = ?").bind(output).run();
-    Statement(m_db,
-              "INSERT OR REPLACE INTO outputs(path, action, command, "
-              "directory, directory_output, hash, mtime) VALUES (?, ?, ?, ?, "
-              "?, ?, ?)")
+    m_statements->remove_inputs.bind(output).run();
+    m_statements->remove_entries.bind(output).run();
+    m_statements->insert_output
         .bind(output, Manifest::action_name(command.action), command.text,
               std::format("{}", command.directory),
               std::int64_t{command.directory_output ? 1 : 0}, hash,
               raw_mtime(mtime))
         .run();
-    Statement insert_entry(m_db,
-                           "INSERT OR IGNORE INTO entries(output, path, hash, "
-                           "mtime, written, written_size) VALUES (?, ?, ?, ?, "
-                           "?, ?)");
     for (const Entry& entry : entries) {
-      insert_entry
+      m_statements->insert_entry
           .bind(output, std::format("{}", entry.path), entry.hash,
                 raw_mtime(entry.mtime), raw_mtime(entry.written),
                 entry.written_size)
           .run();
     }
-    Statement insert(m_db,
-                     "INSERT OR IGNORE INTO inputs(output, path, kind, mtime, "
-                     "size, hash) VALUES (?, ?, ?, ?, ?, ?)");
     for (const Input& input : inputs) {
-      insert
+      m_statements->insert_input
           .bind(output, std::format("{}", input.path),
                 static_cast<std::int64_t>(input.kind), input.mtime, input.size,
                 input.hash)
@@ -642,9 +675,8 @@ void BuildCache::record(const Command& command,
 
 std::vector<std::string> BuildCache::hashes_of(const std::string& output) {
   std::vector<std::string> hashes;
-  Statement find(m_db,
-                 "SELECT hash FROM outputs WHERE path = ?1 UNION SELECT hash "
-                 "FROM entries WHERE output = ?1");
+  Statement& find = m_statements->hashes_of;
+  const ScopeGuard done([&find] { find.reset(); });
   find.bind(output);
   while (find.step()) {
     hashes.push_back(find.text(0));
@@ -660,17 +692,14 @@ void BuildCache::forget(std::span<const Path> outputs) {
   std::unordered_set<std::string> dropped;
   {
     Transaction transaction(m_db);
-    Statement remove_inputs(m_db, "DELETE FROM inputs WHERE output = ?");
-    Statement remove_entries(m_db, "DELETE FROM entries WHERE output = ?");
-    Statement remove_output(m_db, "DELETE FROM outputs WHERE path = ?");
     for (const Path& output : outputs) {
       const std::string path = std::format("{}", output);
       for (std::string& hash : hashes_of(path)) {
         dropped.insert(std::move(hash));
       }
-      remove_inputs.bind(path).run();
-      remove_entries.bind(path).run();
-      remove_output.bind(path).run();
+      m_statements->remove_inputs.bind(path).run();
+      m_statements->remove_entries.bind(path).run();
+      m_statements->remove_output.bind(path).run();
     }
     transaction.commit();
   }
@@ -707,9 +736,8 @@ void BuildCache::drop_if_unreferenced(const std::string& hash) {
   if (!is_hash(hash)) {
     return;
   }
-  Statement find(m_db,
-                 "SELECT 1 FROM outputs WHERE hash = ?1 UNION ALL SELECT 1 "
-                 "FROM entries WHERE hash = ?1 LIMIT 1");
+  Statement& find = m_statements->find_hash;
+  const ScopeGuard done([&find] { find.reset(); });
   if (!find.bind(hash).step()) {
     std::error_code ignored;
     std::filesystem::remove(m_objects / hash, ignored);
