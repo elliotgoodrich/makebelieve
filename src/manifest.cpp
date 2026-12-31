@@ -734,6 +734,40 @@ void expand_body(Expanded& into,
   }
 }
 
+// What each capture of @a pattern holds in @a path, as Pattern::regex matches
+// it, or nullopt if it does not. That expression is slow to run, so is left
+// out where the literal text at either end decides, or there is but one capture
+// that takes whatever is between them.
+std::optional<std::vector<std::string>> match_captures(
+    const Manifest::Pattern& pattern,
+    std::string_view path) {
+  const std::string& head = pattern.pieces.literals.front();
+  const std::string& tail = pattern.pieces.literals.back();
+  if (path.size() < head.size() + tail.size() || !path.starts_with(head) ||
+      !path.ends_with(tail)) {
+    return std::nullopt;
+  }
+  if (pattern.groups.size() == 1 && !pattern.constrained) {
+    const std::string_view value =
+        path.substr(head.size(), path.size() - head.size() - tail.size());
+    if (value.empty() ||
+        (!pattern.crosses_directories.front() && value.contains('/'))) {
+      return std::nullopt;
+    }
+    return std::vector<std::string>{std::string(value)};
+  }
+  std::match_results<std::string_view::const_iterator> match;
+  if (!std::regex_match(path.begin(), path.end(), match, pattern.regex)) {
+    return std::nullopt;
+  }
+  std::vector<std::string> values;
+  values.reserve(pattern.groups.size());
+  for (const std::size_t group : pattern.groups) {
+    values.push_back(match[static_cast<int>(group)].str());
+  }
+  return values;
+}
+
 }  // namespace
 
 std::string_view Manifest::action_name(Action action) {
@@ -779,15 +813,12 @@ std::string Manifest::Template::spelled(
 std::optional<Manifest::Rule> Manifest::instantiate(const Rule& rule,
                                                     std::string_view path) {
   const Pattern& pattern = *rule.pattern;
-  std::match_results<std::string_view::const_iterator> match;
-  if (!std::regex_match(path.begin(), path.end(), match, pattern.regex)) {
+  const std::optional<std::vector<std::string>> matched =
+      match_captures(pattern, path);
+  if (!matched.has_value()) {
     return std::nullopt;
   }
-  std::vector<std::string> values;
-  values.reserve(pattern.groups.size());
-  for (const std::size_t group : pattern.groups) {
-    values.push_back(match[static_cast<int>(group)].str());
-  }
+  const std::vector<std::string>& values = *matched;
   std::optional<Path> output = to_inside_path(pattern.output.fill(values));
   if (!output.has_value()) {
     return std::nullopt;
@@ -806,15 +837,12 @@ std::optional<Manifest::Rule> Manifest::instantiate(const Rule& rule,
 std::optional<Manifest::Import> Manifest::instantiate(const Import& import,
                                                       std::string_view path) {
   const Pattern& pattern = *import.pattern;
-  std::match_results<std::string_view::const_iterator> match;
-  if (!std::regex_match(path.begin(), path.end(), match, pattern.regex)) {
+  const std::optional<std::vector<std::string>> matched =
+      match_captures(pattern, path);
+  if (!matched.has_value()) {
     return std::nullopt;
   }
-  std::vector<std::string> values;
-  values.reserve(pattern.groups.size());
-  for (const std::size_t group : pattern.groups) {
-    values.push_back(match[static_cast<int>(group)].str());
-  }
+  const std::vector<std::string>& values = *matched;
   std::optional<Path> prefix = to_inside_path(pattern.output.fill(values));
   if (!prefix.has_value()) {
     return std::nullopt;
@@ -1562,6 +1590,8 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
       for (const Capture& capture : captures) {
         pattern->names.push_back(capture.name);
         pattern->crosses_directories.push_back(capture.crosses_directories);
+        pattern->constrained =
+            pattern->constrained || capture.constraint.has_value();
       }
       const std::string& start_text = normal->literals.front();
       const std::size_t slash = start_text.rfind('/');

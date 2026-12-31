@@ -111,6 +111,9 @@ class Manifest {
 
     /// For each capture, whether it may hold a `/`: a `**` capture.
     std::vector<bool> crosses_directories;
+
+    /// Whether any capture has an expression of its own to match.
+    bool constrained = false;
   };
 
   /// A single `@/output = <action> <argument>` rule: the output path with its

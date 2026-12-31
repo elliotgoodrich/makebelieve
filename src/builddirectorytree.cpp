@@ -664,6 +664,21 @@ Expansion expand_rules(const DirectoryTree& source,
               .matched = std::move(matched),
               .build = rule.build});
   };
+  // The files beneath each directory a pattern matches in, by whether it lists
+  // every directory beneath that too, each with its text to match - as many
+  // patterns may match in one directory.
+  using Files = std::vector<std::pair<Path, std::string>>;
+  std::map<std::pair<Path, bool>, Files> listed;
+  const auto files_in = [&](const Path& directory,
+                            bool recursive) -> const Files& {
+    const auto [it, is_new] = listed.try_emplace({directory, recursive});
+    if (is_new) {
+      for_each_file(source, directory, recursive, [&](const Path& path) {
+        it->second.emplace_back(path, std::format("{}", path));
+      });
+    }
+    return it->second;
+  };
   for (const Manifest::Rule& rule : rules) {
     if (!rule.is_pattern()) {
       claim(rule, rule, {});
@@ -672,21 +687,20 @@ Expansion expand_rules(const DirectoryTree& source,
     if (rule.pattern->over_outputs) {
       continue;  // below, once there are outputs to match
     }
-    for_each_file(
-        source, rule.pattern->directory, rule.pattern->recursive,
-        [&](const Path& path) {
-          if (const std::optional<Manifest::Rule> matched =
-                  Manifest::instantiate(rule, std::format("{}", path))) {
-            claim(rule, *matched, path);
-          }
-        });
+    for (const auto& [path, text] :
+         files_in(rule.pattern->directory, rule.pattern->recursive)) {
+      if (const std::optional<Manifest::Rule> matched =
+              Manifest::instantiate(rule, text)) {
+        claim(rule, *matched, path);
+      }
+    }
   }
 
   // A pattern over outputs matches every path claimed so far, which may be
   // what lets another match, so go round until nothing is added - matching
   // each path once per rule. The manifest rejects patterns that could feed
   // themselves, so this ends.
-  std::set<std::pair<std::size_t, Path>> tried;
+  std::vector<boost::unordered_flat_set<Path>> tried(rules.size());
   for (bool added = true; added;) {
     added = false;
     for (std::size_t index = 0; index < rules.size(); ++index) {
@@ -696,7 +710,7 @@ Expansion expand_rules(const DirectoryTree& source,
       }
       std::vector<std::pair<Manifest::Rule, Path>> matches;
       for (const auto& [output, others] : claims) {
-        if (!tried.emplace(index, output).second) {
+        if (!tried[index].insert(output).second) {
           continue;
         }
         // A directory output's contents are not known until it is built,
