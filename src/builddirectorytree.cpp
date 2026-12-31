@@ -47,6 +47,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -66,6 +67,38 @@ constexpr std::string_view k_manifest_name = "build.makebelieve";
 // the storage in step (a `string_view("", 1)` reads as out-of-bounds).
 constexpr char k_null_byte = '\0';
 constexpr std::string_view k_placeholder_content(&k_null_byte, 1);
+
+// The most threads that read the disk at once as the cache is restored.
+constexpr std::size_t k_restore_threads = 8;
+
+// Calls @a each with every index below @a count, on several threads at once if
+// there are enough to be worth it, and returns once all are done. What one
+// throws is dropped, so whatever it was to work out is as it was.
+template <class Each>
+void for_each_index(std::size_t count, const Each& each) {
+  std::atomic<std::size_t> next = 0;
+  const auto work = [&]() noexcept {
+    for (std::size_t i = next++; i < count; i = next++) {
+      try {
+        each(i);
+      } catch (...) {  // NOLINT(bugprone-empty-catch)
+      }
+    }
+  };
+  constexpr std::size_t k_worth_a_thread = 16;
+  const std::size_t threads =
+      std::min({k_restore_threads, count / k_worth_a_thread,
+                static_cast<std::size_t>(std::thread::hardware_concurrency())});
+  std::vector<std::jthread> others;
+  try {
+    for (std::size_t i = 1; i < threads; ++i) {
+      others.emplace_back(work);
+    }
+  } catch (const std::system_error&) {  // NOLINT(bugprone-empty-catch)
+    // Done by as many as there are.
+  }
+  work();
+}
 
 // Creates every missing directory on the way to @a output's parent inside
 // @a tree, so write_file()'s precondition that the parent exists holds even
@@ -1195,12 +1228,14 @@ class BuildDirectoryTree::Impl {
         // A generated manifest restored brings rules whose outputs may be
         // restored in turn - and so on, each manifest once.
         std::unordered_set<Path> imported;
-        restore_from_cache(false);
+        RestoreReads reads;
+        reads.records = m_cache->records();
+        restore_from_cache(reads, false);
         while (restored_generated(imported)) {
           reload_manifest();
-          restore_from_cache(false);
+          restore_from_cache(reads, false);
         }
-        restore_from_cache(true);
+        restore_from_cache(reads, true);
       } catch (...) {  // NOLINT(bugprone-empty-catch)
       }
     }
@@ -3223,8 +3258,121 @@ class BuildDirectoryTree::Impl {
     }
   }
 
+  // What restoring from the cache reads, kept from one pass to the next.
+  struct RestoreReads {
+    // A file of the cache's whose content is what it should be, or no file if
+    // it is not.
+    struct Kept {
+      std::shared_ptr<const OpenedFile> file;
+      std::size_t size = 0;
+    };
+
+    std::vector<BuildCache::Record> records;
+
+    // The stamps of source paths, as stamp_source() gives them: those listed,
+    // and those not.
+    std::unordered_map<Path, std::optional<BuildCache::Input>> listed;
+    std::unordered_map<Path, std::optional<BuildCache::Input>> unlisted;
+
+    // By the hash of its content.
+    std::unordered_map<std::string, Kept> kept;
+  };
+
+  // What the source input @a input would be stamped as now, by @a reads if it
+  // has been read already.
+  [[nodiscard]] std::optional<BuildCache::Input> stamp_again(
+      const BuildCache::Input& input,
+      const RestoreReads& reads) const {
+    const bool listed = stamps_listing(input);
+    const auto& stamps = listed ? reads.listed : reads.unlisted;
+    const auto stamp = stamps.find(input.path);
+    return stamp != stamps.end() ? stamp->second
+                                 : stamp_source(input.path, listed);
+  }
+
+  // The cache's file of the content with @a hash, checked to be that.
+  [[nodiscard]] RestoreReads::Kept open_kept(const std::string& hash) const {
+    std::expected<std::shared_ptr<const OpenedFile>, std::error_code> file =
+        m_cache->open(hash);
+    if (!file.has_value()) {
+      return {};
+    }
+    const std::expected<FileInfo, std::error_code> info = (*file)->stat();
+    if (!info.has_value()) {
+      return {};
+    }
+    return {.file = std::move(*file), .size = info->size};
+  }
+
+  // As open_kept(), by @a reads if it has been read already.
+  [[nodiscard]] RestoreReads::Kept open_kept(const std::string& hash,
+                                             const RestoreReads& reads) const {
+    const auto kept = reads.kept.find(hash);
+    return kept != reads.kept.end() ? kept->second : open_kept(hash);
+  }
+
+  // Reads into @a reads, several at once, what checking its records against
+  // @a commands is going to: every source file they read, then the content of
+  // each whose source files are as they were.
+  void read_ahead(RestoreReads& reads,
+                  const std::unordered_map<Path, Command>& commands) const {
+    std::vector<const BuildCache::Record*> records;
+    std::vector<
+        std::pair<const BuildCache::Input*, std::optional<BuildCache::Input>*>>
+        stamps;
+    for (const BuildCache::Record& record : reads.records) {
+      const auto command = commands.find(record.command.output);
+      if (command == commands.end() || record.command != command->second) {
+        continue;
+      }
+      records.push_back(&record);
+      for (const BuildCache::Input& input : record.inputs) {
+        if (output_named_by(input.path).has_value()) {
+          continue;
+        }
+        auto& known = stamps_listing(input) ? reads.listed : reads.unlisted;
+        if (const auto [stamp, added] = known.try_emplace(input.path); added) {
+          stamps.emplace_back(&input, &stamp->second);
+        }
+      }
+    }
+    for_each_index(stamps.size(), [&](std::size_t i) {
+      const auto& [input, stamp] = stamps[i];
+      *stamp = stamp_source(input->path, stamps_listing(*input));
+    });
+
+    std::vector<std::pair<const std::string, RestoreReads::Kept>*> kept;
+    const auto want = [&](const std::string& hash) {
+      if (const auto [it, added] = reads.kept.try_emplace(hash); added) {
+        kept.push_back(&*it);
+      }
+    };
+    for (const BuildCache::Record* const record : records) {
+      if (std::ranges::any_of(
+              record->inputs, [&](const BuildCache::Input& input) {
+                return !output_named_by(input.path).has_value() &&
+                       stamp_again(input, reads) != input;
+              })) {
+        continue;
+      }
+      if (!record->command.directory_output) {
+        want(record->hash);
+        continue;
+      }
+      for (const BuildCache::Entry& entry : record->entries) {
+        if (!entry.hash.empty()) {
+          want(entry.hash);
+        }
+      }
+    }
+    for_each_index(kept.size(), [&](std::size_t i) {
+      kept[i]->second = open_kept(kept[i]->first);
+    });
+  }
+
   // What restore_from_cache works out as it goes.
   struct Restoring {
+    const RestoreReads* reads = nullptr;
     // Every record, by the output it is of.
     std::unordered_map<Path, const BuildCache::Record*> records;
     // The rules in force.
@@ -3296,7 +3444,8 @@ class BuildDirectoryTree::Impl {
   // content opened from the cache - or nothing if any of that is missing.
   [[nodiscard]] std::optional<Snapshot> restored_snapshot(
       const Path& output,
-      const BuildCache::Record& record) {
+      const BuildCache::Record& record,
+      const RestoreReads& reads) const {
     Snapshot snapshot{.files = {}, .directories = {}, .taken = record.mtime};
     for (const BuildCache::Entry& entry : record.entries) {
       const Path path = output / entry.path;
@@ -3304,13 +3453,8 @@ class BuildDirectoryTree::Impl {
         snapshot.directories.insert(path);
         continue;
       }
-      std::expected<std::shared_ptr<const OpenedFile>, std::error_code> file =
-          m_cache->open(entry.hash);
-      if (!file.has_value()) {
-        return std::nullopt;
-      }
-      const std::expected<FileInfo, std::error_code> info = (*file)->stat();
-      if (!info.has_value()) {
+      RestoreReads::Kept kept = open_kept(entry.hash, reads);
+      if (kept.file == nullptr) {
         return std::nullopt;
       }
       snapshot.files.emplace(
@@ -3318,8 +3462,8 @@ class BuildDirectoryTree::Impl {
           SnapshotFile{
               .written = entry.written,
               .written_size = static_cast<std::uintmax_t>(entry.written_size),
-              .file = std::move(*file),
-              .served = FileInfo{.size = info->size, .mtime = entry.mtime},
+              .file = std::move(kept.file),
+              .served = FileInfo{.size = kept.size, .mtime = entry.mtime},
               .hash = entry.hash,
               // As take_snapshot worked it out when this was taken.
               .racy = entry.written + k_racy_window > record.mtime});
@@ -3381,29 +3525,25 @@ class BuildDirectoryTree::Impl {
                    input) {
           return false;
         }
-      } else if (stamp_source(input.path, stamps_listing(input)) != input) {
+      } else if (stamp_again(input, *restoring.reads) != input) {
         return false;
       }
     }
     if (command->second.directory_output) {
       std::optional<Snapshot> snapshot =
-          restored_snapshot(output, *record->second);
+          restored_snapshot(output, *record->second, *restoring.reads);
       if (!snapshot.has_value()) {
         return false;
       }
       restoring.snapshots.emplace(output, std::move(*snapshot));
       return true;
     }
-    std::expected<std::shared_ptr<const OpenedFile>, std::error_code> file =
-        m_cache->open(record->second->hash);
-    if (!file.has_value()) {
+    RestoreReads::Kept kept = open_kept(record->second->hash, *restoring.reads);
+    if (kept.file == nullptr) {
       return false;
     }
-    const std::expected<FileInfo, std::error_code> info = (*file)->stat();
-    if (!info.has_value()) {
-      return false;
-    }
-    restoring.contents.emplace(output, std::pair(std::move(*file), info->size));
+    restoring.contents.emplace(output,
+                               std::pair(std::move(kept.file), kept.size));
     return true;
   }
 
@@ -3429,7 +3569,7 @@ class BuildDirectoryTree::Impl {
         continue;
       }
       if (std::optional<Snapshot> snapshot =
-              restored_snapshot(output, record)) {
+              restored_snapshot(output, record, *restoring.reads)) {
         baselines.emplace(output, std::move(*snapshot));
       }
     }
@@ -3442,14 +3582,10 @@ class BuildDirectoryTree::Impl {
     }
   }
 
-  void restore_from_cache(bool final) {
-    std::vector<BuildCache::Record> records;
-    try {
-      records = m_cache->records();
-    } catch (...) {
-      return;  // as if empty: everything builds afresh
-    }
+  void restore_from_cache(RestoreReads& reads, bool final) {
+    const std::vector<BuildCache::Record>& records = reads.records;
     Restoring restoring;
+    restoring.reads = &reads;
     for (const BuildCache::Record& record : records) {
       restoring.records.emplace(record.command.output, &record);
     }
@@ -3459,6 +3595,7 @@ class BuildDirectoryTree::Impl {
         restoring.commands.emplace(output, declared.command);
       }
     }
+    read_ahead(reads, restoring.commands);
 
     std::vector<Path> dropped;
     {
@@ -3501,6 +3638,8 @@ class BuildDirectoryTree::Impl {
       return;
     }
     keep_baselines(records, restoring);
+    // Closed, but for what is served, before any is removed.
+    reads.kept.clear();
     try {
       m_cache->forget(dropped);
       m_cache->collect_garbage();
