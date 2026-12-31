@@ -490,6 +490,20 @@ TEST_F(InMemoryDirectoryTree, ListingInternsNothing) {
   }
 }
 
+TEST_F(InMemoryDirectoryTree, OnlyADirectoryWithNothingInItIsEmpty) {
+  makebelieve::InMemoryDirectoryTree fresh;
+  fresh.make_directory("dir");
+  EXPECT_TRUE(fresh.is_empty_directory("dir"));
+  EXPECT_FALSE(fresh.is_empty_directory("missing"));
+
+  fresh.write_file("dir/file.txt", "x");
+  EXPECT_FALSE(fresh.is_empty_directory("dir"));
+  EXPECT_FALSE(fresh.is_empty_directory("dir/file.txt"));
+
+  fresh.remove("dir/file.txt");
+  EXPECT_TRUE(fresh.is_empty_directory("dir"));
+}
+
 TEST_F(InMemoryDirectoryTree, ListingsTrackSubtreeRemovalAndRecreation) {
   tree().make_directory("sub/deeper/child");
   tree().write_file("sub/deeper/child/deep.txt", "deep");

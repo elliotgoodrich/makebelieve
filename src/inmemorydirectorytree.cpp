@@ -245,6 +245,15 @@ class InMemoryDirectoryTree::Impl {
     return entries;
   }
 
+  [[nodiscard]] bool is_empty_directory(const Path& path) const {
+    const std::shared_lock lock(m_mutex);
+    const auto it = m_entries.find(path);
+    const auto* directory = it == m_entries.end()
+                                ? nullptr
+                                : std::get_if<Directory>(&it->second.value);
+    return directory != nullptr && directory->children.empty();
+  }
+
   [[nodiscard]] std::expected<std::shared_ptr<const OpenedFile>,
                               std::error_code>
   open_file(const Path& path) const {
@@ -351,6 +360,10 @@ std::expected<std::vector<TreeEntry>, std::error_code>
 InMemoryDirectoryTree::ls_sync(const Path& path,
                                const OpenContext& /*context*/) const {
   return m_impl->ls(path);
+}
+
+bool InMemoryDirectoryTree::is_empty_directory(const Path& path) const {
+  return m_impl->is_empty_directory(path);
 }
 
 StatusSender InMemoryDirectoryTree::status(Path path,

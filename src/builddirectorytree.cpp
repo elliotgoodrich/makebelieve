@@ -98,8 +98,7 @@ void remove_with_empty_parents(InMemoryDirectoryTree& tree,
   for (Path directory = output.parent();
        !directory.empty() && !kept.contains(directory);
        directory = directory.parent()) {
-    const auto children = tree.ls_sync(directory);
-    if (!children.has_value() || !children->empty()) {
+    if (!tree.is_empty_directory(directory)) {
       return;
     }
     tree.remove(directory);
@@ -3987,8 +3986,7 @@ class BuildDirectoryTree::Impl {
         if (generated.contains(directory)) {
           continue;
         }
-        if (const auto children = m_structure.ls_sync(directory);
-            children.has_value() && children->empty()) {
+        if (m_structure.is_empty_directory(directory)) {
           remove_with_empty_parents(m_structure, directory, generated);
         }
       }

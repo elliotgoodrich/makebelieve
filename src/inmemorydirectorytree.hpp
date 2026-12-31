@@ -95,6 +95,9 @@ class InMemoryDirectoryTree : public DirectoryTree {
       const Path& path,
       const OpenContext& context = {}) const;
 
+  /// Whether a directory is at @a path with nothing in it, without listing it.
+  [[nodiscard]] bool is_empty_directory(const Path& path) const;
+
   /// status_sync(), as a sender, which completes as soon as it starts.
   [[nodiscard]] StatusSender status(Path path, const OpenContext& context = {})
       const override;
