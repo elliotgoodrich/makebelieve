@@ -6,6 +6,7 @@
 #include "iocontext.hpp"
 #include "manifest.hpp"
 #include "openedfileutil.hpp"
+#include "processinfo.hpp"
 #include "processutil.hpp"
 #include "scopeguard.hpp"
 #include "tracer.hpp"
@@ -14,6 +15,7 @@
 #include <stdexec/execution.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -324,6 +326,40 @@ std::string with_reason(std::string diagnostics, std::string_view reason) {
   return diagnostics;
 }
 
+// Builds the `copy` rule @a command. It names a file rather than a command:
+// nothing is run, the output is that file's bytes, left in a file of its own in
+// @a scratch_directory, and the file itself is the build's one input - so a
+// copy tracks its source even on a platform where command tracing is
+// unavailable. The parser has already held the path to one inside
+// @a working_directory.
+BuildResult copy_source(const Command& command,
+                        // NOLINTBEGIN(bugprone-easily-swappable-parameters)
+                        const std::filesystem::path& working_directory,
+                        const std::filesystem::path& scratch_directory) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  // Named by the process as well, as a directory of random name is for other
+  // actions, in case the directory is shared.
+  static std::atomic<std::uint64_t> next = 0;
+  std::filesystem::path kept =
+      scratch_directory /
+      std::format("makebelieve-copy-{}-{}.out", ProcessInfo::self(), ++next);
+  const Path source = command.text;
+  const std::filesystem::path source_path = working_directory / source.native();
+  // The reader sees the output, so the source's own error - that it does
+  // not exist, say - would read as being about the output. The source is
+  // still its input, so creating or fixing it retries the copy: a tracer
+  // records only the files that opened, so nothing else would.
+  if (const std::error_code error = copy_into(source_path, kept)) {
+    std::error_code ignored;
+    std::filesystem::remove(kept, ignored);
+    return std::unexpected(BuildFailure(
+        make_error_code(BuildError::copy_source_unreadable), {source},
+        with_reason({}, std::format("cannot copy [{}]: {}", source,
+                                    explain(error, source_path).message()))));
+  }
+  return BuildOutput{.content = std::move(kept), .inputs = {source}};
+}
+
 }  // namespace
 
 const std::error_category& exit_status_category() {
@@ -356,6 +392,13 @@ exec::task<BuildResult> detail::run_shell_command(
   // directory with the output's own file name, since plenty of tools (pandoc
   // and friends) pick their format from the extension, which is then moved
   // out; the other actions write that file directly.
+  //
+  // But for a `copy`, handled first: it leaves nothing but the file handed
+  // over, so needs no directory.
+  if (command.action == Manifest::Action::Copy) {
+    co_return copy_source(command, working_directory, scratch_directory);
+  }
+
   std::expected<std::filesystem::path, std::error_code> directory =
       make_temp_directory(scratch_directory);
   if (!directory.has_value()) {
@@ -369,29 +412,6 @@ exec::task<BuildResult> detail::run_shell_command(
     std::error_code ignored;
     std::filesystem::remove(kept, ignored);
   });
-
-  // A `copy` rule names a file rather than a command: nothing is run, the
-  // output is that file's bytes, and the file itself is the build's one input -
-  // so a copy tracks its source even on a platform where command tracing is
-  // unavailable. The parser has already held the path to one inside the
-  // working directory.
-  if (command.action == Manifest::Action::Copy) {
-    const Path source = command.text;
-    const std::filesystem::path source_path =
-        working_directory / source.native();
-    // The reader sees the output, so the source's own error - that it does
-    // not exist, say - would read as being about the output. The source is
-    // still its input, so creating or fixing it retries the copy: a tracer
-    // records only the files that opened, so nothing else would.
-    if (const std::error_code error = copy_into(source_path, kept)) {
-      co_return std::unexpected(BuildFailure(
-          make_error_code(BuildError::copy_source_unreadable), {source},
-          with_reason({}, std::format("cannot copy [{}]: {}", source,
-                                      explain(error, source_path).message()))));
-    }
-    discard_kept.dismiss();
-    co_return BuildOutput{.content = std::move(kept), .inputs = {source}};
-  }
 
   // A `run` command has its file's path substituted in for %out, and its
   // build output is whatever it left there - not its standard output, which
