@@ -1102,6 +1102,12 @@ class BuildDirectoryTree::Impl {
   // thread. Touched only with the gate held.
   bool m_reload_pending = false;
 
+  // How many generated manifests have been built, each counted once its text
+  // is in place; and how many of those the last reload to finish began after,
+  // so read. The second is touched only with the gate held.
+  std::atomic<std::uint64_t> m_generated_builds = 0;
+  std::uint64_t m_generated_builds_loaded = 0;
+
   // Every build under way. Destruction requests a stop through it, telling
   // those builds their results are no longer wanted, then joins it, so none
   // completes into a tree that is gone.
@@ -3660,9 +3666,11 @@ class BuildDirectoryTree::Impl {
   // keeps serving the current ones. @pre The gate is held.
   // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void reload_manifest() {
+    const std::uint64_t built = m_generated_builds.load();
     accept_manifest(load_manifest(
         m_source, [this](const Path& output) { return read_generated(output); },
         m_generated_texts));
+    m_generated_builds_loaded = std::max(m_generated_builds_loaded, built);
   }
 
   // Applies the rules of @a loaded, or reports why it has none and keeps
@@ -3742,8 +3750,11 @@ class BuildDirectoryTree::Impl {
         return;
       }
     }
+    const std::uint64_t build = ++m_generated_builds;
     const std::lock_guard lock(m_gate->mutex);
-    if (!m_gate->open) {
+    // Many may finish while another's reload holds the gate. The first of them
+    // to take it reads them all, leaving the rest nothing to do.
+    if (!m_gate->open || m_generated_builds_loaded >= build) {
       return;
     }
     if (m_gate->busy) {
