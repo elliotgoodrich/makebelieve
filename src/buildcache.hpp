@@ -255,6 +255,11 @@ class BuildCache {
   // out a second one while leaving m_db open to readers.
   sqlite3* m_lock = nullptr;
 
+  // Keeps the database's log from growing without end as records are
+  // committed. Gone before m_db is closed, and touches nothing here.
+  class Checkpointer;
+  std::unique_ptr<Checkpointer> m_checkpointer;
+
   // Numbers the scratch files content is written to before being renamed into
   // place, so two writes never share one.
   std::uint64_t m_next_scratch = 0;

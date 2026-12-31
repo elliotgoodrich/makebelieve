@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -23,9 +24,11 @@
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -338,6 +341,123 @@ std::vector<BuildCache::Record> select_records(sqlite3* db) {
 
 }  // namespace
 
+// Moves what has been written to the database's log into the database, on a
+// thread and a connection of its own, once no record has been written for a
+// while. That waits for the disk to have it all, which can take many seconds on
+// a busy one and slows everything else using it meanwhile - so left to
+// whichever build's record makes the log long enough, as SQLite would, it holds
+// up every other. Nothing is lost by waiting: a record is as safe in the log.
+class BuildCache::Checkpointer {
+  using Clock = std::chrono::steady_clock;
+
+  // How long the log grows, in pages, before it is worth a checkpoint.
+  static constexpr int k_every_pages = 1000;
+
+  // How long must pass without a record being written for one to start.
+  static constexpr std::chrono::seconds k_quiet{2};
+
+  // How long the log may get before one starts anyway; and before a build is
+  // held up after all, as it only starts afresh when a checkpoint catches up
+  // with those writing to it.
+  static constexpr int k_urgent_pages = 32768;
+  static constexpr int k_most_pages = 65536;
+
+  sqlite3* m_db;
+  std::mutex m_mutex;
+  std::condition_variable_any m_wake;
+  bool m_wanted = false;
+  bool m_urgent = false;
+  Clock::time_point m_last_commit;
+
+  // How long the log was when a checkpoint was last asked for. Touched only as
+  // a record is committed.
+  int m_asked_at = 0;
+
+  // Declared last, so it is stopped and joined before the rest goes.
+  std::jthread m_thread;
+
+  // Called with how long the log is, in pages, once each commit is in it.
+  static int on_commit(void* self,
+                       sqlite3* writer,
+                       const char* /*database*/,
+                       int pages) {
+    static_cast<Checkpointer*>(self)->committed(writer, pages);
+    return SQLITE_OK;
+  }
+
+  void committed(sqlite3* writer, int pages) {
+    if (pages < m_asked_at) {
+      m_asked_at = 0;  // started afresh
+    }
+    const bool wanted = pages - m_asked_at >= k_every_pages;
+    if (wanted) {
+      m_asked_at = pages;
+    }
+    if (wanted && pages >= k_most_pages) {
+      // Best-effort, as below.
+      sqlite3_wal_checkpoint_v2(writer, nullptr, SQLITE_CHECKPOINT_PASSIVE,
+                                nullptr, nullptr);
+      return;
+    }
+    {
+      const std::lock_guard lock(m_mutex);
+      m_last_commit = Clock::now();
+      m_wanted = m_wanted || wanted;
+      m_urgent = m_urgent || (wanted && pages >= k_urgent_pages);
+    }
+    if (wanted) {
+      m_wake.notify_one();
+    }
+  }
+
+  void run(const std::stop_token& stop) {
+    std::unique_lock lock(m_mutex);
+    while (m_wake.wait(lock, stop, [this] { return m_wanted; })) {
+      // Each record written meanwhile puts it off.
+      while (!m_urgent && !stop.stop_requested() &&
+             Clock::now() < m_last_commit + k_quiet) {
+        m_wake.wait_until(lock, stop, m_last_commit + k_quiet,
+                          [this] { return m_urgent; });
+      }
+      if (stop.stop_requested()) {
+        return;  // left for the next run
+      }
+      m_wanted = false;
+      m_urgent = false;
+      lock.unlock();
+      // Best-effort: whatever it leaves in the log, the next one takes. A
+      // passive one never makes a reader or a writer wait.
+      sqlite3_wal_checkpoint_v2(m_db, nullptr, SQLITE_CHECKPOINT_PASSIVE,
+                                nullptr, nullptr);
+      lock.lock();
+    }
+  }
+
+ public:
+  // Checkpoints the database at @a database as @a writer commits to it.
+  // @pre @a writer commits nothing once this has gone.
+  Checkpointer(const std::filesystem::path& database, sqlite3* writer)
+      : m_db(open_database(database, SQLITE_OPEN_READWRITE)) {
+    ScopeGuard close_on_failure([this] { sqlite3_close(m_db); });
+    execute(m_db, "PRAGMA synchronous = NORMAL");
+    m_thread = std::jthread([this](const std::stop_token& stop) { run(stop); });
+    close_on_failure.dismiss();
+    // In place of SQLite's own, which checkpoints there and then.
+    sqlite3_wal_hook(writer, &Checkpointer::on_commit, this);
+  }
+
+  ~Checkpointer() {
+    m_thread.request_stop();
+    m_thread.join();
+    sqlite3_close(m_db);
+  }
+
+  Checkpointer(const Checkpointer&) = delete;
+  Checkpointer& operator=(const Checkpointer&) = delete;
+  Checkpointer(Checkpointer&&) = delete;
+  Checkpointer& operator=(Checkpointer&&) = delete;
+};
+
 BuildCache::BuildCache(std::filesystem::path directory)
     : m_directory(std::move(directory)),
       m_objects(m_directory / "objects"),
@@ -380,6 +500,10 @@ BuildCache::BuildCache(std::filesystem::path directory)
   // Only a reader starting or finishing can hold this up, and only briefly.
   sqlite3_busy_timeout(m_db, k_busy_timeout_ms);
   execute(m_db, "PRAGMA journal_mode = WAL");
+  // Closing would otherwise checkpoint, and so wait for the disk just as
+  // `makebelieve build` is done. Whatever opens the database next reads what
+  // is left in the log.
+  sqlite3_db_config(m_db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, nullptr);
   // A crash loses at most the last few records with WAL at NORMAL, but never
   // corrupts the database, which is all a cache needs.
   execute(m_db, "PRAGMA synchronous = NORMAL");
@@ -408,10 +532,13 @@ BuildCache::BuildCache(std::filesystem::path directory)
     std::filesystem::remove_all(m_scratch, ignored);
   }
   std::filesystem::create_directories(m_scratch);
+  m_checkpointer =
+      std::make_unique<Checkpointer>(m_directory / "cache.sqlite", m_db);
   close_on_failure.dismiss();
 }
 
 BuildCache::~BuildCache() {
+  m_checkpointer.reset();
   // In this order, so the next instance cannot get in before this one is done.
   sqlite3_close(m_db);
   sqlite3_close(m_lock);

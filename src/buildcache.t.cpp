@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -343,6 +344,53 @@ TEST_F(BuildCacheTest, ARecordIsReadWholeWhileBeingWritten) {
     ASSERT_EQ(records.size(), 1U);
     ASSERT_EQ(records[0].inputs, inputs);
   }
+}
+
+// Enough records for the database's log to be worth folding into it, which
+// loses none of them and holds up no reader, whether it was or not.
+TEST_F(BuildCacheTest, KeepsEveryRecordOfALongRun) {
+  constexpr std::size_t k_records = 1500;
+  {
+    BuildCache cache(directory);
+    for (std::size_t i = 0; i < k_records; ++i) {
+      cache.store(run("out" + std::to_string(i), "c"), "same", k_built, {});
+      if (i % 500 == 0) {
+        EXPECT_EQ(BuildCache::read_records(directory).size(), i + 1);
+      }
+    }
+    EXPECT_EQ(cache.records().size(), k_records);
+  }
+  // However much of it was left in the log.
+  EXPECT_EQ(BuildCache::read_records(directory).size(), k_records);
+  EXPECT_EQ(BuildCache(directory).records().size(), k_records);
+}
+
+// The database is left alone while records are being written, as folding the
+// log into it waits for the disk, and catches up once they stop.
+TEST_F(BuildCacheTest, FoldsItsLogInOnceRecordsStop) {
+  const std::filesystem::path database = directory / "cache.sqlite";
+  BuildCache cache(directory);
+  const std::uintmax_t before = std::filesystem::file_size(database);
+  auto last = std::chrono::steady_clock::now();
+  std::chrono::steady_clock::duration longest{};
+  for (std::size_t i = 0; i < 1500; ++i) {
+    cache.store(run("out" + std::to_string(i), "c"), "same", k_built, {});
+    const auto now = std::chrono::steady_clock::now();
+    longest = std::max(longest, now - std::exchange(last, now));
+  }
+  // Unless the disk held one up for so long that they seemed to have stopped.
+  if (longest < std::chrono::seconds(1)) {
+    EXPECT_EQ(std::filesystem::file_size(database), before);
+  }
+
+  // As long as a busy disk may take.
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(25);
+  while (std::filesystem::file_size(database) == before &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  EXPECT_GT(std::filesystem::file_size(database), before);
 }
 
 TEST_F(BuildCacheTest, HashesAreThirtyTwoHexDigits) {
