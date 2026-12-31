@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -45,6 +46,11 @@ class ReportedFile final : public OpenedFile {
   [[nodiscard]] ReadSender read(Offset offset,
                                 std::size_t size) const override {
     return m_content->read(offset, size);
+  }
+
+  [[nodiscard]] std::optional<std::expected<std::size_t, std::error_code>>
+  read_into(Offset offset, std::span<char> out) const override {
+    return m_content->read_into(offset, out);
   }
 };
 

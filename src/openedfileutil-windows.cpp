@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <system_error>
 
@@ -46,54 +47,58 @@ std::chrono::file_clock::time_point to_file_time(const FILETIME& time) {
           combine(time.dwHighDateTime, time.dwLowDateTime))));
 }
 
-// Reads up to @a size bytes of @a file at @a offset, as OpenedFile::read does.
-// NOLINTBEGIN(bugprone-easily-swappable-parameters): in the order
-// OpenedFile::read takes them.
-std::expected<std::string, std::error_code> read_at(HANDLE file,
-                                                    Offset offset,
-                                                    std::size_t size) {
-  // NOLINTEND(bugprone-easily-swappable-parameters)
+// Fills @a out with what @a file holds at @a offset, as far as the end of the
+// file, and returns how much that was.
+std::expected<std::size_t, std::error_code>
+read_at(HANDLE file, Offset offset, std::span<char> out) noexcept {
   if (offset < 0) {
     return std::unexpected(std::make_error_code(std::errc::invalid_argument));
   }
-  if (size == 0) {
-    return std::string{};
-  }
-  std::string contents;
-  std::optional<std::error_code> failure;
-  contents.resize_and_overwrite(size, [&](char* const data,
-                                          const std::size_t capacity) noexcept {
-    std::size_t total = 0;
-    while (total < capacity) {
-      // The handle is synchronous, so passing an OVERLAPPED here does not
-      // make the read asynchronous - it just supplies the file position,
-      // which is what lets concurrent reads of the same file share no state.
-      const std::uint64_t position = static_cast<std::uint64_t>(offset) + total;
-      OVERLAPPED overlapped{};
-      overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFULL);
-      overlapped.OffsetHigh = static_cast<DWORD>(position >> 32);
+  std::size_t total = 0;
+  while (total < out.size()) {
+    // The handle is synchronous, so passing an OVERLAPPED here does not
+    // make the read asynchronous - it just supplies the file position,
+    // which is what lets concurrent reads of the same file share no state.
+    const std::uint64_t position = static_cast<std::uint64_t>(offset) + total;
+    OVERLAPPED overlapped{};
+    overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFULL);
+    overlapped.OffsetHigh = static_cast<DWORD>(position >> 32);
 
-      const DWORD chunk = static_cast<DWORD>(
-          std::min<std::uint64_t>(capacity - total, k_read_chunk_bytes));
-      DWORD read_bytes = 0;
-      if (!ReadFile(file, data + total, chunk, &read_bytes, &overlapped)) {
-        // A positioned read that starts at or past the end reports itself
-        // this way rather than as a zero-byte success.
-        if (GetLastError() != ERROR_HANDLE_EOF) {
-          failure = last_error_code();
-        }
-        break;
+    const DWORD chunk = static_cast<DWORD>(
+        std::min<std::uint64_t>(out.size() - total, k_read_chunk_bytes));
+    DWORD read_bytes = 0;
+    if (!ReadFile(file, out.data() + total, chunk, &read_bytes, &overlapped)) {
+      // A positioned read that starts at or past the end reports itself
+      // this way rather than as a zero-byte success.
+      if (GetLastError() != ERROR_HANDLE_EOF) {
+        return std::unexpected(last_error_code());
       }
-      if (read_bytes == 0) {
-        break;
-      }
-      total += read_bytes;
+      break;
     }
-    return total;
-  });
+    if (read_bytes == 0) {
+      break;
+    }
+    total += read_bytes;
+  }
+  return total;
+}
 
-  if (failure.has_value()) {
-    return std::unexpected(*failure);
+// Reads up to @a size bytes of @a file at @a offset, as OpenedFile::read does.
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): in the order
+// OpenedFile::read takes them.
+std::expected<std::string, std::error_code> read_string_at(HANDLE file,
+                                                           Offset offset,
+                                                           std::size_t size) {
+  // NOLINTEND(bugprone-easily-swappable-parameters)
+  std::string contents;
+  std::expected<std::size_t, std::error_code> read;
+  contents.resize_and_overwrite(
+      size, [&](char* const data, const std::size_t capacity) noexcept {
+        read = read_at(file, offset, std::span(data, capacity));
+        return read.value_or(0);
+      });
+  if (!read.has_value()) {
+    return std::unexpected(read.error());
   }
   return contents;
 }
@@ -114,6 +119,11 @@ class DiskFile final : public OpenedFile {
   [[nodiscard]] std::expected<FileInfo, std::error_code> stat() const override;
 
   [[nodiscard]] ReadSender read(Offset offset, std::size_t size) const override;
+
+  [[nodiscard]] std::optional<std::expected<std::size_t, std::error_code>>
+  read_into(Offset offset, std::span<char> out) const override {
+    return read_at(m_handle, offset, out);
+  }
 };
 
 }  // namespace
@@ -154,7 +164,7 @@ std::expected<FileInfo, std::error_code> DiskFile::stat() const {
 }
 
 ReadSender DiskFile::read(Offset offset, std::size_t size) const {
-  return stdexec::just(m_handle, offset, size) | stdexec::then(read_at);
+  return stdexec::just(m_handle, offset, size) | stdexec::then(read_string_at);
 }
 
 }  // namespace makebelieve

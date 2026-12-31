@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -411,6 +412,28 @@ TEST_F(BuildCacheTest, OpenContentReadsOnOnceItIsDropped) {
   cache.store_file(run("x", "c"), again, hash, k_built, {});
   EXPECT_EQ(read(cache, hash), "kept");
   EXPECT_EQ(read_all(**opened), "kept");
+}
+
+// Read straight into a buffer, a file gives the bytes read() would.
+TEST_F(BuildCacheTest, OpenedContentReadsIntoABuffer) {
+  BuildCache cache(directory);
+  const auto opened =
+      cache.open(cache.store(run("x", "c"), "content", k_built, {}));
+  ASSERT_TRUE(opened.has_value()) << opened.error().message();
+  const auto memory = DirectoryTreeUtil::memory_file(
+      std::make_shared<const std::string>("content"), k_built);
+  for (const OpenedFile* const file : {opened->get(), memory.get()}) {
+    std::array<char, 4> buffer{};
+    const auto middle = file->read_into(4, buffer);
+    if (!middle.has_value()) {
+      continue;  // read only through read() here
+    }
+    ASSERT_TRUE(middle->has_value());
+    EXPECT_EQ(std::string_view(buffer.data(), **middle), "ent");
+    EXPECT_EQ(file->read_into(7, buffer).value().value(), 0U);
+    EXPECT_EQ(file->read_into(100, buffer).value().value(), 0U);
+    EXPECT_FALSE(file->read_into(-1, buffer).value().has_value());
+  }
 }
 
 // Content read from an opened file is written in only if it is not there.

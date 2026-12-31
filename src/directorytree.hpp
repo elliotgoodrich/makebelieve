@@ -17,6 +17,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -208,6 +209,15 @@ class OpenedFile {
   /// Reads up to size bytes at offset. A short read indicates EOF.
   [[nodiscard]] virtual ReadSender read(Offset offset,
                                         std::size_t size) const = 0;
+
+  /// As read(), but straight into @a out on the calling thread, returning how
+  /// many bytes it read - or nullopt, having read nothing, for a file that can
+  /// only be read through read(). Saves a large read a buffer and a copy.
+  [[nodiscard]] virtual std::optional<
+      std::expected<std::size_t, std::error_code>>
+  read_into(Offset /*offset*/, std::span<char> /*out*/) const {
+    return std::nullopt;
+  }
 };
 
 /// @class DirectoryTree

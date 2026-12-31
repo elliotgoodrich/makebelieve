@@ -26,6 +26,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -1090,6 +1091,23 @@ class VirtualFileSystem::Impl {
                                UINT64 offset,
                                ULONG length) {
     try {
+      if (file) {
+        // Straight into the reply's own buffer, if the file can.
+        if (const auto read = file->read_into(
+                static_cast<Offset>(offset),
+                std::span(static_cast<char*>(buffer), length))) {
+          if (!read->has_value()) {
+            pending->send(to_ntstatus(read->error()));
+          } else if (**read == 0) {
+            pending->send(STATUS_END_OF_FILE);
+          } else {
+            pending->storage.get()->IoStatus.Information =
+                static_cast<ULONG>(**read);
+            pending->send(STATUS_SUCCESS);
+          }
+          co_return;
+        }
+      }
       std::expected<std::string, std::error_code> bytes =
           co_await stdexec::write_env(
               file ? file->read(static_cast<Offset>(offset), length)

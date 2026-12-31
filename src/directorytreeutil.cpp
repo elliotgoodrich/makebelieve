@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -56,6 +57,18 @@ class MemoryFile final : public OpenedFile {
                  }
                  return m_bytes->substr(static_cast<std::size_t>(offset), size);
                });
+  }
+
+  [[nodiscard]] std::optional<std::expected<std::size_t, std::error_code>>
+  read_into(Offset offset, std::span<char> out) const override {
+    if (offset < 0) {
+      return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    }
+    if (static_cast<std::uint64_t>(offset) >= m_bytes->size()) {
+      return std::size_t{0};
+    }
+    return m_bytes->copy(out.data(), out.size(),
+                         static_cast<std::size_t>(offset));
   }
 };
 
