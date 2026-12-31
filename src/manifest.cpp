@@ -1207,8 +1207,12 @@ Manifest Manifest::parse_file(std::string_view text, const Context& context) {
 
     // What the output's own line expands: what it sets, and what the file's
     // import sets that it does not.
-    Bindings line_given = *given;
-    line_given.insert(passed.begin(), passed.end());
+    std::optional<Bindings> merged;
+    if (!passed.empty()) {
+      merged = *given;
+      merged->insert(passed.begin(), passed.end());
+    }
+    const Bindings& line_given = merged.has_value() ? *merged : *given;
 
     // Expanded as far as it can be before the captures are known, which are
     // found in the argument once any rule is expanded. A capture overriding
