@@ -7,6 +7,7 @@
 #include "iocontext.hpp"
 #include "path.hpp"
 #include "processinfo.hpp"
+#include "scopeguard.hpp"
 #include "senderutil.hpp"
 #include "tracer.hpp"
 
@@ -15,24 +16,25 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <expected>
 #include <filesystem>
 #include <format>
-#include <functional>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <thread>
-#include <tuple>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -171,58 +173,31 @@ FSP_FSCTL_FILE_INFO make_file_info(const EntryInfo& status) {
 // The NTSTATUS each portable error condition surfaces as. Windows has no
 // errno-to-NTSTATUS translation of its own, so this is the one place that
 // spells it out.
-struct ErrcStatus {
-  std::errc condition;
-  NTSTATUS status;
-};
-
-constexpr std::array k_errc_statuses{
-    ErrcStatus{.condition = std::errc::no_such_file_or_directory,
-               .status = STATUS_OBJECT_NAME_NOT_FOUND},
-    ErrcStatus{.condition = std::errc::permission_denied,
-               .status = STATUS_ACCESS_DENIED},
-    ErrcStatus{.condition = std::errc::operation_not_permitted,
-               .status = STATUS_ACCESS_DENIED},
-    ErrcStatus{.condition = std::errc::is_a_directory,
-               .status = STATUS_FILE_IS_A_DIRECTORY},
-    ErrcStatus{.condition = std::errc::not_a_directory,
-               .status = STATUS_NOT_A_DIRECTORY},
-    ErrcStatus{.condition = std::errc::invalid_argument,
-               .status = STATUS_INVALID_PARAMETER},
-    ErrcStatus{.condition = std::errc::file_exists,
-               .status = STATUS_OBJECT_NAME_COLLISION},
-    ErrcStatus{.condition = std::errc::directory_not_empty,
-               .status = STATUS_DIRECTORY_NOT_EMPTY},
-    ErrcStatus{.condition = std::errc::filename_too_long,
-               .status = STATUS_NAME_TOO_LONG},
-    ErrcStatus{.condition = std::errc::not_enough_memory,
-               .status = STATUS_INSUFFICIENT_RESOURCES},
-    ErrcStatus{.condition = std::errc::no_space_on_device,
-               .status = STATUS_DISK_FULL},
-    ErrcStatus{.condition = std::errc::read_only_file_system,
-               .status = STATUS_MEDIA_WRITE_PROTECTED},
-    ErrcStatus{.condition = std::errc::device_or_resource_busy,
-               .status = STATUS_DEVICE_BUSY},
-    ErrcStatus{.condition = std::errc::too_many_files_open,
-               .status = STATUS_TOO_MANY_OPENED_FILES},
-    ErrcStatus{.condition = std::errc::operation_canceled,
-               .status = STATUS_CANCELLED},
+constexpr auto k_errc_statuses = std::to_array<std::pair<std::errc, NTSTATUS>>({
+    {std::errc::no_such_file_or_directory, STATUS_OBJECT_NAME_NOT_FOUND},
+    {std::errc::permission_denied, STATUS_ACCESS_DENIED},
+    {std::errc::operation_not_permitted, STATUS_ACCESS_DENIED},
+    {std::errc::is_a_directory, STATUS_FILE_IS_A_DIRECTORY},
+    {std::errc::not_a_directory, STATUS_NOT_A_DIRECTORY},
+    {std::errc::invalid_argument, STATUS_INVALID_PARAMETER},
+    {std::errc::file_exists, STATUS_OBJECT_NAME_COLLISION},
+    {std::errc::directory_not_empty, STATUS_DIRECTORY_NOT_EMPTY},
+    {std::errc::filename_too_long, STATUS_NAME_TOO_LONG},
+    {std::errc::not_enough_memory, STATUS_INSUFFICIENT_RESOURCES},
+    {std::errc::no_space_on_device, STATUS_DISK_FULL},
+    {std::errc::read_only_file_system, STATUS_MEDIA_WRITE_PROTECTED},
+    {std::errc::device_or_resource_busy, STATUS_DEVICE_BUSY},
+    {std::errc::too_many_files_open, STATUS_TOO_MANY_OPENED_FILES},
+    {std::errc::operation_canceled, STATUS_CANCELLED},
     // An open that would wait on a cycle of builds.
-    ErrcStatus{.condition = std::errc::resource_deadlock_would_occur,
-               .status = STATUS_POSSIBLE_DEADLOCK},
-    // An open that would block with no dispatcher thread left to park.
-    ErrcStatus{.condition = std::errc::resource_unavailable_try_again,
-               .status = STATUS_INSUFFICIENT_RESOURCES},
-    ErrcStatus{.condition = std::errc::timed_out, .status = STATUS_IO_TIMEOUT},
-    ErrcStatus{.condition = std::errc::io_error,
-               .status = STATUS_IO_DEVICE_ERROR},
-    ErrcStatus{.condition = std::errc::function_not_supported,
-               .status = STATUS_NOT_SUPPORTED},
-    ErrcStatus{.condition = std::errc::not_supported,
-               .status = STATUS_NOT_SUPPORTED},
-    ErrcStatus{.condition = std::errc::operation_not_supported,
-               .status = STATUS_NOT_SUPPORTED},
-};
+    {std::errc::resource_deadlock_would_occur, STATUS_POSSIBLE_DEADLOCK},
+    {std::errc::resource_unavailable_try_again, STATUS_INSUFFICIENT_RESOURCES},
+    {std::errc::timed_out, STATUS_IO_TIMEOUT},
+    {std::errc::io_error, STATUS_IO_DEVICE_ERROR},
+    {std::errc::function_not_supported, STATUS_NOT_SUPPORTED},
+    {std::errc::not_supported, STATUS_NOT_SUPPORTED},
+    {std::errc::operation_not_supported, STATUS_NOT_SUPPORTED},
+});
 
 // Translates a tree error into the NTSTATUS WinFsp expects. The two
 // DirectoryTree implementations report from different categories -
@@ -235,12 +210,25 @@ NTSTATUS to_ntstatus(const std::error_code& error) {
   if (error.category() == std::system_category()) {
     return FspNtStatusFromWin32(static_cast<DWORD>(error.value()));
   }
-  for (const ErrcStatus& entry : k_errc_statuses) {
-    if (error == entry.condition) {
-      return entry.status;
+  for (const auto& [condition, status] : k_errc_statuses) {
+    if (error == condition) {
+      return status;
     }
   }
   return STATUS_IO_DEVICE_ERROR;
+}
+
+// The NTSTATUS @a error surfaces as.
+NTSTATUS to_ntstatus(const std::exception_ptr& error) noexcept {
+  try {
+    std::rethrow_exception(error);
+  } catch (const std::bad_alloc&) {
+    return STATUS_INSUFFICIENT_RESOURCES;
+  } catch (const std::system_error& e) {
+    return to_ntstatus(e.code());
+  } catch (...) {
+    return STATUS_IO_DEVICE_ERROR;
+  }
 }
 
 // An absolute mountpoint with no trailing separator. `mnt\` names the same
@@ -255,39 +243,6 @@ std::filesystem::path normalize_mountpoint(
     result = result.parent_path();
   }
   return result;
-}
-
-// How a change is announced. An addition dominates a modification when the two
-// coalesce: a watcher that never heard of the new name only makes sense of an
-// "added".
-enum class ChangeKind : std::uint8_t { modified, added };
-
-using Changes = std::unordered_map<Path, ChangeKind>;
-
-// What @a diff asks to be announced: a path that came or went as added -
-// which of the two settled when it is announced, by whether it still exists -
-// and a written file as modified. A directory whose entries changed is not
-// announced at all: a watcher on it learns of that from the entry's own
-// event.
-Changes to_changes(const DirectoryTreeDiff& diff) {
-  Changes changes;
-  for (const Path& path : diff.changed_subtrees) {
-    changes.emplace(path, ChangeKind::added);
-  }
-  for (const Path& path : diff.changed_paths) {
-    changes.emplace(path, ChangeKind::modified);
-  }
-  return changes;
-}
-
-// Folds @a from into @a into, keeping the dominant kind for a repeated path.
-void merge_changes(Changes& into, const Changes& from) {
-  for (const auto& [path, kind] : from) {
-    const auto [it, inserted] = into.try_emplace(path, kind);
-    if (!inserted && kind == ChangeKind::added) {
-      it->second = ChangeKind::added;
-    }
-  }
 }
 
 // Readies `mountpoint` for WinFsp, which creates the mount directory itself -
@@ -335,45 +290,22 @@ void create_mountpoint(const std::filesystem::path& mountpoint) {
   }
 }
 
-// Removes whatever is left of the mount directory once the filesystem has
-// stopped. WinFsp normally takes it away with the mount, so this is only here
-// to catch the case where it did not.
-void remove_mountpoint(const std::filesystem::path& mountpoint) noexcept {
-  std::error_code error;
-  std::filesystem::remove(mountpoint, error);
-}
-
-// The single security descriptor every entry in this filesystem reports,
-// built once from SDDL and freed on destruction.
-class SecurityDescriptor {
-  PSECURITY_DESCRIPTOR m_descriptor = nullptr;
-  ULONG m_size = 0;
-
- public:
-  SecurityDescriptor() {
-    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            k_security_descriptor, SDDL_REVISION_1, &m_descriptor, &m_size)) {
-      throw std::system_error(static_cast<int>(GetLastError()),
-                              std::system_category(),
-                              "ConvertStringSecurityDescriptorToSecurityDescri"
-                              "ptorW failed");
-    }
-  }
-
-  ~SecurityDescriptor() {
-    if (m_descriptor != nullptr) {
-      LocalFree(m_descriptor);
-    }
-  }
-
-  SecurityDescriptor(const SecurityDescriptor&) = delete;
-  SecurityDescriptor& operator=(const SecurityDescriptor&) = delete;
-  SecurityDescriptor(SecurityDescriptor&&) = delete;
-  SecurityDescriptor& operator=(SecurityDescriptor&&) = delete;
-
-  [[nodiscard]] PSECURITY_DESCRIPTOR get() const { return m_descriptor; }
-  [[nodiscard]] SIZE_T size() const { return m_size; }
+// The single security descriptor every entry in this filesystem reports.
+struct LocalFreeDeleter {
+  void operator()(void* memory) const { LocalFree(memory); }
 };
+using SecurityDescriptor = std::unique_ptr<void, LocalFreeDeleter>;
+
+SecurityDescriptor make_security_descriptor() {
+  PSECURITY_DESCRIPTOR descriptor = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          k_security_descriptor, SDDL_REVISION_1, &descriptor, nullptr)) {
+    throw std::system_error(
+        static_cast<int>(GetLastError()), std::system_category(),
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
+  }
+  return SecurityDescriptor(descriptor);
+}
 
 }  // namespace
 
@@ -385,17 +317,23 @@ class SecurityDescriptor {
 // threads sound.
 class VirtualFileSystem::Impl {
  public:
-  // Selects the constructor that claims the mountpoint and starts nothing, so
-  // that the one below can delegate to it.
-  struct Unstarted {};
-
-  // Delegates first, so that once the mountpoint is claimed the object counts
-  // as constructed: anything below that throws still runs ~Impl, which tears
-  // down exactly the parts that got started.
+  // Only claims the mountpoint, so that the destructor tears down exactly what
+  // a mount() that throws got started.
+  //
+  // Absolute, because WinFsp holds the mount point for as long as the
+  // filesystem lives, by which time the process's working directory may have
+  // moved on from whatever made a relative path meaningful.
   Impl(const DirectoryTree& tree,
        const std::filesystem::path& mountpoint,
        exec::static_thread_pool::scheduler scheduler)
-      : Impl(tree, mountpoint, scheduler, Unstarted{}) {
+      : m_tree(tree),
+        m_mountpoint(normalize_mountpoint(mountpoint)),
+        m_root(m_mountpoint.wstring()),
+        m_scheduler(scheduler) {
+    create_mountpoint(m_mountpoint);
+  }
+
+  void mount() {
     // WinFsp's DLL lives in its own install directory rather than anywhere the
     // loader searches, so the import library is delay-loaded and this is what
     // resolves it. It has to run before any other WinFsp call, and it is what
@@ -501,22 +439,6 @@ class VirtualFileSystem::Impl {
         [this](const DirectoryTreeDiff& diff) { on_tree_changed(diff); }));
   }
 
-  // Absolute, because WinFsp holds the mount point for as long as the
-  // filesystem lives, by which time the process's working directory may have
-  // moved on from whatever made a relative path meaningful. Fails unless it
-  // can claim the path fresh - see create_mountpoint - so teardown only ever
-  // removes what this object brought into being.
-  Impl(const DirectoryTree& tree,
-       const std::filesystem::path& mountpoint,
-       exec::static_thread_pool::scheduler scheduler,
-       Unstarted)
-      : m_tree(tree),
-        m_mountpoint(normalize_mountpoint(mountpoint)),
-        m_root(m_mountpoint.wstring()),
-        m_scheduler(scheduler) {
-    create_mountpoint(m_mountpoint);
-  }
-
   ~Impl() {
     // Unsubscribe first: a notification landing after the dispatcher stops
     // would call into a torn-down filesystem.
@@ -527,7 +449,7 @@ class VirtualFileSystem::Impl {
     // FspFileSystemNotify against m_filesystem, so it has to be gone before
     // that object is deleted.
     {
-      const std::lock_guard<std::mutex> lock(m_notify_mutex);
+      const std::lock_guard lock(m_mutex);
       m_stopping = true;
     }
     stdexec::sync_wait(m_notifications.join());
@@ -547,10 +469,12 @@ class VirtualFileSystem::Impl {
       FspFileSystemDelete(m_filesystem);
     }
 
-    // Only once WinFsp has had the path: before that nothing here created it,
-    // and whatever is there is not ours to remove.
+    // WinFsp normally takes the directory away with the mount, so this only
+    // catches the case where it did not. Before WinFsp has had the path nothing
+    // here created it, and whatever is there is not ours to remove.
     if (m_mounted) {
-      remove_mountpoint(m_mountpoint);
+      std::error_code ignored;
+      std::filesystem::remove(m_mountpoint, ignored);
     }
   }
 
@@ -560,44 +484,39 @@ class VirtualFileSystem::Impl {
   Impl& operator=(Impl&&) = delete;
 
  private:
+  using Changes = std::unordered_map<Path, bool>;
+  using Listing = std::expected<std::vector<TreeEntry>, std::error_code>;
+
   // What Open hands back to WinFsp and every later operation on that handle
   // hands us - one per handle, see UmFileContextIsUserContext2.
   struct OpenFile {
-    // The dispatcher resolves this native request before asking for status.
-    PathString pending_name;
     Path key;
 
-    // Set once an open to read the file completes, and what its reads - and
-    // the paging reads of a mapping or running program made through it - are
-    // served from, however the file changes after.
-    std::shared_ptr<const OpenedFile> file;
-
-    // WinFsp's directory buffer: filled on the first ReadDirectory for this
-    // handle, then read back from in sorted, resumable order.
-    PVOID directory_buffer = nullptr;
-
-    // Whether this handle is still counted in m_open_counts. Cleared by
-    // whichever of cleanup() and close() gets there first.
-    bool counted = false;
-
-    // Who opened it, which a listing through it is put down to: a listing
-    // comes with no process of its own.
+    // Who opened it, which a listing or a query through it is put down to: they
+    // come with no process of their own.
     OpenContext requester;
 
     // How it was asked to be opened, which the tree's answer is checked
     // against once it comes.
     UINT32 create_options = 0;
 
-    // The listing taken when a directory was opened to be listed, for the
-    // first ReadDirectory to fill its buffer from (see list_ahead()).
-    FileOutcome<std::vector<TreeEntry>> listing;
-  };
+    // Set once an open to read the file completes, and what its reads - and
+    // the paging reads of a mapping or running program made through it - are
+    // served from, however the file changes after.
+    std::shared_ptr<const OpenedFile> file;
 
-  // Who made the request being dispatched, for the tree to tell what it
-  // depends on. Only Create, Open and Rename say.
-  static OpenContext requester() {
-    return OpenContext{.requester_pid = FspFileSystemOperationProcessId()};
-  }
+    // Whether this handle is still counted in m_open_counts. Cleared by
+    // whichever of cleanup() and close() gets there first.
+    bool counted = false;
+
+    // The listing taken when a directory was opened to be listed, for the
+    // first ReadDirectory to fill its buffer from.
+    std::optional<Listing> listing;
+
+    // WinFsp's directory buffer: filled on the first ReadDirectory for this
+    // handle, then read back from in sorted, resumable order.
+    PVOID directory_buffer = nullptr;
+  };
 
   // Bridges an FSP_FILE_SYSTEM_INTERFACE C callback to a member function,
   // recovering the instance from FSP_FILE_SYSTEM::UserContext.
@@ -610,12 +529,8 @@ class VirtualFileSystem::Impl {
       try {
         auto* self = static_cast<Impl*>(filesystem->UserContext);
         return (self->*MemFn)(args...);
-      } catch (const std::bad_alloc&) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-      } catch (const std::system_error& error) {
-        return to_ntstatus(error.code());
       } catch (...) {
-        return STATUS_UNSUCCESSFUL;
+        return to_ntstatus(std::current_exception());
       }
     }
   };
@@ -650,7 +565,6 @@ class VirtualFileSystem::Impl {
         .Cleanup = trampoline<&Impl::cleanup>,
         .Close = trampoline<&Impl::close>,
         .Read = trampoline<&Impl::read>,
-        .GetFileInfo = trampoline<&Impl::get_file_info>,
         .CanDelete = trampoline<&Impl::can_delete>,
         .ReadDirectory = trampoline<&Impl::read_directory>,
     };
@@ -686,22 +600,17 @@ class VirtualFileSystem::Impl {
       *attributes = assumed_attributes(name);
     }
     if (descriptor_size != nullptr) {
-      if (m_security.size() > *descriptor_size) {
-        // Asks WinFsp to come back with a buffer this big.
-        *descriptor_size = m_security.size();
-        return STATUS_BUFFER_OVERFLOW;
+      const SIZE_T size = GetSecurityDescriptorLength(m_security.get());
+      const SIZE_T room = std::exchange(*descriptor_size, size);
+      if (size > room) {
+        return STATUS_BUFFER_OVERFLOW;  // come back with a buffer this big
       }
-      *descriptor_size = m_security.size();
       if (descriptor != nullptr) {
-        std::memcpy(descriptor, m_security.get(), m_security.size());
+        std::memcpy(descriptor, m_security.get(), size);
       }
     }
     return STATUS_SUCCESS;
   }
-
-  // The name the create being dispatched on this thread opens, whole (see
-  // dispatch_open()).
-  static inline thread_local std::wstring t_opening;
 
   // The attributes @a name is taken to have during the create being
   // dispatched, until the tree says (see get_security_by_name()): a directory
@@ -717,7 +626,11 @@ class VirtualFileSystem::Impl {
     if (request == nullptr || request->Kind != FspFsctlTransactCreateKind) {
       return FILE_ATTRIBUTE_READONLY;
     }
-    if (std::wstring_view(name) != t_opening ||
+    // The size of the whole name a create opens, terminator included, which
+    // WinFsp cuts short in place to check the directories on the way to it.
+    const std::size_t size =
+        (std::wstring_view(name).size() + 1) * sizeof(WCHAR);
+    if (size != request->FileName.Size ||
         request->Req.Create.OpenTargetDirectory != 0 ||
         (request->Req.Create.CreateOptions & FILE_DIRECTORY_FILE) != 0) {
       return k_directory;
@@ -746,266 +659,273 @@ class VirtualFileSystem::Impl {
     return STATUS_MEDIA_WRITE_PROTECTED;
   }
 
-  // A handle whose path the tree has yet to be asked about, which
-  // dispatch_open() does next - and whose response it holds until it has an
-  // answer, which is what lets an open wait: the high-level Open callback
-  // cannot pend.
+  // Makes a handle, on a path the tree has yet to be asked about:
+  // dispatch_open() does that next, holding the response until it has an
+  // answer, as this callback cannot.
   NTSTATUS open(PWSTR name,
                 UINT32 create_options,
                 UINT32 /*granted_access*/,
                 PVOID* file_context,
                 FSP_FSCTL_FILE_INFO* file_info) {
-    auto handle = std::make_unique<OpenFile>();
-    handle->pending_name = to_tree_path(name);
-    handle->requester = requester();
-    handle->create_options = create_options;
+    // Who made the request, for the tree to tell what it depends on. Only
+    // Create, Open and Rename say.
+    const OpenContext requester{.requester_pid =
+                                    FspFileSystemOperationProcessId()};
+    const std::optional<Path> key =
+        m_tree.lookup({}, to_tree_path(name), requester);
+    if (!key) {
+      return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
     *file_info = {.FileAttributes = assumed_attributes(name)};
-    *file_context = handle.release();
+    *file_context = new OpenFile{
+        .key = *key, .requester = requester, .create_options = create_options};
     return STATUS_SUCCESS;
   }
 
-  // Opens @a handle as what @a status says it is, if its create options let
-  // it be opened as that.
-  NTSTATUS open_as(OpenFile& handle, const EntryInfo& status) {
-    const bool is_directory = std::holds_alternative<DirectoryInfo>(status);
-    if (is_directory &&
-        (handle.create_options & FILE_NON_DIRECTORY_FILE) != 0) {
-      return STATUS_FILE_IS_A_DIRECTORY;
-    }
-    if (!is_directory && (handle.create_options & FILE_DIRECTORY_FILE) != 0) {
-      return STATUS_NOT_A_DIRECTORY;
-    }
-    if (!is_directory) {
-      remember(handle.key);
-      const std::lock_guard<std::mutex> lock(m_open_mutex);
-      ++m_open_counts[handle.key];
-      handle.counted = true;
-    }
-    return STATUS_SUCCESS;
-  }
+  // The one reply to a request, sent once the last owner of this has gone if
+  // not before. One sent while the request is still being dispatched is left
+  // for the dispatcher, which replies as it asks for its next request.
+  class Response {
+    enum class State : std::uint8_t { dispatching, sent, dispatched };
 
-  // Owns the response storage after the dispatcher returns. If starting or
-  // running the coroutine fails, the outstanding request still gets one reply.
-  struct PendingResponse {
-    Impl* owner;
-    // Only the response itself: nothing replied to later carries anything
-    // after it.
-    RecordBuffer<FSP_FSCTL_TRANSACT_RSP, 0> storage;
-    OpenFile* unopened = nullptr;
-    bool replied = false;
-    explicit PendingResponse(Impl& self, const FSP_FSCTL_TRANSACT_RSP& response)
-        : owner(&self) {
-      std::memcpy(
-          storage.get(), &response,
-          std::min<std::size_t>(response.Size, sizeof(FSP_FSCTL_TRANSACT_RSP)));
-      storage.get()->Size = static_cast<UINT16>(
-          std::min<std::size_t>(response.Size, sizeof(FSP_FSCTL_TRANSACT_RSP)));
+    Impl& m_owner;
+    // Only the response itself: nothing replied to here carries anything after
+    // it.
+    RecordBuffer<FSP_FSCTL_TRANSACT_RSP, 0> m_storage;
+    std::atomic<State> m_state = State::dispatching;
+    bool m_replied = false;
+
+   public:
+    // The handle this replies to the open of, closed if that fails.
+    OpenFile* opening = nullptr;
+
+    Response(Impl& owner, const FSP_FSCTL_TRANSACT_RSP& response)
+        : m_owner(owner) {
+      const auto size =
+          std::min<std::size_t>(response.Size, sizeof(FSP_FSCTL_TRANSACT_RSP));
+      std::memcpy(m_storage.get(), &response, size);
+      m_storage.get()->Size = static_cast<UINT16>(size);
     }
-    // Gives up replying: the dispatcher replies, with what is answered at
-    // once.
-    void detach() noexcept {
-      unopened = nullptr;
-      replied = true;
-    }
+    Response(const Response&) = delete;
+    Response& operator=(const Response&) = delete;
+    Response(Response&&) = delete;
+    Response& operator=(Response&&) = delete;
+    ~Response() { send(STATUS_CANCELLED); }
+
+    FSP_FSCTL_TRANSACT_RSP* operator->() { return m_storage.get(); }
+
+    // Replies with @a status, unless this already has.
     void send(NTSTATUS status) noexcept {
-      auto* response = storage.get();
-      response->IoStatus.Status = status;
-      if (unopened) {
-        if (!NT_SUCCESS(status)) {
-          owner->close(unopened);
-        }
-        unopened = nullptr;
+      if (std::exchange(m_replied, true)) {
+        return;
       }
-      replied = true;
-      FspFileSystemSendResponse(owner->m_filesystem, response);
+      if (opening != nullptr && !NT_SUCCESS(status)) {
+        m_owner.close(opening);
+      }
+      m_storage.get()->IoStatus.Status = status;
+      if (m_state.exchange(State::sent) == State::dispatched) {
+        FspFileSystemSendResponse(m_owner.m_filesystem, m_storage.get());
+      }
     }
-    ~PendingResponse() {
-      if (!replied) {
-        send(STATUS_CANCELLED);
+
+    // Ends the dispatch of the request, returning what the dispatcher should:
+    // the status sent, having filled in @a response, or STATUS_PENDING if it is
+    // to be sent later.
+    NTSTATUS end_dispatch(FSP_FSCTL_TRANSACT_RSP& response) noexcept {
+      if (m_state.exchange(State::dispatched) != State::sent) {
+        return STATUS_PENDING;
       }
+      std::memcpy(&response, m_storage.get(), m_storage.get()->Size);
+      return response.IoStatus.Status;
     }
   };
+  using ResponsePtr = std::shared_ptr<Response>;
 
-  // Finishes a create once WinFsp has checked access and made the handle:
-  // asks the tree what is there and, for a file opened to be read, opens it;
-  // for a directory opened to be listed, lists it. Answered at once whenever
-  // the tree answers at once, and otherwise later, holding no dispatcher
-  // thread meanwhile.
+  // Calls @a answer with the value @a sender completes with, or sends
+  // @a response the error: at once, on this thread, if it completes as it
+  // starts, and otherwise from a file I/O thread, holding none while it waits.
+  // Whatever stops @a answer being called leaves @a response to its other
+  // owners.
+  template <std::move_constructible T,
+            std::invocable<std::expected<T, std::error_code>> Answer>
+  void answer_with(ResponsePtr response, FileSender<T> sender, Answer answer) {
+    SenderUtil::start_eagerly(
+        std::move(sender), m_request_stop.get_token(),
+        m_file_io.get_scheduler(), m_requests.get_token(),
+        [response = std::move(response), answer = std::move(answer)](
+            FileOutcome<T> outcome, bool /*at_once*/) mutable noexcept {
+          if (!outcome) {
+            return;  // Response's destructor replies that it was cancelled
+          }
+          try {
+            answer(*std::move(outcome));
+          } catch (...) {
+            response->send(to_ntstatus(std::current_exception()));
+          }
+        });
+  }
+
+  // Sends @a response the status @a task returns, run on a file I/O thread.
+  void reply_from_task(const ResponsePtr& response, exec::task<NTSTATUS> task) {
+    stdexec::spawn(
+        stdexec::starts_on(m_file_io.get_scheduler(), std::move(task)) |
+            stdexec::then([response](NTSTATUS status) noexcept {
+              response->send(status);
+            }) |
+            stdexec::upon_error([response](std::exception_ptr error) noexcept {
+              response->send(to_ntstatus(error));
+            }),
+        m_requests.get_token());
+  }
+
+  // Dispatches a request by calling @a start with what replies to it, which it
+  // may do at once or later, holding no dispatcher thread meanwhile.
+  template <std::invocable<const ResponsePtr&> Start>
+  NTSTATUS dispatch(FSP_FSCTL_TRANSACT_RSP& response, Start start) {
+    const auto reply = std::make_shared<Response>(*this, response);
+    try {
+      start(reply);
+    } catch (...) {
+      reply->send(to_ntstatus(std::current_exception()));
+    }
+    return reply->end_dispatch(response);
+  }
+
+  // Finishes a create once WinFsp has checked access and made the handle: asks
+  // the tree what is there, then opens a file to be read or lists a directory
+  // to be listed.
   static NTSTATUS dispatch_open(FSP_FILE_SYSTEM* fs,
                                 FSP_FSCTL_TRANSACT_REQ* request,
                                 FSP_FSCTL_TRANSACT_RSP* response) noexcept {
-    auto* self = static_cast<Impl*>(fs->UserContext);
-    // Where a create carries the name it opens, which is cut short in place
-    // while WinFsp checks the directories on the way to it.
-    try {
-      t_opening.assign(reinterpret_cast<const WCHAR*>(request->Buffer));
-    } catch (...) {
-      return STATUS_INSUFFICIENT_RESOURCES;
-    }
     const NTSTATUS status = FspFileSystemOpCreate(fs, request, response);
     if (status != STATUS_SUCCESS) {
       return status;
     }
+    auto* self = static_cast<Impl*>(fs->UserContext);
     auto* handle =
         reinterpret_cast<OpenFile*>(response->Rsp.Create.Opened.UserContext2);
-    // Capture the actual caller before leaving WinFsp's thread-local context.
-    const auto caller = FspFileSystemOperationProcessId();
-    std::shared_ptr<PendingResponse> pending;
-    NTSTATUS result = STATUS_PENDING;
     try {
-      const std::optional<Path> key = self->m_tree.lookup(
-          {}, std::exchange(handle->pending_name, {}), handle->requester);
-      if (!key) {
-        self->close(handle);
-        return STATUS_OBJECT_NAME_NOT_FOUND;
-      }
-      handle->key = *key;
-      pending = std::make_shared<PendingResponse>(*self, *response);
-      pending->unopened = handle;
-      // A stat is an open for attributes alone, which reaches the tree no
-      // further than this, so a build depends on what it finds here.
-      StatusSender looked = self->m_tree.status(handle->key, handle->requester);
-      SenderUtil::start_eagerly(
-          std::move(looked), self->m_request_stop.get_token(),
-          self->m_file_io.get_scheduler(), self->m_requests.get_token(),
-          [self, pending, handle, caller, &result](
-              FileOutcome<EntryInfo> outcome, bool at_once) noexcept {
-            const NTSTATUS settled =
-                self->settle(pending, handle, outcome, caller);
-            if (at_once) {
-              result = settled;  // replied to below
-            } else if (settled != STATUS_PENDING) {
-              pending->send(settled);
-            }
-          });
-    } catch (...) {
-      if (!pending) {
-        self->close(handle);
-        return STATUS_INSUFFICIENT_RESOURCES;
-      }
-    }
-    if (result == STATUS_PENDING) {
-      // Whatever holds the pending response replies; if nothing does, its
-      // destructor sends cancellation.
-      return STATUS_PENDING;
-    }
-    response->Rsp.Create.Opened.FileInfo =
-        pending->storage.get()->Rsp.Create.Opened.FileInfo;
-    pending->detach();
-    if (!NT_SUCCESS(result)) {
+      return self->dispatch(*response, [&](const ResponsePtr& reply) {
+        reply->opening = handle;
+        // A stat is an open for attributes alone, which reaches the tree no
+        // further than this, so a build depends on what it finds here.
+        self->answer_with(
+            reply, self->m_tree.status(handle->key, handle->requester),
+            [self, reply,
+             handle](const std::expected<EntryInfo, std::error_code>& found) {
+              if (found) {
+                self->open_as(reply, *handle, *found);
+              } else {
+                reply->send(to_ntstatus(found.error()));
+              }
+            });
+      });
+    } catch (...) {  // before anything owned the handle
       self->close(handle);
-    }
-    return result;
-  }
-
-  // Settles the open of @a handle, whose reply @a pending holds, given what
-  // the tree said is at its path: returns how it ends, or STATUS_PENDING
-  // having handed @a pending to whatever finishes it.
-  NTSTATUS settle(const std::shared_ptr<PendingResponse>& pending,
-                  OpenFile* handle,
-                  const FileOutcome<EntryInfo>& outcome,
-                  std::uint32_t caller) noexcept {
-    try {
-      if (!outcome) {
-        return STATUS_CANCELLED;
-      }
-      if (!*outcome) {
-        return to_ntstatus(outcome->error());
-      }
-      const EntryInfo& status = **outcome;
-      if (const NTSTATUS opened = open_as(*handle, status);
-          !NT_SUCCESS(opened)) {
-        return opened;
-      }
-      FSP_FSCTL_TRANSACT_RSP& response = *pending->storage.get();
-      response.Rsp.Create.Opened.FileInfo = make_file_info(status);
-      if (!reads(response)) {
-        return STATUS_SUCCESS;
-      }
-      if (std::holds_alternative<DirectoryInfo>(status)) {
-        return list_ahead(pending, handle);
-      }
-      stdexec::spawn(
-          stdexec::starts_on(m_file_io.get_scheduler(),
-                             read_open(pending, handle, caller)) |
-              stdexec::upon_error([](std::exception_ptr) noexcept {}),
-          m_requests.get_token());
-      return STATUS_PENDING;
-    } catch (const std::system_error& e) {
-      return to_ntstatus(e.code());
-    } catch (...) {
       return STATUS_INSUFFICIENT_RESOURCES;
     }
   }
 
-  // Whether the create @a response answers opens its file to be read - or run,
-  // which reads it too - or, for a directory, to be listed, as
-  // FILE_LIST_DIRECTORY is FILE_READ_DATA.
-  static bool reads(const FSP_FSCTL_TRANSACT_RSP& response) {
-    return (response.Rsp.Create.Opened.GrantedAccess &
-            (FILE_READ_DATA | FILE_EXECUTE)) != 0;
-  }
-
-  // Takes the listing of a directory opened to be listed, for its first
-  // ReadDirectory, as settle() does: here rather than there, as WinFsp holds
-  // a directory while a ReadDirectory of it is pending, so every other open
-  // of it would wait too - one by whatever the listing waits for included.
-  // An open waiting here holds nothing.
-  NTSTATUS list_ahead(const std::shared_ptr<PendingResponse>& pending,
-                      OpenFile* handle) {
-    NTSTATUS result = STATUS_PENDING;
-    SenderUtil::start_eagerly(
-        m_tree.ls(handle->key, handle->requester), m_request_stop.get_token(),
-        m_file_io.get_scheduler(), m_requests.get_token(),
-        [pending, handle, &result](FileOutcome<std::vector<TreeEntry>> listing,
-                                   bool at_once) noexcept {
-          // An error is what the listing comes to, not the open.
-          const NTSTATUS settled = listing ? STATUS_SUCCESS : STATUS_CANCELLED;
-          handle->listing = std::move(listing);
-          if (at_once) {
-            result = settled;
-          } else {
-            pending->send(settled);
-          }
-        });
-    return result;
-  }
-
-  // Opens the file of @a handle to be read, once the tree has, and replies.
-  exec::task<void> read_open(std::shared_ptr<PendingResponse> pending,
-                             OpenFile* handle,
-                             std::uint32_t caller) {
-    // Owned by the pending response until it replies, which is below.
-    const Path path = handle->key;
-    TraceAsyncScope trace;
-    if (g_tracer) {
-      trace.open(m_reader_lanes, calling_process(caller), path);
+  // Opens @a handle as what @a status says it is, if its create options let
+  // it be opened as that.
+  void open_as(const ResponsePtr& response,
+               OpenFile& handle,
+               const EntryInfo& status) {
+    const bool is_directory = std::holds_alternative<DirectoryInfo>(status);
+    if (is_directory &&
+        (handle.create_options & FILE_NON_DIRECTORY_FILE) != 0) {
+      response->send(STATUS_FILE_IS_A_DIRECTORY);
+      return;
     }
+    if (!is_directory && (handle.create_options & FILE_DIRECTORY_FILE) != 0) {
+      response->send(STATUS_NOT_A_DIRECTORY);
+      return;
+    }
+    if (!is_directory) {
+      const std::lock_guard lock(m_mutex);
+      ++m_open_counts[handle.key];
+      handle.counted = true;
+    }
+
+    auto& opened = (*response)->Rsp.Create.Opened;
+    opened.FileInfo = make_file_info(status);
+    // To be read - or run, which reads it too - or, for a directory, to be
+    // listed, as FILE_LIST_DIRECTORY is FILE_READ_DATA.
+    if ((opened.GrantedAccess & (FILE_READ_DATA | FILE_EXECUTE)) == 0) {
+      response->send(STATUS_SUCCESS);
+    } else if (!is_directory) {
+      reply_from_task(response, read_open(response, handle));
+    } else {
+      // Listed here rather than by its first ReadDirectory, as WinFsp holds a
+      // directory while one of those is pending, so every other open of it
+      // would wait too - one by whatever the listing waits for included. An
+      // open waiting here holds nothing.
+      answer_with(response, m_tree.ls(handle.key, handle.requester),
+                  [response, &handle](Listing listing) {
+                    // An error is what the listing comes to, not the open.
+                    handle.listing = std::move(listing);
+                    response->send(STATUS_SUCCESS);
+                  });
+    }
+  }
+
+  // Opens the file of @a handle to be read, once the tree has. @a response owns
+  // the handle until it is sent, which is after this.
+  exec::task<NTSTATUS> read_open(ResponsePtr response, OpenFile& handle) {
+    TraceAsyncScope trace;
+    OpenContext context = handle.requester;
+    if (g_tracer) {
+      trace.open(m_reader_lanes, calling_process(context.requester_pid),
+                 handle.key);
+      context.trace_lane = trace.lane();
+    }
+    std::expected<std::shared_ptr<const OpenedFile>, std::error_code> file =
+        co_await stdexec::write_env(
+            m_tree.open(handle.key, context),
+            stdexec::prop{stdexec::get_stop_token, m_request_stop.get_token()});
+    if (!file) {
+      co_return to_ntstatus(file.error());
+    }
+    const std::expected<FileInfo, std::error_code> attrs = (*file)->stat();
+    if (!attrs) {
+      co_return to_ntstatus(attrs.error());
+    }
+    (*response)->Rsp.Create.Opened.FileInfo = make_file_info(*attrs);
+    handle.file = *std::move(file);
+    co_return STATUS_SUCCESS;
+  }
+
+  // Answers a query for a handle's attributes: those of the file it opened, so
+  // that replacing its path cannot redirect it, and otherwise of what the tree
+  // says is at its path for whoever opened it. FileInfoTimeout is 0, so Windows
+  // asks again each time.
+  static NTSTATUS dispatch_query_information(
+      FSP_FILE_SYSTEM* fs,
+      FSP_FSCTL_TRANSACT_REQ* request,
+      FSP_FSCTL_TRANSACT_RSP* response) noexcept {
+    auto* self = static_cast<Impl*>(fs->UserContext);
+    // A handle's context, as UmFileContextIsUserContext2 has it.
+    const auto& handle = *reinterpret_cast<const OpenFile*>(
+        request->Req.QueryInformation.UserContext2);
     try {
-      const stdexec::prop stop{stdexec::get_stop_token,
-                               m_request_stop.get_token()};
-      std::expected<std::shared_ptr<const OpenedFile>, std::error_code> result =
-          co_await stdexec::write_env(
-              m_tree.open(path, OpenContext{.requester_pid = caller,
-                                            .trace_lane = trace.lane()}),
-              stop);
-      if (!result) {
-        pending->send(to_ntstatus(result.error()));
-        co_return;
-      }
-      const std::expected<FileInfo, std::error_code> attrs = (*result)->stat();
-      if (!attrs) {
-        pending->send(to_ntstatus(attrs.error()));
-        co_return;
-      }
-      pending->storage.get()->Rsp.Create.Opened.FileInfo =
-          make_file_info(*attrs);
-      handle->file = std::move(*result);
-      pending->send(STATUS_SUCCESS);
-    } catch (const std::system_error& e) {
-      pending->send(to_ntstatus(e.code()));
+      return self->dispatch(*response, [&](const ResponsePtr& reply) {
+        const auto answer =
+            [reply](const std::expected<EntryInfo, std::error_code>& found) {
+              if (found) {
+                (*reply)->Rsp.QueryInformation.FileInfo =
+                    make_file_info(*found);
+              }
+              reply->send(found ? STATUS_SUCCESS : to_ntstatus(found.error()));
+            };
+        if (handle.file) {
+          answer(handle.file->stat());
+        } else {
+          self->answer_with(
+              reply, self->m_tree.status(handle.key, handle.requester), answer);
+        }
+      });
     } catch (...) {
-      pending->send(STATUS_IO_DEVICE_ERROR);
+      return STATUS_INSUFFICIENT_RESOURCES;
     }
   }
 
@@ -1033,25 +953,19 @@ class VirtualFileSystem::Impl {
     return STATUS_MEDIA_WRITE_PROTECTED;
   }
 
-  // Drops @a handle from m_open_counts, once, and lets out any notification
-  // held back for its file if it was the last handle on it.
+  // Drops @a handle from m_open_counts, once, and announces any change held
+  // back for its file if it was the last handle on it.
   void uncount(OpenFile& handle) {
-    bool last = false;
-    {
-      const std::lock_guard<std::mutex> lock(m_open_mutex);
-      if (!std::exchange(handle.counted, false)) {
-        return;
-      }
-      const auto it = m_open_counts.find(handle.key);
-      if (it != m_open_counts.end() && --it->second <= 0) {
-        m_open_counts.erase(it);
-        last = true;
-      }
+    const std::lock_guard lock(m_mutex);
+    if (!std::exchange(handle.counted, false)) {
+      return;
     }
-    // Outside m_open_mutex: this runs on a dispatcher thread, and the notifier
-    // takes these two locks the other way round.
-    if (last) {
-      release_deferred(handle.key);
+    const auto it = m_open_counts.find(handle.key);
+    if (--it->second == 0) {
+      m_open_counts.erase(it);
+      if (m_pending.contains(handle.key)) {
+        start_notifying();
+      }
     }
   }
 
@@ -1060,138 +974,39 @@ class VirtualFileSystem::Impl {
                 UINT64 offset,
                 ULONG length,
                 PULONG bytes_transferred) {
-    auto* response = FspFileSystemGetOperationContext()->Response;
-    const auto* handle = static_cast<const OpenFile*>(file_context);
-    if (length == 0 && handle->file) {
-      const std::expected<FileInfo, std::error_code> attrs =
-          handle->file->stat();
-      if (!attrs) {
-        return to_ntstatus(attrs.error());
-      }
-      *bytes_transferred = 0;
-      return offset >= attrs->size ? STATUS_END_OF_FILE : STATUS_SUCCESS;
+    // Only a handle opened to be read has a file.
+    const auto& file = static_cast<const OpenFile*>(file_context)->file;
+    if (!file) {
+      return STATUS_ACCESS_DENIED;
     }
-    auto pending = std::make_shared<PendingResponse>(*this, *response);
-    try {
-      stdexec::spawn(
-          stdexec::starts_on(m_file_io.get_scheduler(),
-                             finish_read(pending, handle->file, handle->key,
-                                         buffer, offset, length)) |
-              stdexec::upon_error([](std::exception_ptr) noexcept {}),
-          m_requests.get_token());
-    } catch (...) {
-    }  // PendingResponse supplies a failure reply.
-    return STATUS_PENDING;
-  }
-  exec::task<void> finish_read(std::shared_ptr<PendingResponse> pending,
-                               std::shared_ptr<const OpenedFile> file,
-                               Path path,
-                               PVOID buffer,
-                               UINT64 offset,
-                               ULONG length) {
-    try {
-      std::expected<std::string, std::error_code> bytes =
-          co_await stdexec::write_env(
-              file ? file->read(static_cast<Offset>(offset), length)
-                   : DirectoryTreeUtil::read_range(m_tree, std::move(path),
-                                                   static_cast<Offset>(offset),
-                                                   length),
-              stdexec::prop{stdexec::get_stop_token,
-                            m_request_stop.get_token()});
-      if (!bytes) {
-        pending->send(to_ntstatus(bytes.error()));
-        co_return;
-      }
-      if (bytes->empty()) {
-        pending->send(STATUS_END_OF_FILE);
-        co_return;
-      }
-      const auto count =
-          static_cast<ULONG>(std::min<std::size_t>(length, bytes->size()));
-      std::memcpy(buffer, bytes->data(), count);
-      pending->storage.get()->IoStatus.Information = count;
-      pending->send(STATUS_SUCCESS);
-    } catch (...) {
-      pending->send(STATUS_IO_DEVICE_ERROR);
-    }
+    auto& response = *FspFileSystemGetOperationContext()->Response;
+    const NTSTATUS status = dispatch(response, [&](const ResponsePtr& reply) {
+      reply_from_task(reply, read_file(reply, file, buffer, offset, length));
+    });
+    // WinFsp fills this in from here if the read is already over.
+    *bytes_transferred = static_cast<ULONG>(response.IoStatus.Information);
+    return status;
   }
 
-  // Query the opened file so replacement of its path cannot redirect stat.
-  // FileInfoTimeout is 0, so Windows asks again for current attributes. A
-  // query for a handle of no opened file comes through
-  // dispatch_query_information() instead, but for one WinFsp makes itself.
-  NTSTATUS get_file_info(PVOID file_context, FSP_FSCTL_FILE_INFO* file_info) {
-    const auto* handle = static_cast<const OpenFile*>(file_context);
-    if (handle->file) {
-      const std::expected<FileInfo, std::error_code> attrs =
-          handle->file->stat();
-      if (!attrs) {
-        return to_ntstatus(attrs.error());
-      }
-      *file_info = make_file_info(*attrs);
-      return STATUS_SUCCESS;
+  exec::task<NTSTATUS> read_file(ResponsePtr response,
+                                 std::shared_ptr<const OpenedFile> file,
+                                 PVOID buffer,
+                                 UINT64 offset,
+                                 ULONG length) {
+    const std::expected<std::string, std::error_code> bytes =
+        co_await stdexec::write_env(
+            file->read(static_cast<Offset>(offset), length),
+            stdexec::prop{stdexec::get_stop_token, m_request_stop.get_token()});
+    if (!bytes) {
+      co_return to_ntstatus(bytes.error());
     }
-    // Nobody's look, so answered at once.
-    const std::expected<EntryInfo, std::error_code> status =
-        DirectoryTreeUtil::status(m_tree, handle->key);
-    if (!status.has_value()) {
-      return to_ntstatus(status.error());
+    if (bytes->empty() && length != 0) {
+      co_return STATUS_END_OF_FILE;
     }
-    *file_info = make_file_info(*status);
-    return STATUS_SUCCESS;
-  }
-
-  // Answers a query for a handle's attributes: as get_file_info() does for
-  // an opened file, and otherwise with what the tree says is at its path for
-  // whoever opened it - at once if it says at once, and otherwise later,
-  // holding no dispatcher thread meanwhile.
-  static NTSTATUS dispatch_query_information(
-      FSP_FILE_SYSTEM* fs,
-      FSP_FSCTL_TRANSACT_REQ* request,
-      FSP_FSCTL_TRANSACT_RSP* response) noexcept {
-    auto* self = static_cast<Impl*>(fs->UserContext);
-    // A handle's context, as UmFileContextIsUserContext2 has it.
-    const auto* handle = reinterpret_cast<const OpenFile*>(
-        request->Req.QueryInformation.UserContext2);
-    if (handle == nullptr || handle->file) {
-      return FspFileSystemOpQueryInformation(fs, request, response);
-    }
-    std::shared_ptr<PendingResponse> pending;
-    NTSTATUS result = STATUS_PENDING;
-    try {
-      pending = std::make_shared<PendingResponse>(*self, *response);
-      SenderUtil::start_eagerly(
-          self->m_tree.status(handle->key, handle->requester),
-          self->m_request_stop.get_token(), self->m_file_io.get_scheduler(),
-          self->m_requests.get_token(),
-          [pending, &result](FileOutcome<EntryInfo> outcome,
-                             bool at_once) noexcept {
-            NTSTATUS settled = STATUS_CANCELLED;
-            if (outcome && *outcome) {
-              pending->storage.get()->Rsp.QueryInformation.FileInfo =
-                  make_file_info(**outcome);
-              settled = STATUS_SUCCESS;
-            } else if (outcome) {
-              settled = to_ntstatus(outcome->error());
-            }
-            if (at_once) {
-              result = settled;
-            } else {
-              pending->send(settled);
-            }
-          });
-    } catch (...) {
-      if (!pending) {
-        return STATUS_INSUFFICIENT_RESOURCES;
-      }
-    }
-    if (result == STATUS_PENDING) {
-      return STATUS_PENDING;
-    }
-    response->Rsp.QueryInformation.FileInfo =
-        pending->storage.get()->Rsp.QueryInformation.FileInfo;
-    pending->detach();
-    return result;
+    const std::size_t count = std::min<std::size_t>(length, bytes->size());
+    std::memcpy(buffer, bytes->data(), count);
+    (*response)->IoStatus.Information = static_cast<UINT32>(count);
+    co_return STATUS_SUCCESS;
   }
 
   // Lists a directory through WinFsp's directory buffer, which is what makes
@@ -1205,87 +1020,60 @@ class VirtualFileSystem::Impl {
                           PVOID buffer,
                           ULONG length,
                           PULONG bytes_transferred) {
-    auto* handle = static_cast<OpenFile*>(file_context);
-    // The buffer is filled from the listing taken as the directory was
-    // opened, then from a fresh one each time the listing starts over.
-    if (marker != nullptr && handle->directory_buffer != nullptr) {
-      return read_listing(handle, nullptr, marker, buffer, length,
-                          bytes_transferred);
-    }
-    if (FileOutcome<std::vector<TreeEntry>> listing =
-            std::exchange(handle->listing, std::nullopt)) {
-      return read_listing(handle, &*listing, marker, buffer, length,
-                          bytes_transferred);
-    }
-    // Starting over, the listing is taken on nobody's behalf, which never
-    // waits: a ReadDirectory pending would hold the directory, and anything
-    // the listing waited on that opened it would wait on the listing. Whoever
-    // opened it waited, if there was anything to wait for, in list_ahead(),
-    // and depends on its entries since.
-    const std::expected<std::vector<TreeEntry>, std::error_code> listing =
-        DirectoryTreeUtil::ls(m_tree, handle->key);
-    return read_listing(handle, &listing, marker, buffer, length,
-                        bytes_transferred);
-  }
-
-  // Reads the listing of @a handle into @a buffer from @a marker on, filling
-  // the handle's directory buffer from @a listing first, if given.
-  NTSTATUS read_listing(
-      OpenFile* handle,
-      const std::expected<std::vector<TreeEntry>, std::error_code>* listing,
-      PWSTR marker,
-      PVOID buffer,
-      ULONG length,
-      PULONG bytes_transferred) {
+    auto& handle = *static_cast<OpenFile*>(file_context);
     NTSTATUS result = STATUS_SUCCESS;
-    if (listing != nullptr &&
-        FspFileSystemAcquireDirectoryBuffer(&handle->directory_buffer,
+    // Only when the listing starts, or starts over.
+    if (FspFileSystemAcquireDirectoryBuffer(&handle.directory_buffer,
                                             marker == nullptr, &result)) {
-      fill_directory_buffer(handle, *listing, &result);
-      FspFileSystemReleaseDirectoryBuffer(&handle->directory_buffer);
+      const ScopeGuard release([&] {
+        FspFileSystemReleaseDirectoryBuffer(&handle.directory_buffer);
+      });
+      result = fill_directory_buffer(handle);
     }
-    if (!NT_SUCCESS(result)) {
-      return result;
+    if (NT_SUCCESS(result)) {
+      FspFileSystemReadDirectoryBuffer(&handle.directory_buffer, marker, buffer,
+                                       length, bytes_transferred);
     }
-
-    FspFileSystemReadDirectoryBuffer(&handle->directory_buffer, marker, buffer,
-                                     length, bytes_transferred);
-    return STATUS_SUCCESS;
+    return result;
   }
 
-  void fill_directory_buffer(
-      OpenFile* handle,
-      const std::expected<std::vector<TreeEntry>, std::error_code>& entries,
-      PNTSTATUS result) {
-    if (!entries.has_value()) {
-      *result = to_ntstatus(entries.error());
-      return;
+  // Fills the directory buffer of @a handle from the listing taken as it was
+  // opened or, starting over, from a fresh one. That is taken on nobody's
+  // behalf, which never waits: a ReadDirectory pending would hold the
+  // directory, and anything the listing waited on that opened it would wait on
+  // the listing. Whoever opened it waited, if there was anything to wait for,
+  // in open_as(), and depends on its entries since.
+  NTSTATUS fill_directory_buffer(OpenFile& handle) {
+    std::optional<Listing> listing =
+        std::exchange(handle.listing, std::nullopt);
+    if (!listing) {
+      listing = DirectoryTreeUtil::ls(m_tree, handle.key);
+    }
+    if (!*listing) {
+      return to_ntstatus(listing->error());
     }
 
+    NTSTATUS result = STATUS_SUCCESS;
     // Windows expects the dot entries from every directory but the volume
     // root, where there is no parent to name. Nobody's looks, so at once.
-    if (!handle->key.empty()) {
-      const std::expected<EntryInfo, std::error_code> self =
-          DirectoryTreeUtil::status(m_tree, handle->key);
-      const std::expected<EntryInfo, std::error_code> parent =
-          DirectoryTreeUtil::status(m_tree, handle->key.parent());
-      if (self.has_value() && !add_dir_entry(handle, L".", *self, result)) {
-        return;
-      }
-      if (parent.has_value() &&
-          !add_dir_entry(handle, L"..", *parent, result)) {
-        return;
+    if (!handle.key.empty()) {
+      const auto self = DirectoryTreeUtil::status(m_tree, handle.key);
+      const auto parent =
+          DirectoryTreeUtil::status(m_tree, handle.key.parent());
+      if ((self && !add_dir_entry(handle, L".", *self, &result)) ||
+          (parent && !add_dir_entry(handle, L"..", *parent, &result))) {
+        return result;
       }
     }
-
-    for (const TreeEntry& entry : *entries) {
-      if (!add_dir_entry(handle, entry.path.filename(), entry.info, result)) {
-        return;
+    for (const TreeEntry& entry : **listing) {
+      if (!add_dir_entry(handle, entry.path.filename(), entry.info, &result)) {
+        break;
       }
     }
+    return result;
   }
 
-  static bool add_dir_entry(OpenFile* handle,
+  static bool add_dir_entry(OpenFile& handle,
                             PathName name,
                             const EntryInfo& status,
                             PNTSTATUS result) {
@@ -1303,42 +1091,32 @@ class VirtualFileSystem::Impl {
     entry->FileInfo = make_file_info(status);
     std::memcpy(entry->FileNameBuf, name.data(), name.size() * sizeof(WCHAR));
 
-    return FspFileSystemFillDirectoryBuffer(&handle->directory_buffer, entry,
+    return FspFileSystemFillDirectoryBuffer(&handle.directory_buffer, entry,
                                             result);
   }
 
-  // Records a file something has opened through us, which bounds what an
-  // "everything changed" notification has to announce. It only grows while the
-  // mount lives (minus what notify() finds deleted).
-  void remember(const Path& path) {
-    const std::lock_guard<std::mutex> lock(m_known_mutex);
-    m_known.insert(path);
-  }
-
-  // Queues a tree change for the notifier thread.
+  // Queues a tree change for the notifier, starting a pass if none is under
+  // way.
   //
-  // Runs on whichever thread the tree notifies from, so it does no I/O. The
-  // first read of a lazily-built output runs the build synchronously inside
-  // read(), and the tree change that build produces is delivered right there
-  // on a WinFsp dispatcher thread; announcing it from that stack would have
-  // the filesystem call into WinFsp in the middle of servicing a WinFsp
-  // request. Handing it to the notifier defers it until read() has returned.
+  // Runs on whichever thread the tree notifies from, which may be in the middle
+  // of servicing a WinFsp request, so it does not call into WinFsp itself.
   void on_tree_changed(const DirectoryTreeDiff& diff) {
-    const std::lock_guard<std::mutex> lock(m_notify_mutex);
-    if (m_stopping) {
-      return;
+    // Nothing is cached for diff.everything_dirty to make out of date, and it
+    // names no path to announce. Nor is a directory whose entries changed
+    // announced: a watcher on it learns of that from the entry's own event.
+    const std::lock_guard lock(m_mutex);
+    for (const Path& path : diff.changed_subtrees) {
+      m_pending[path] = true;
     }
-    if (diff.everything_dirty) {
-      m_everything_dirty = true;
-    } else {
-      merge_changes(m_pending, to_changes(diff));
+    for (const Path& path : diff.changed_paths) {
+      m_pending.try_emplace(path, false);
     }
     start_notifying();
   }
 
   // Starts a pass announcing the queued changes, unless one is under way or we
   // are stopping. A pass that cannot be started is retried by the next change.
-  // @pre m_notify_mutex is held.
+  // @pre m_mutex is held.
   void start_notifying() noexcept {
     if (m_notifying || m_stopping) {
       return;
@@ -1353,121 +1131,58 @@ class VirtualFileSystem::Impl {
     }
   }
 
-  // One pass of the notifier: announces each affected path in turn until
-  // nothing is queued, then stands down.
+  // Takes the queued changes that can be announced now. Windows silently drops
+  // a notification naming a file that has a handle open on it -
+  // FspFileSystemNotify still reports success - so a change to one stays queued
+  // until uncount() finds its last reader gone. That is exactly the shape of a
+  // first build: the read that triggers it is still holding the file when the
+  // build reports back.
+  // @pre m_mutex is held.
+  Changes take_announceable() {
+    Changes batch;
+    for (auto it = m_pending.begin(); it != m_pending.end();) {
+      const auto change = it++;
+      if (!m_open_counts.contains(change->first)) {
+        batch.insert(m_pending.extract(change));
+      }
+    }
+    return batch;
+  }
+
+  // One pass of the notifier: announces what it can until nothing is left that
+  // it can, then stands down.
   void notify_pending() noexcept {
     MB_TRACE_SCOPE("vfs", "notify");
-    std::unique_lock<std::mutex> lock(m_notify_mutex);
-    // Best-effort: a change dropped for want of memory goes unannounced, as
-    // one a watcher's own buffer overflows on does.
-    try {
-      while (!m_stopping && (m_everything_dirty || !m_pending.empty())) {
-        Changes batch;
-        if (m_everything_dirty) {
-          // The tree lost track of what changed, so everything handed out
-          // could be stale. Announce the paths we know were opened rather than
-          // walking the mount: enumerating our own volume would re-enter the
-          // operations above from here.
-          m_everything_dirty = false;
-          m_pending.clear();
-          const std::lock_guard<std::mutex> known_lock(m_known_mutex);
-          for (const Path& path : m_known) {
-            batch.emplace(path, ChangeKind::modified);
-          }
-        } else {
-          batch = std::exchange(m_pending, {});
-        }
-
-        // Unlocked for the announcements themselves, so a change arriving
-        // mid-batch simply queues up for the next round.
-        lock.unlock();
-        send_notifications(std::move(batch));
-        lock.lock();
+    std::unique_lock lock(m_mutex);
+    while (!m_stopping) {
+      const Changes batch = take_announceable();
+      if (batch.empty()) {
+        break;
       }
-    } catch (...) {  // NOLINT(bugprone-empty-catch)
-      if (!lock.owns_lock()) {
-        lock.lock();
-      }
+      // Unlocked meanwhile, so a change arriving simply queues up.
+      lock.unlock();
+      send_notifications(batch);
+      lock.lock();
     }
     m_notifying = false;
   }
 
-  void send_notifications(Changes batch) {
-    // Windows silently drops a change notification naming a file that has a
-    // handle open on it - FspFileSystemNotify still reports success - so
-    // anything open is set aside here for cleanup() to announce once the reader
-    // has let go. That is exactly the shape of a first build: the read that
-    // triggers it is still holding the file when the build reports back.
-    Changes deferred;
-    for (auto it = batch.begin(); it != batch.end();) {
-      if (is_open(it->first)) {
-        const auto open = it++;
-        deferred.insert(batch.extract(open));
-      } else {
-        ++it;
-      }
-    }
-    park(deferred);
-
-    if (batch.empty()) {
-      return;
-    }
+  // Best effort: a change dropped for want of memory goes unannounced, as one a
+  // watcher's own buffer overflows on does.
+  void send_notifications(const Changes& batch) noexcept {
     for (int attempt = 0; attempt < k_notify_attempts; ++attempt) {
       if (FspFileSystemNotifyBegin(m_filesystem, k_notify_timeout_ms) ==
           STATUS_SUCCESS) {
-        for (const auto& [path, kind] : batch) {
-          notify(path, kind);
+        for (const auto& [path, added] : batch) {
+          try {
+            notify(path, added);
+          } catch (...) {  // NOLINT(bugprone-empty-catch)
+          }
         }
         FspFileSystemNotifyEnd(m_filesystem);
         return;
       }
       std::this_thread::sleep_for(k_notify_retry_delay);
-    }
-  }
-
-  [[nodiscard]] bool is_open(const Path& path) {
-    const std::lock_guard<std::mutex> lock(m_open_mutex);
-    return m_open_counts.contains(path);
-  }
-
-  // Holds changes to files that are open until cleanup() lets them out.
-  void park(const Changes& changes) {
-    if (changes.empty()) {
-      return;
-    }
-    {
-      const std::lock_guard<std::mutex> lock(m_notify_mutex);
-      if (m_stopping) {
-        return;
-      }
-      merge_changes(m_deferred, changes);
-    }
-    // A file that closed between the is_open() test above and this park missed
-    // its release and would sit here until something changed it again, so
-    // whatever is already closed is taken straight back out.
-    for (const auto& [path, kind] : parked()) {
-      if (!is_open(path)) {
-        release_deferred(path);
-      }
-    }
-  }
-
-  [[nodiscard]] Changes parked() {
-    const std::lock_guard<std::mutex> lock(m_notify_mutex);
-    return m_deferred;
-  }
-
-  // Requeues the change parked against @a path, if there is one.
-  void release_deferred(const Path& path) {
-    {
-      const std::lock_guard<std::mutex> lock(m_notify_mutex);
-      const auto it = m_deferred.find(path);
-      if (m_stopping || it == m_deferred.end()) {
-        return;
-      }
-      merge_changes(m_pending, Changes{*it});
-      m_deferred.erase(it);
-      start_notifying();
     }
   }
 
@@ -1478,53 +1193,37 @@ class VirtualFileSystem::Impl {
   // pushed anywhere, because FileInfoTimeout is 0 and Windows caches none of
   // it: a reader that comes back after this reaches the tree and gets whatever
   // is there now.
-  void notify(const Path& key, ChangeKind kind) {
-    const PathString path = key.native();
-    const std::wstring name = L"\\" + path;
+  void notify(const Path& path, bool added) {
+    const std::wstring name = L"\\" + path.native();
     if (name.size() > NotifyBuffer::max_name_chars) {
       return;
     }
 
     // Nobody's look, so told what is there now, never made to wait.
     const std::expected<EntryInfo, std::error_code> status =
-        DirectoryTreeUtil::status(m_tree, key);
-    const bool present = status.has_value();
-    if (!present) {
-      // Gone from the tree. Forget it, so a path that comes back is re-learned
-      // by the open that finds it.
-      const std::lock_guard<std::mutex> lock(m_known_mutex);
-      m_known.erase(key);
+        DirectoryTreeUtil::status(m_tree, path);
+    // A path that came or went is taken to be there or not by now. If gone, so
+    // is any record of whether it was a file or a directory, so both kinds of
+    // watcher are told.
+    UINT32 filter = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME;
+    UINT32 action = FILE_ACTION_REMOVED;
+    if (status && added) {
+      filter = std::holds_alternative<DirectoryInfo>(*status)
+                   ? FILE_NOTIFY_CHANGE_DIR_NAME
+                   : FILE_NOTIFY_CHANGE_FILE_NAME;
+      action = FILE_ACTION_ADDED;
+    } else if (status) {
+      filter = FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+      action = FILE_ACTION_MODIFIED;
     }
-
-    struct Announcement {
-      UINT32 filter;
-      UINT32 action;
-    };
-    const Announcement announcement = [&]() -> Announcement {
-      if (!present) {
-        // The entry is gone, and with it any record of whether it was a file
-        // or a directory, so both kinds of watcher are told.
-        return {.filter =
-                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME,
-                .action = FILE_ACTION_REMOVED};
-      }
-      if (kind == ChangeKind::added) {
-        return {.filter = std::holds_alternative<DirectoryInfo>(*status)
-                              ? UINT32{FILE_NOTIFY_CHANGE_DIR_NAME}
-                              : UINT32{FILE_NOTIFY_CHANGE_FILE_NAME},
-                .action = FILE_ACTION_ADDED};
-      }
-      return {.filter = FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE,
-              .action = FILE_ACTION_MODIFIED};
-    }();
 
     // Field by field for the same reason as in add_dir_entry.
     NotifyBuffer storage;
     FSP_FSCTL_NOTIFY_INFO* info = storage.get();
     info->Size = static_cast<UINT16>(sizeof(FSP_FSCTL_NOTIFY_INFO) +
                                      (name.size() * sizeof(WCHAR)));
-    info->Filter = announcement.filter;
-    info->Action = announcement.action;
+    info->Filter = filter;
+    info->Action = action;
     std::memcpy(info->FileNameBuf, name.data(), name.size() * sizeof(WCHAR));
 
     FspFileSystemNotify(m_filesystem, info, info->Size);
@@ -1545,43 +1244,34 @@ class VirtualFileSystem::Impl {
   // Where notifier passes run.
   exec::static_thread_pool::scheduler m_scheduler;
 
-  const SecurityDescriptor m_security;
+  const SecurityDescriptor m_security = make_security_descriptor();
 
   FSP_FILE_SYSTEM* m_filesystem = nullptr;
   bool m_mounted = false;
   bool m_dispatching = false;
 
-  // Files something has opened through us, and so the candidate set for an
-  // "everything changed" notification.
-  std::mutex m_known_mutex;
-  std::unordered_set<Path> m_known;
-
-  // Files with a handle open right now, counted because one file can be open
-  // several times over. Consulted before every notification and drained by
-  // cleanup().
-  std::mutex m_open_mutex;
-
   stdexec::inplace_stop_source m_request_stop;
   stdexec::counting_scope m_requests;
   IoContext m_file_io;
+
+  // Guards everything from here to m_stopping. Never held while calling the
+  // tree, which may tell us of a change - and so take this - under its own.
+  std::mutex m_mutex;
+
+  // Files with a handle open right now, counted because one file can be open
+  // several times over.
   std::unordered_map<Path, int> m_open_counts;
 
-  // The queue on_tree_changed hands the notifier. m_pending coalesces: a path
-  // repeated across diffs is announced once per pass, and m_everything_dirty
-  // supersedes the lot.
-  std::mutex m_notify_mutex;
+  // The changed paths waiting for the notifier, or for the file to be closed,
+  // each mapped to whether it came or went rather than being written. The
+  // former dominates when a path changes repeatedly: a watcher that never heard
+  // of the new name only makes sense of an "added".
   Changes m_pending;
 
-  // Changes that could not be announced because the file was open, waiting on
-  // the cleanup that lets them through.
-  Changes m_deferred;
-
-  bool m_everything_dirty = false;
+  bool m_notifying = false;
   bool m_stopping = false;
 
-  // Whether a notifier pass is under way, and that pass, joined on
-  // destruction.
-  bool m_notifying = false;
+  // The notifier pass under way, if any, joined on destruction.
   stdexec::counting_scope m_notifications;
 
   // Declared last so it is destroyed first, stopping notifications before the
@@ -1593,7 +1283,9 @@ VirtualFileSystem::VirtualFileSystem(
     const DirectoryTree& tree,
     const std::filesystem::path& mountpoint,
     exec::static_thread_pool::scheduler scheduler)
-    : m_impl(std::make_unique<Impl>(tree, mountpoint, scheduler)) {}
+    : m_impl(std::make_unique<Impl>(tree, mountpoint, scheduler)) {
+  m_impl->mount();
+}
 
 VirtualFileSystem::~VirtualFileSystem() = default;
 
