@@ -18,6 +18,7 @@
 #include <bit>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <csignal>
 #include <cstddef>
@@ -59,6 +60,20 @@ namespace {
 
 std::error_code last_error_code() {
   return {errno, std::system_category()};
+}
+
+// What a command that is given @a info sees: as the source tree has it, a file
+// if it is not a directory.
+Seen seen_in(const struct stat& info) {
+  if (S_ISDIR(info.st_mode)) {
+    return Seen{.kind = Seen::Kind::directory};
+  }
+  const auto mtime =
+      std::chrono::system_clock::from_time_t(info.st_mtim.tv_sec) +
+      std::chrono::nanoseconds(info.st_mtim.tv_nsec);
+  return Seen{.kind = Seen::Kind::file,
+              .mtime = std::chrono::clock_cast<std::chrono::file_clock>(mtime),
+              .size = static_cast<std::uint64_t>(info.st_size)};
 }
 
 // RAII guard around a file descriptor.
@@ -223,8 +238,12 @@ struct Inode {
 class Tracer {
   std::mutex m_mutex;
 
-  // What the command looked at, and whether it listed each.
-  std::unordered_map<Path, bool> m_looked_at;
+  // What the command looked at, whether it listed each, and what it saw there.
+  struct Look {
+    bool listed = false;
+    std::optional<Seen> seen;
+  };
+  std::unordered_map<Path, Look> m_looked_at;
 
   // Set when a request could not be handled, which may have lost a read.
   std::atomic<bool> m_failed = false;
@@ -278,7 +297,7 @@ class Tracer {
       // Finding nothing there is as much a dependency as finding something:
       // the command may do otherwise once something is.
       if (error == ENOENT || error == ENOTDIR) {
-        record(child);
+        record(child, Seen{.kind = Seen::Kind::missing});
       }
       fuse_reply_err(req, error);
       return;
@@ -291,7 +310,7 @@ class Tracer {
     }
     // A symlink is a lookup of the link, on which the command depends as
     // well as on its target, which it then looks up in turn.
-    record(child);
+    record(child, seen_at(child, st));
 
     auto [it, inserted] =
         m_by_dev_ino.try_emplace(std::pair(st.st_dev, st.st_ino), m_next_ino);
@@ -325,7 +344,7 @@ class Tracer {
     // of the root, which the kernel asks after for its own ends, and which
     // a command lists when it depends on it.
     if (ino != FUSE_ROOT_ID) {
-      record(n->relative);
+      record(n->relative, seen_at(n->relative, st));
     }
     fuse_reply_attr(req, &st, 0);
   }
@@ -347,7 +366,8 @@ class Tracer {
       return;
     }
 
-    record(n->relative);
+    // As it is before the command can read any of it.
+    record(n->relative, seen_in(st));
 
     // The fd now belongs to fi->fh; Tracer::release() closes it. Reads go
     // through the kernel's page cache - no direct_io, which would also refuse
@@ -428,7 +448,7 @@ class Tracer {
       fuse_reply_err(req, EIO);
       return;
     }
-    record(n->relative, true);
+    record(n->relative, Seen{.kind = Seen::Kind::directory}, true);
     DIR* const dir = directory(fi);
     // Offsets are those telldir() gave for an earlier batch, or 0.
     if (off == 0) {
@@ -511,20 +531,41 @@ class Tracer {
     }
     std::vector<ProcessInput> inputs;
     inputs.reserve(m_looked_at.size());
-    for (const auto& [path, listed] : m_looked_at) {
+    for (const auto& [path, look] : m_looked_at) {
       inputs.emplace_back(
-          path.empty() ? m_root_path : m_root_path / path.native(), listed);
+          path.empty() ? m_root_path : m_root_path / path.native(), look.listed,
+          look.seen);
     }
     return inputs;
   }
 
  private:
-  // Records that the command looked at @a path - and listed it, if
-  // @a listed - which a command looking at one file many times holds once.
-  void record(const Path& path, bool listed = false) {
+  // What a command given @a info of @a path sees there. For a symlink, that is
+  // the file it leads to, as the source tree follows one too. One that leads to
+  // a directory, or nowhere, cannot be told from one pointed at another, so it
+  // counts as changed.
+  [[nodiscard]] Seen seen_at(const Path& path, const struct stat& info) const {
+    if (!S_ISLNK(info.st_mode)) {
+      return seen_in(info);
+    }
+    struct stat target {};
+    if (::fstatat(m_root.get(), path.native().c_str(), &target, 0) == 0 &&
+        S_ISREG(target.st_mode)) {
+      return seen_in(target);
+    }
+    return Seen{.kind = Seen::Kind::changed};
+  }
+
+  // Records that the command looked at @a path, and saw @a seen there, if that
+  // is known - and listed it, if @a listed - which a command looking at one
+  // file many times holds once.
+  void record(const Path& path,
+              const std::optional<Seen>& seen,
+              bool listed = false) {
     const std::scoped_lock lock(m_mutex);
-    bool& was_listed = m_looked_at[path];
-    was_listed = was_listed || listed;
+    Look& look = m_looked_at[path];
+    look.listed = look.listed || listed;
+    look.seen = Seen::both(look.seen, seen);
   }
 
   Inode* find(fuse_ino_t ino) {

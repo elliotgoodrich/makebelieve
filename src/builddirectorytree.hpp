@@ -133,7 +133,8 @@ class BuildCoordinator;
 /// stamped as it is now, every output it read itself restored with the content
 /// it read - and drops every other record. An output that goes stale has its
 /// record dropped at once, so a record never outlives what it describes. A
-/// `tracing` or `status` output is never kept.
+/// build that read a source file which changed since is not kept, and nor is a
+/// `tracing` or `status` output.
 ///
 /// Subscribers are notified while an internal lock is held, so they must not
 /// call `open` from within their callback.

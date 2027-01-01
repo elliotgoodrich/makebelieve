@@ -250,7 +250,31 @@ TEST_F(ShellRunnerTest, CopiesTheFileACopyRuleNamesAndReportsItAsTheInput) {
   ASSERT_TRUE(built.result.has_value());
   EXPECT_EQ(built.bytes, "copied");
   EXPECT_EQ(built.result->inputs, std::vector<Input>{"input.txt"});
+  const std::filesystem::path source = work / "input.txt";
+  EXPECT_EQ(
+      built.result->inputs.front().seen,
+      (makebelieve::Seen{.kind = makebelieve::Seen::Kind::file,
+                         .mtime = std::filesystem::last_write_time(source),
+                         .size = std::filesystem::file_size(source)}));
 }
+
+#ifndef _WIN32
+// What it copied is the file the link leads to, which the source tree stamps.
+TEST_F(ShellRunnerTest, ReportsTheFileACopiedSymlinkLeadsTo) {
+  write_input("target.txt", "copied");
+  std::filesystem::create_symlink("target.txt", work / "link.txt");
+  const Built built = build({.output = "output.txt",
+                             .action = Manifest::Action::Copy,
+                             .text = "link.txt"});
+  ASSERT_TRUE(built.result.has_value());
+  EXPECT_EQ(built.bytes, "copied");
+  EXPECT_EQ(built.result->inputs.front().seen,
+            (makebelieve::Seen{
+                .kind = makebelieve::Seen::Kind::file,
+                .mtime = std::filesystem::last_write_time(work / "target.txt"),
+                .size = 6}));
+}
+#endif
 
 // Every action builds into a file it leaves in the scratch directory, for the
 // tree to take over, and leaves nothing else there - whatever else the

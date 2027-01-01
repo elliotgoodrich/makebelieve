@@ -919,7 +919,8 @@ Every other output is built on its next open, as usual, and its old build is
 discarded, as is the build of any output no longer in the manifest. The
 same goes for an output that went out of date while served but was not
 rebuilt before **makebelieve** stopped - however it stopped, a crash
-included. A `tracing` or `status` output is never kept.
+included. Nor is a build kept if a source file changed after its command
+looked at it. A `tracing` or `status` output is never kept.
 
 Two mounts can never share one of these directories: mounting where another
 running **makebelieve** keeps its builds fails. Deleting the directory while

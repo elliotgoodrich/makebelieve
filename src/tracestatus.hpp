@@ -20,11 +20,27 @@ namespace makebelieve {
 /// has lost a dependency.
 struct TraceStatus {
   /// The environment variable naming the run's log, which the hook appends
-  /// each path looked at to, one per line.
+  /// each path looked at to, one per line: what was seen there, then
+  /// `k_seen_end`, then the path.
   static constexpr wchar_t k_log_var[] = L"MAKEBELIEVE_TRACE_LOG";
 
-  /// Leads a line of the log naming a directory that was listed, rather than
-  /// only looked at. No path holds it.
+  /// Ends what a line of the log says was seen: one of the letters below, or
+  /// nothing if that is not known. No path holds it.
+  static constexpr char k_seen_end = '|';
+
+  /// A file, followed by its mtime, as a FILETIME counts it, a space and its
+  /// size, both in decimal.
+  static constexpr char k_seen_file = 'f';
+  static constexpr char k_seen_directory = 'd';
+  static constexpr char k_seen_present = 'p';
+  static constexpr char k_seen_missing = 'm';
+
+  /// Something that changed while the command was looking at it, or that the
+  /// hook cannot tell enough of to know.
+  static constexpr char k_seen_changed = 'c';
+
+  /// Leads the path, on a line of the log naming a directory that was listed,
+  /// rather than only looked at. No path holds it.
   static constexpr char k_listed_marker = '*';
 
   /// The environment variable naming the root whose reads are recorded.

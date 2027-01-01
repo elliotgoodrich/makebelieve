@@ -3017,6 +3017,27 @@ class BuildDirectoryTree::Impl {
     return std::nullopt;
   }
 
+  // Whether @a stamp, of a source path as it is now, is of what a command that
+  // saw @a seen there saw.
+  static bool is_as_seen(const BuildCache::Input& stamp, const Seen& seen) {
+    using Kind = BuildCache::Input::Kind;
+    switch (seen.kind) {
+      case Seen::Kind::file:
+        return stamp.kind == Kind::file &&
+               stamp.mtime == BuildCache::raw_mtime(seen.mtime) &&
+               stamp.size == static_cast<std::int64_t>(seen.size);
+      case Seen::Kind::directory:
+        return stamp.kind == Kind::directory || stamp.kind == Kind::listing;
+      case Seen::Kind::present:
+        return stamp.kind != Kind::missing;
+      case Seen::Kind::missing:
+        return stamp.kind == Kind::missing;
+      case Seen::Kind::changed:
+        return false;
+    }
+    return false;
+  }
+
   // The stamp of a directory at @a input that was only looked at.
   static BuildCache::Input stamp_directory(Path input) {
     return BuildCache::Input{.path = std::move(input),
@@ -3123,7 +3144,12 @@ class BuildDirectoryTree::Impl {
   // started, this leaves the cache alone, as whatever did so drops the
   // output's record itself, and may since have been followed by a newer build
   // whose record this must not touch. If an input it read cannot be stamped,
-  // the output is left with no record.
+  // or is no longer what the command saw, the output is left with no record.
+  //
+  // Nothing may have told us of such a change yet: if this run ended before
+  // anything did, a record with the new stamp would have the next serve what
+  // was built from the old content. Entries added to or removed from a listed
+  // directory meanwhile are missed, as what a listing gave is not traced.
   void keep_in_cache(const Path& output, Built& built, const Keep& keep) {
     std::vector<BuildCache::Input> stamps;
     // The hash of each output it read that has one, as served.
@@ -3159,6 +3185,10 @@ class BuildDirectoryTree::Impl {
                              input.listed);
       } else {
         stamp = stamp_source(input.path, input.listed);
+        if (stamp.has_value() && input.seen.has_value() &&
+            !is_as_seen(*stamp, *input.seen)) {
+          stamp.reset();
+        }
       }
       keepable = stamp.has_value();
       if (keepable) {

@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -238,12 +239,61 @@ class SharedStatus {
   }
 };
 
+// What @a text, which a line of the hook's log leads with, says was seen, as
+// TraceStatus describes, or nothing if it says that is not known; or that it
+// is malformed.
+std::expected<std::optional<Seen>, std::error_code> parse_seen(
+    std::string_view text) {
+  const auto malformed = [] {
+    return std::unexpected(std::make_error_code(std::errc::bad_message));
+  };
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  const char kind = text.front();
+  text.remove_prefix(1);
+  if (kind == TraceStatus::k_seen_file) {
+    std::int64_t mtime = 0;
+    std::uint64_t size = 0;
+    const char* const end = text.data() + text.size();
+    const auto after_mtime = std::from_chars(text.data(), end, mtime);
+    if (after_mtime.ec != std::errc() || after_mtime.ptr == end ||
+        *after_mtime.ptr != ' ') {
+      return malformed();
+    }
+    const auto after_size = std::from_chars(after_mtime.ptr + 1, end, size);
+    if (after_size.ec != std::errc() || after_size.ptr != end) {
+      return malformed();
+    }
+    // MSVC's file_clock counts as FILETIME does.
+    return Seen{.kind = Seen::Kind::file,
+                .mtime = std::chrono::file_clock::time_point(
+                    std::chrono::file_clock::duration(mtime)),
+                .size = size};
+  }
+  if (!text.empty()) {
+    return malformed();
+  }
+  switch (kind) {
+    case TraceStatus::k_seen_directory:
+      return Seen{.kind = Seen::Kind::directory};
+    case TraceStatus::k_seen_present:
+      return Seen{.kind = Seen::Kind::present};
+    case TraceStatus::k_seen_missing:
+      return Seen{.kind = Seen::Kind::missing};
+    case TraceStatus::k_seen_changed:
+      return Seen{.kind = Seen::Kind::changed};
+    default:
+      return malformed();
+  }
+}
+
 // Reads the hook's UTF-8, newline-terminated log of the paths the command
-// looked at - one it listed marked by a leading `*`, which no path holds -
-// sorted, each once. An empty log means the command looked at nothing; a log
-// that is missing, or cannot be read or decoded, is an error rather than an
-// empty list, since tracing is required and a lost read is a lost
-// dependency.
+// looked at, each led by what it saw there - and by a `*`, which no path
+// holds, if it listed it - sorted, each once. An empty log means the command
+// looked at nothing; a log that is missing, or cannot be read or decoded, is an
+// error rather than an empty list, since tracing is required and a lost read is
+// a lost dependency.
 std::expected<std::vector<ProcessInput>, std::error_code> read_trace_log(
     const std::filesystem::path& log) {
   std::ifstream stream(log, std::ios::binary);
@@ -263,13 +313,26 @@ std::expected<std::vector<ProcessInput>, std::error_code> read_trace_log(
     if (line.empty()) {
       continue;
     }
-    const bool listed = line.front() == TraceStatus::k_listed_marker;
-    std::expected<std::wstring, std::error_code> wide = StringUtil::to_wide(
-        listed ? std::string_view(line).substr(1) : std::string_view(line));
+    const std::size_t seen_end = line.find(TraceStatus::k_seen_end);
+    if (seen_end == std::string::npos) {
+      return std::unexpected(std::make_error_code(std::errc::bad_message));
+    }
+    const std::expected<std::optional<Seen>, std::error_code> seen =
+        parse_seen(std::string_view(line).substr(0, seen_end));
+    if (!seen.has_value()) {
+      return std::unexpected(seen.error());
+    }
+    std::string_view path = std::string_view(line).substr(seen_end + 1);
+    const bool listed = path.starts_with(TraceStatus::k_listed_marker);
+    if (listed) {
+      path.remove_prefix(1);
+    }
+    std::expected<std::wstring, std::error_code> wide =
+        StringUtil::to_wide(path);
     if (!wide.has_value()) {
       return std::unexpected(wide.error());
     }
-    inputs.emplace_back(std::filesystem::path(std::move(*wide)), listed);
+    inputs.emplace_back(std::filesystem::path(std::move(*wide)), listed, *seen);
   }
   if (stream.bad()) {
     return std::unexpected(std::make_error_code(std::errc::io_error));

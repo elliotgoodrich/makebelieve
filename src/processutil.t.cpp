@@ -186,6 +186,25 @@ bool traced(const makebelieve::ProcessUtil::Result& result,
       });
 }
 
+// What @a result says was seen at @a relative, a path under @a root.
+std::optional<makebelieve::Seen> seen_at(
+    const makebelieve::ProcessUtil::Result& result,
+    const std::filesystem::path& root,
+    const std::filesystem::path& relative) {
+  const std::filesystem::path path =
+      std::filesystem::canonical(root) / relative;
+  const auto input =
+      std::ranges::find(result->inputs, path, &makebelieve::ProcessInput::path);
+  return input == result->inputs.end() ? std::nullopt : input->seen;
+}
+
+// @a path as it is now, as a command reading it sees it.
+makebelieve::Seen seen_now(const std::filesystem::path& path) {
+  return makebelieve::Seen{.kind = makebelieve::Seen::Kind::file,
+                           .mtime = std::filesystem::last_write_time(path),
+                           .size = std::filesystem::file_size(path)};
+}
+
 // The shell's own test for whether a path exists, which neither opens nor
 // lists anything: a stat, as a tool asks whether a file is there.
 std::string exists_command(std::string_view path) {
@@ -195,6 +214,42 @@ std::string exists_command(std::string_view path) {
   return "if test -e " + std::string(path) +
          "; then echo yes; else echo no; fi";
 #endif
+}
+
+TEST_F(ProcessUtil, ReportsWhatTheCommandSaw) {
+  write_input("read.txt", "hello world");
+  write_input("looked_at.txt", "hello");
+  std::filesystem::create_directory(work / "sub");
+
+  const makebelieve::ProcessUtil::Result read =
+      run(print_file_command("read.txt"));
+  ASSERT_TRUE(read.has_value());
+  EXPECT_EQ(seen_at(read, work, "read.txt"), seen_now(work / "read.txt"));
+
+  const makebelieve::ProcessUtil::Result missing =
+      run(exists_command("missing.txt"));
+  ASSERT_TRUE(missing.has_value());
+  EXPECT_EQ(seen_at(missing, work, "missing.txt"),
+            makebelieve::Seen{.kind = makebelieve::Seen::Kind::missing});
+
+  // cmd looks for a file by listing its directory for that one name.
+  const makebelieve::ProcessUtil::Result exists =
+      run(exists_command("looked_at.txt"));
+  ASSERT_TRUE(exists.has_value());
+  EXPECT_EQ(seen_at(exists, work, "looked_at.txt"),
+            seen_now(work / "looked_at.txt"));
+
+  // CMake looks without opening, by a different call from cmd's.
+  const makebelieve::ProcessUtil::Result file =
+      run("cmake -E copy_if_different looked_at.txt looked_at.txt");
+  ASSERT_TRUE(file.has_value());
+  EXPECT_EQ(seen_at(file, work, "looked_at.txt"),
+            seen_now(work / "looked_at.txt"));
+
+  const makebelieve::ProcessUtil::Result directory = run("cd sub");
+  ASSERT_TRUE(directory.has_value());
+  EXPECT_EQ(seen_at(directory, work, "sub"),
+            makebelieve::Seen{.kind = makebelieve::Seen::Kind::directory});
 }
 
 // A command listing the working directory by name.
@@ -417,6 +472,26 @@ TEST_F(ProcessUtil, ReadsThroughASymlinkAndTracesItsTarget) {
             (std::vector<makebelieve::ProcessInput>{
                 std::filesystem::canonical(work) / "link.txt",
                 std::filesystem::canonical(work) / "target.txt"}));
+  // Each as the source tree, which follows links, would stamp it.
+  EXPECT_EQ(seen_at(result, work, "link.txt"), seen_now(work / "target.txt"));
+  EXPECT_EQ(seen_at(result, work, "target.txt"), seen_now(work / "target.txt"));
+}
+
+// What a symlink to nowhere, or to a directory, leads to does not tell it from
+// one pointed at another, or deleted, so no build is cached with it.
+TEST_F(ProcessUtil, ReportsASymlinkThatDoesNotLeadToAFileAsChanged) {
+  const makebelieve::Seen changed{.kind = makebelieve::Seen::Kind::changed};
+  std::filesystem::create_directory(work / "sub");
+  std::filesystem::create_symlink("nowhere", work / "dangling");
+  std::filesystem::create_directory_symlink("sub", work / "linkdir");
+
+  const makebelieve::ProcessUtil::Result result =
+      run("readlink dangling linkdir");
+
+  ASSERT_TRUE(result.has_value()) << result.error().message();
+  EXPECT_EQ(result->standard_output, "nowhere\nsub\n");
+  EXPECT_EQ(seen_at(result, work, "dangling"), changed);
+  EXPECT_EQ(seen_at(result, work, "linkdir"), changed);
 }
 #endif
 
@@ -427,6 +502,43 @@ std::filesystem::path marker_file() {
          ("makebelieve-proc-ran-" +
           std::string(
               ::testing::UnitTest::GetInstance()->current_test_info()->name()));
+}
+
+// An edit made once the command has read a file leaves what it saw as it was.
+TEST_F(ProcessUtil, ReportsAFileAsItWasBeforeTheCommandReadIt) {
+  write_input("input.txt", "old");
+  const makebelieve::Seen before = seen_now(work / "input.txt");
+  const std::filesystem::path read = marker_file();
+  const std::filesystem::path edited = read.string() + "-edited";
+  std::filesystem::remove(read);
+  std::filesystem::remove(edited);
+  std::jthread editor([&](const std::stop_token& stop) {
+    while (!std::filesystem::exists(read) && !stop.stop_requested()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    write_input("input.txt", "edited");
+    std::ofstream(edited) << "done";
+  });
+
+#ifdef _WIN32
+  const makebelieve::ProcessUtil::Result result =
+      run("type input.txt & echo read> \"" + read.string() +
+          "\" & for /L %i in (1,1,1000000) do @if exist \"" + edited.string() +
+          "\" exit 0");
+#else
+  const makebelieve::ProcessUtil::Result result =
+      run("cat input.txt; touch '" + read.string() + "'; until test -e '" +
+          edited.string() + "'; do sleep 0.01; done");
+#endif
+  editor.request_stop();
+  editor.join();
+  std::filesystem::remove(read);
+  std::filesystem::remove(edited);
+
+  ASSERT_TRUE(result.has_value());
+  EXPECT_EQ(result->standard_output, "old");
+  EXPECT_EQ(seen_at(result, work, "input.txt"), before);
+  EXPECT_NE(seen_now(work / "input.txt"), before);
 }
 
 // A build process tracker that records each process added to it, checking that
