@@ -379,7 +379,11 @@ void RealDirectoryTree::Impl::drain_events() const {
     }
 
     if (overflowed) {
-      diff = DirectoryTreeDiff{.everything_dirty = true};
+      // Which changes were lost is unknown, so anything may have changed.
+      // Directories may have appeared among them, so watch whatever is there
+      // now - before anyone looks at it, so that no later change is missed.
+      add_watch({.absolute = m_root, .relative = {}});
+      diff = DirectoryTreeDiff{.changed_subtrees = {Path{}}};
     }
 
     // The interface promises a diff always says something, so stay silent when

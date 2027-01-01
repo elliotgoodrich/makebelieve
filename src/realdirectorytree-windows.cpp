@@ -383,9 +383,9 @@ void RealDirectoryTree::Impl::on_change() const {
 
   // bytes == 0 means the buffer overflowed and the kernel discarded the
   // records. The changes still happened but their identities are gone, so
-  // there is nothing to hand over but the blanket signal.
+  // all there is to say is that anything may have changed.
   const DirectoryTreeDiff diff =
-      bytes == 0 ? DirectoryTreeDiff{.everything_dirty = true}
+      bytes == 0 ? DirectoryTreeDiff{.changed_subtrees = {Path{}}}
                  : parse_changes(m_root, m_buffer.data(), bytes);
 
   // The next read goes out before anyone hears of this one, so nothing that

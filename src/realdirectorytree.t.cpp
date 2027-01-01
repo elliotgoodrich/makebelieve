@@ -24,6 +24,7 @@
 #include <string_view>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -590,6 +591,12 @@ TEST_F(RealDirectoryTree, OpenFailsAsReadDoes) {
   EXPECT_EQ(directory.error(), std::errc::is_a_directory);
 }
 
+// Whether @a diff says that anything may have changed, which a tree may say of
+// any change.
+bool lost_track(const makebelieve::DirectoryTreeDiff& diff) {
+  return diff.changed_subtrees.contains(Path{});
+}
+
 // Collects the diffs a tree reports, for a test to wait on.
 class ChangeLog {
   std::mutex m_mutex;
@@ -627,7 +634,7 @@ class ChangeLog {
   // Waits (bounded) until a diff names @a path itself, in any of its sets.
   [[nodiscard]] bool wait_for_entry(const Path& path) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
-      return diff.everything_dirty || diff.changed_paths.contains(path) ||
+      return lost_track(diff) || diff.changed_paths.contains(path) ||
              diff.changed_listings.contains(path) ||
              diff.changed_subtrees.contains(path);
     });
@@ -636,21 +643,21 @@ class ChangeLog {
   // Waits (bounded) until a diff names @a path as a file written.
   [[nodiscard]] bool wait_for_write(const Path& path) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
-      return diff.everything_dirty || diff.changed_paths.contains(path);
+      return lost_track(diff) || diff.changed_paths.contains(path);
     });
   }
 
   // Waits (bounded) until a diff names @a path as having come or gone.
   [[nodiscard]] bool wait_for_subtree(const Path& path) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
-      return diff.everything_dirty || diff.changed_subtrees.contains(path);
+      return lost_track(diff) || diff.changed_subtrees.contains(path);
     });
   }
 
   // Waits (bounded) until a diff names @a directory's entries as changed.
   [[nodiscard]] bool wait_for_child_list(const Path& directory) {
     return wait_for([&](const makebelieve::DirectoryTreeDiff& diff) {
-      return diff.everything_dirty || diff.changed_listings.contains(directory);
+      return lost_track(diff) || diff.changed_listings.contains(directory);
     });
   }
 };
@@ -796,6 +803,57 @@ TEST_F(RealDirectoryTree, NotifiesEverySubscriberUntilItUnsubscribes) {
   // is enough to know the second never will.
   EXPECT_FALSE(second.has([](const makebelieve::DirectoryTreeDiff& diff) {
     return diff.changes("empty.txt");
+  }));
+}
+
+// How many renames are sure to be more than the system queues for a watch.
+int renames_to_overflow() {
+#ifdef _WIN32
+  // Each is two records of over 32 bytes, in a 64KiB buffer.
+  return 2'000;
+#else
+  // Each is two events.
+  int queued = 16'384;
+  std::ifstream("/proc/sys/fs/inotify/max_queued_events") >> queued;
+  return (queued / 2) + 1'000;
+#endif
+}
+
+// More changes than the system will queue are reported as the root, which
+// stands for everything.
+TEST_F(RealDirectoryTree, ReportsTheRootWhenItLosesTrackOfWhatChanged) {
+  ChangeLog log;
+  std::promise<void> busy;
+  std::promise<void> release;
+  bool first = true;
+  const makebelieve::Subscription subscription = tree().subscribe_to_changes(
+      [&, record = log.callback()](const makebelieve::DirectoryTreeDiff& diff) {
+        if (std::exchange(first, false)) {
+          busy.set_value();
+          release.get_future().wait();
+        }
+        record(diff);
+      });
+  write_file(root() / "hello.txt", "changed");
+  ASSERT_EQ(busy.get_future().wait_for(std::chrono::seconds(10)),
+            std::future_status::ready);
+
+  // Nothing is taken off the queue meanwhile.
+  std::error_code error;
+  for (int i = 0; i < renames_to_overflow() && !error; ++i) {
+    std::filesystem::rename(root() / (i % 2 == 0 ? "empty.txt" : "moved.txt"),
+                            root() / (i % 2 == 0 ? "moved.txt" : "empty.txt"),
+                            error);
+  }
+  std::filesystem::create_directories(root() / "late" / "inner");
+  release.set_value();
+  ASSERT_FALSE(error) << error.message();
+  ASSERT_TRUE(log.wait_for(lost_track));
+
+  // A directory whose own arrival was lost is watched all the same.
+  write_file(root() / "late" / "inner" / "file.txt", "late");
+  EXPECT_TRUE(log.wait_for([](const makebelieve::DirectoryTreeDiff& diff) {
+    return diff.changed_subtrees.contains("late/inner/file.txt");
   }));
 }
 

@@ -84,10 +84,13 @@ class TreeEntry {
 /// | file/dir deleted  |               | its parent       | it               |
 /// | file/dir renamed  |               | both parents     | old and new      |
 /// | dir mtime/attrs   |               |                  |                  |
+/// | lost track        |               |                  | the root         |
 ///
 /// A path in `changed_subtrees` came or went, so nothing at or beneath it can
 /// be assumed to be as it was - and it need not be said what is beneath it,
 /// which by then may be gone, or may be a whole directory that was moved in.
+/// So a tree that lost track of what changed names its root there, which says
+/// that anything may have.
 ///
 /// False positives are allowed: a path may be named that did not really
 /// change, such as a file rewritten with the same bytes, or whose
@@ -96,10 +99,6 @@ class TreeEntry {
 /// is cheap. A change that is not reported is never allowed.
 class DirectoryTreeDiff {
  public:
-  /// Set when the tree lost track of what changed and everything could
-  /// be dirty.  If this is true then the sets below are empty.
-  bool everything_dirty = false;
-
   /// Files whose content changed where they are.
   boost::unordered_flat_set<Path> changed_paths;
 
@@ -111,8 +110,8 @@ class DirectoryTreeDiff {
 
   /// Whether this says nothing has changed.
   [[nodiscard]] bool empty() const {
-    return !everything_dirty && changed_paths.empty() &&
-           changed_listings.empty() && changed_subtrees.empty();
+    return changed_paths.empty() && changed_listings.empty() &&
+           changed_subtrees.empty();
   }
 
   /// Whether what is at @a path is named as changed, in any of the sets or by

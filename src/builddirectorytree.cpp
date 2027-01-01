@@ -1563,10 +1563,6 @@ class BuildDirectoryTree::Impl {
       const std::function<void(const DirectoryTreeDiff&)>& callback) {
     return m_structure.subscribe_to_changes(
         [this, callback](const DirectoryTreeDiff& diff) {
-          if (diff.everything_dirty) {
-            callback(diff);
-            return;
-          }
           DirectoryTreeDiff filtered = diff;
           {
             // Callers hold at most m_layout_mutex, which comes first.
@@ -4082,24 +4078,17 @@ class BuildDirectoryTree::Impl {
   void on_source_change(const DirectoryTreeDiff& diff) {
     MB_TRACE_SCOPE("build", "source change", "changed",
                    diff.changed_paths.size() + diff.changed_listings.size() +
-                       diff.changed_subtrees.size(),
-                   "everything_dirty", diff.everything_dirty);
+                       diff.changed_subtrees.size());
     std::vector<Path> affected;
-    if (!diff.everything_dirty) {
+    {
       // Before any build is started below, which sees the change.
       const std::lock_guard lock(m_mutex);
       note_change(affected, diff);
     }
-    if (diff.everything_dirty || changes_manifest(diff)) {
+    if (changes_manifest(diff)) {
       reload_manifest();
     } else if (changes_pattern_directory(diff)) {
       apply_rules(expand_rules(m_source, m_rules));
-    }
-
-    if (diff.everything_dirty) {
-      // Which inputs changed is unknown, so every output might be stale.
-      const std::lock_guard lock(m_mutex);
-      affected = m_outputs | std::views::keys | std::ranges::to<std::vector>();
     }
     invalidate(std::move(affected));
   }
