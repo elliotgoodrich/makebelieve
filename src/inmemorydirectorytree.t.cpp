@@ -406,7 +406,6 @@ TEST_F(InMemoryDirectoryTreeChanges, WriteFileCreatesANewFile) {
             "content");
 
   ASSERT_EQ(diffs().size(), 1u);
-  EXPECT_FALSE(diffs()[0].everything_dirty);
   EXPECT_EQ(described(diffs()[0]),
             (std::vector<std::string>{"listing .", "subtree new.txt"}));
 }

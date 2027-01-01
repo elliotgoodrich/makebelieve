@@ -1775,6 +1775,40 @@ TEST_F(VirtualFileSystem, AnOlderHandleReadingOnDoesNotServeANewerOpen) {
   EXPECT_TRUE(read_file(mountpoint() / "a.bin") == new_content);
 }
 
+// Forwards to another tree, but tells of a change only when told to, as a
+// real tree tells of a directory moved in: by naming that directory alone.
+class SubtreeAnnouncingTree final : public makebelieve::ForwardingTree {
+  mutable std::mutex m_mutex;
+  mutable std::function<void(const makebelieve::DirectoryTreeDiff&)> m_callback;
+
+ public:
+  explicit SubtreeAnnouncingTree(const makebelieve::DirectoryTree& inner)
+      : ForwardingTree(inner) {}
+
+  void announce_subtree(const Path& path) const {
+    std::function<void(const makebelieve::DirectoryTreeDiff&)> callback;
+    {
+      const std::lock_guard lock(m_mutex);
+      callback = m_callback;
+    }
+    callback(makebelieve::DirectoryTreeDiff{.changed_listings = {path.parent()},
+                                            .changed_subtrees = {path}});
+  }
+
+  [[nodiscard]] makebelieve::Subscription subscribe_to_changes(
+      const std::function<void(const makebelieve::DirectoryTreeDiff&)>&
+          callback) const override {
+    {
+      const std::lock_guard lock(m_mutex);
+      m_callback = callback;
+    }
+    return makebelieve::Subscription([this] {
+      const std::lock_guard lock(m_mutex);
+      m_callback = [](const makebelieve::DirectoryTreeDiff&) {};
+    });
+  }
+};
+
 #ifndef _WIN32
 // The tree it is given, counting the reads that reach it through the files it
 // opens.
@@ -1819,44 +1853,23 @@ TEST_F(VirtualFileSystem, ReopeningAnUnchangedFileReadsItsCachedPages) {
   EXPECT_TRUE(read_file(mountpoint() / "a.bin") == changed);
 }
 
-// Forwards to another tree, but tells of a change only when told to, as a
-// real tree tells of a directory moved in: by naming that directory alone.
-class SubtreeAnnouncingTree final : public makebelieve::ForwardingTree {
-  mutable std::mutex m_mutex;
-  mutable std::function<void(const makebelieve::DirectoryTreeDiff&)> m_callback;
+class VirtualFileSystemSubtree
+    : public VirtualFileSystem,
+      public ::testing::WithParamInterface<const char*> {};
 
- public:
-  explicit SubtreeAnnouncingTree(const makebelieve::DirectoryTree& inner)
-      : ForwardingTree(inner) {}
-
-  void announce_subtree(const Path& path) const {
-    std::function<void(const makebelieve::DirectoryTreeDiff&)> callback;
-    {
-      const std::lock_guard lock(m_mutex);
-      callback = m_callback;
-    }
-    callback(makebelieve::DirectoryTreeDiff{.changed_listings = {path.parent()},
-                                            .changed_subtrees = {path}});
-  }
-
-  [[nodiscard]] makebelieve::Subscription subscribe_to_changes(
-      const std::function<void(const makebelieve::DirectoryTreeDiff&)>&
-          callback) const override {
-    {
-      const std::lock_guard lock(m_mutex);
-      m_callback = callback;
-    }
-    return makebelieve::Subscription([this] {
-      const std::lock_guard lock(m_mutex);
-      m_callback = [](const makebelieve::DirectoryTreeDiff&) {};
-    });
-  }
-};
+INSTANTIATE_TEST_SUITE_P(Directories,
+                         VirtualFileSystemSubtree,
+                         ::testing::Values("dir", ""),
+                         [](const auto& tested) {
+                           return std::string(
+                               *tested.param == '\0' ? "Root" : "Directory");
+                         });
 
 // A directory replaced by another is named alone, so a file beneath it with
 // the same size and time is a new file all the same: a new open reads it,
-// while a handle to the old one reads on.
-TEST_F(VirtualFileSystem, ReplacingADirectoryReplacesTheFilesBeneathIt) {
+// while a handle to the old one reads on. Naming the root, as a tree that lost
+// track of what changed does, says the same of every file.
+TEST_P(VirtualFileSystemSubtree, ReplacingItReplacesTheFilesBeneathIt) {
   const auto mtime = std::chrono::file_clock::now();
   tree().make_directory("dir");
   tree().write_file("dir/a.txt", "old", mtime);
@@ -1870,7 +1883,7 @@ TEST_F(VirtualFileSystem, ReplacingADirectoryReplacesTheFilesBeneathIt) {
   tree().remove("dir");
   tree().make_directory("dir");
   tree().write_file("dir/a.txt", "new", mtime);
-  announcing.announce_subtree("dir");
+  announcing.announce_subtree(GetParam());
 
   const auto deadline = std::chrono::steady_clock::now() + k_timeout;
   std::optional<std::string> seen = read_file(mountpoint() / "dir" / "a.txt");
@@ -2125,6 +2138,22 @@ TEST_F(VirtualFileSystem, NotifiesWhenAFileIsAdded) {
   ASSERT_TRUE(watcher.armed());
   tree().write_file("new.txt", "new");
   EXPECT_TRUE(watcher.wait_for("new.txt", Change::added));
+}
+
+// The root named as changed is nothing to announce, and holds up nothing after
+// it.
+TEST_F(VirtualFileSystem, NotifiesOfAChangeAfterTheRootIsNamed) {
+  const SubtreeAnnouncingTree announcing(tree());
+  const makebelieve::VirtualFileSystem vfs(announcing, mountpoint(),
+                                           notifier());
+  ChangeWatcher watcher(mountpoint());
+  ASSERT_TRUE(watcher.armed());
+
+  announcing.announce_subtree("");
+  tree().write_file("new.txt", "new");
+  announcing.announce_subtree("new.txt");
+  EXPECT_TRUE(watcher.wait_for("new.txt", Change::added));
+  EXPECT_EQ(read_file(mountpoint() / "new.txt"), "new");
 }
 
 // A build that stops producing an output has to be able to say so.

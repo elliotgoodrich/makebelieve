@@ -1101,12 +1101,14 @@ class VirtualFileSystem::Impl {
   // Runs on whichever thread the tree notifies from, which may be in the middle
   // of servicing a WinFsp request, so it does not call into WinFsp itself.
   void on_tree_changed(const DirectoryTreeDiff& diff) {
-    // Nothing is cached for diff.everything_dirty to make out of date, and it
-    // names no path to announce. Nor is a directory whose entries changed
-    // announced: a watcher on it learns of that from the entry's own event.
+    // A directory whose entries changed is not announced: a watcher on it
+    // learns of that from the entry's own event. Nor is the root, which is
+    // named when anything may have changed, but never comes or goes.
     const std::lock_guard lock(m_mutex);
     for (const Path& path : diff.changed_subtrees) {
-      m_pending[path] = true;
+      if (!path.empty()) {
+        m_pending[path] = true;
+      }
     }
     for (const Path& path : diff.changed_paths) {
       m_pending.try_emplace(path, false);

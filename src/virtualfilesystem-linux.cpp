@@ -986,15 +986,14 @@ class VirtualFileSystem::Impl {
   // stall that thread and its own event queue is what overflows.
   void on_tree_changed(const DirectoryTreeDiff& diff) {
     const std::lock_guard lock(m_mutex);
-    if (diff.everything_dirty) {
-      // Names no path, so there is nothing to announce.
-      outdate(Path{});
-    }
     // A directory whose entries changed is not announced: a watcher on it
-    // learns of that from the entry's own event.
+    // learns of that from the entry's own event. Nor is the root, which is
+    // named when anything may have changed, but never comes or goes.
     const auto queue = [this](const Path& path, bool added) {
       outdate(path);
-      m_pending[path] |= added;
+      if (!path.empty()) {
+        m_pending[path] |= added;
+      }
     };
     for (const Path& path : diff.changed_subtrees) {
       queue(path, true);

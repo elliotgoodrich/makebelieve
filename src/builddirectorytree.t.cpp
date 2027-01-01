@@ -4697,6 +4697,106 @@ TEST_F(BuildDirectoryTreeTest, ADirectoryMovedAwayRebuildsWhatReadBeneathIt) {
   EXPECT_EQ(runs, 2);
 }
 
+// Forwards to another tree whose changes it never tells of, until told to say
+// that it lost track of them - as a real tree does on more at once than the
+// system queues.
+class OverflowingTree : public ForwardingTree {
+  mutable std::function<void(const DirectoryTreeDiff&)> m_callback;
+
+ public:
+  using ForwardingTree::ForwardingTree;
+
+  [[nodiscard]] Subscription subscribe_to_changes(
+      const std::function<void(const DirectoryTreeDiff&)>& callback)
+      const override {
+    m_callback = callback;
+    return Subscription([this] { m_callback = nullptr; });
+  }
+
+  void overflow() const {
+    m_callback(DirectoryTreeDiff{.changed_subtrees = {Path{}}});
+  }
+};
+
+TEST_F(BuildDirectoryTreeTest, LosingTrackOfChangesRebuildsWhatReadAnything) {
+  write_manifest(
+      "@/reads.txt = run reads\n"
+      "@/missed.txt = run missed\n"
+      "@/copy.txt = copy @/reads.txt\n"
+      "@/alone.txt = run alone\n");
+  const OverflowingTree watched(source);
+  std::map<std::string, int> runs;
+  const BuildDirectoryTree tree(watched, [&](const Command& command) {
+    std::vector<Input> inputs;
+    if (command.text == "reads") {
+      inputs.emplace_back("src/deep/input.txt", false);
+    } else if (command.text == "missed") {
+      inputs.emplace_back("missing.txt", false);
+    }
+    return TestSupportUtil::finished(
+        BuildOutput{.content = "build " + std::to_string(++runs[command.text]),
+                    .inputs = std::move(inputs)});
+  });
+  for (const char* const output :
+       {"reads.txt", "missed.txt", "copy.txt", "alone.txt"}) {
+    ASSERT_EQ(read_output(tree, output), "build 1") << output;
+  }
+
+  watched.overflow();
+  EXPECT_EQ(read_output(tree, "reads.txt"), "build 2");
+  EXPECT_EQ(read_output(tree, "missed.txt"), "build 2");
+  EXPECT_EQ(read_output(tree, "copy.txt"), "build 2");
+  // One that read nothing cannot be out of date.
+  EXPECT_EQ(read_output(tree, "alone.txt"), "build 1");
+}
+
+TEST_F(BuildDirectoryTreeTest, LosingTrackOfChangesRereadsTheManifest) {
+  write_manifest("@/old.txt = run build\n");
+  const OverflowingTree watched(source);
+  int runs = 0;
+  const BuildDirectoryTree tree(watched, counting_with_inputs(runs, {}));
+
+  write_manifest("@/new.txt = run build\n");
+  watched.overflow();
+  EXPECT_EQ(read_output(tree, "new.txt"), "build 1");
+  EXPECT_FALSE(makebelieve::DirectoryTreeUtil::status(tree, "old.txt"));
+}
+
+TEST_F(BuildDirectoryTreeTest, LosingTrackOfChangesMatchesPatternsAgain) {
+  write_manifest("@/$n.out = run build src/*{n}.txt %out\n");
+  source.make_directory("src");
+  const OverflowingTree watched(source);
+  int runs = 0;
+  const BuildDirectoryTree tree(watched, counting_with_inputs(runs, {}));
+
+  source.write_file("src/a.txt", "a");
+  watched.overflow();
+  EXPECT_TRUE(makebelieve::DirectoryTreeUtil::status(tree, "a.out"));
+}
+
+// What a first build reads is not known until it ends, by when its input has
+// changed.
+TEST_F(BuildDirectoryTreeTest, LosingTrackOfChangesMidBuildRebuilds) {
+  write_manifest("@/output.txt = run cp input.txt %out\n");
+  source.write_file("input.txt", "old");
+  const OverflowingTree watched(source);
+  int runs = 0;
+  const BuildDirectoryTree tree(watched, [&](const Command& /*command*/) {
+    std::string bytes =
+        makebelieve::DirectoryTreeUtil::read(source, "input.txt", 0, 3).value();
+    if (++runs == 1) {
+      source.write_file("input.txt", "new");
+      watched.overflow();
+    }
+    return TestSupportUtil::finished(BuildOutput{
+        .content = std::move(bytes), .inputs = {{"input.txt", false}}});
+  });
+
+  (void)read_output(tree, "output.txt");
+  EXPECT_EQ(read_output(tree, "output.txt"), "new");
+  EXPECT_EQ(runs, 2);
+}
+
 // As AnnouncingTree, but runs a hook once, just after the next look at a path
 // has found what it returns - so as if a change landed right after that look.
 class ChangedAfterLookTree : public AnnouncingTree {
