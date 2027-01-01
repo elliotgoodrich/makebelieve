@@ -49,11 +49,14 @@
 #include "tracestatus.hpp"
 #include "tracingenvironment.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cwctype>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -210,12 +213,60 @@ void append_log_line(std::wstring_view text) {
 std::unordered_set<std::wstring>* g_logged = nullptr;
 SRWLOCK g_logged_lock = SRWLOCK_INIT;
 
-/// Logs, once, that the command looked at @a path, under the traced root -
-/// looked it up, whether it found anything there or not - or, if @a listed,
-/// listed it, which the log marks as TraceStatus::k_listed_marker says.
-void log_look(std::wstring_view path, bool listed = false) {
+// What the log says was seen of a path, as TraceStatus describes, where that
+// needs no more than a letter, or is not known.
+constexpr std::wstring_view k_unknown;
+constexpr wchar_t k_directory[] = {TraceStatus::k_seen_directory, L'\0'};
+constexpr wchar_t k_present[] = {TraceStatus::k_seen_present, L'\0'};
+constexpr wchar_t k_missing[] = {TraceStatus::k_seen_missing, L'\0'};
+constexpr wchar_t k_changed[] = {TraceStatus::k_seen_changed, L'\0'};
+
+/// The attributes, mtime, as a FILETIME counts it, and size of a file or
+/// directory.
+struct Attributes {
+  DWORD flags;
+  unsigned long long mtime;
+  unsigned long long size;
+
+  [[nodiscard]] bool has(DWORD flag) const { return (flags & flag) != 0; }
+};
+
+/// Those of what @a handle has open, or nothing if they cannot be had.
+std::optional<Attributes> attributes_of(HANDLE handle) {
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (!::GetFileInformationByHandle(handle, &info)) {
+    return std::nullopt;
+  }
+  const auto joined = [](DWORD high, DWORD low) {
+    return (static_cast<unsigned long long>(high) << 32) | low;
+  };
+  return Attributes{.flags = info.dwFileAttributes,
+                    .mtime = joined(info.ftLastWriteTime.dwHighDateTime,
+                                    info.ftLastWriteTime.dwLowDateTime),
+                    .size = joined(info.nFileSizeHigh, info.nFileSizeLow)};
+}
+
+/// What the log says a command that sees something with @a attributes saw. A
+/// link opened as itself is stamped as itself, as the source tree does.
+std::wstring describe(const Attributes& attributes) {
+  return attributes.has(FILE_ATTRIBUTE_DIRECTORY)
+             ? k_directory
+             : static_cast<wchar_t>(TraceStatus::k_seen_file) +
+                   std::to_wstring(attributes.mtime) + L' ' +
+                   std::to_wstring(attributes.size);
+}
+
+/// Logs, once for each thing seen there, that the command looked at @a path,
+/// under the traced root, and saw @a seen - looked it up, whether it found
+/// anything there or not - or, if @a listed, listed it, which the log marks as
+/// TraceStatus::k_listed_marker says.
+void log_look(std::wstring_view path,
+              std::wstring_view seen,
+              bool listed = false) {
   std::wstring key;
-  key.reserve(path.size() + 1);
+  key.reserve(seen.size() + path.size() + 2);
+  key += seen;
+  key.push_back(static_cast<wchar_t>(TraceStatus::k_seen_end));
   if (listed) {
     key.push_back(static_cast<wchar_t>(TraceStatus::k_listed_marker));
   }
@@ -275,14 +326,16 @@ std::optional<std::wstring_view> beneath(std::wstring_view path,
   return rest;
 }
 
-/// Logs what @a handle has open if it falls under the traced root.
+/// Logs what @a handle has open if it falls under the traced root. Called
+/// before the command is given the handle, so before it can read through it.
 void log_handle(HANDLE handle) {
   if (handle == nullptr || handle == INVALID_HANDLE_VALUE) {
     return;
   }
   const std::optional<std::wstring> path = final_path(handle);
   if (path.has_value() && beneath(*path, g_root_final_prefix_lower)) {
-    log_look(*path);
+    log_look(*path,
+             attributes_of(handle).transform(describe).value_or(k_changed));
   }
 }
 
@@ -362,39 +415,77 @@ std::optional<std::wstring> rooted(std::wstring_view path) {
   return std::nullopt;
 }
 
-/// Logs the path @a attributes names as looked up, if it is under the root:
-/// as found, by the final path of what is there, if @a found; or as the
-/// caller spelled it, if not.
-void log_named(const OBJECT_ATTRIBUTES* attributes, bool found) {
-  std::optional<std::wstring> path = named_path(attributes);
-  if (!path.has_value()) {
-    return;
+/// What a stat by path, or a lookup in a directory, told the command: a size
+/// only if it gives one.
+struct Queried {
+  DWORD flags;
+  unsigned long long mtime;
+  std::optional<unsigned long long> size;
+};
+
+/// What the command saw of what @a handle has open, having been told
+/// @a queried of it before that was opened.
+std::wstring seen_by_query(HANDLE handle, const Queried& queried) {
+  return attributes_of(handle)
+      .transform([&queried](const Attributes& now) -> std::wstring {
+        const bool was_directory =
+            (queried.flags & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const bool same =
+            was_directory == now.has(FILE_ATTRIBUTE_DIRECTORY) &&
+            (was_directory || (queried.mtime == now.mtime &&
+                               queried.size.value_or(now.size) == now.size));
+        return same ? describe(now) : k_changed;
+      })
+      .value_or(k_changed);
+}
+
+/// Opens what @a attributes names to look at its attributes alone - a link as
+/// itself, as a stat by path and a directory both see one - and gives what
+/// @a look returns of the handle, or nothing if it cannot be opened.
+template <class Look>
+std::optional<std::invoke_result_t<Look, HANDLE>> look_afresh(
+    OBJECT_ATTRIBUTES attributes,
+    const Look& look) {
+  HANDLE handle = nullptr;
+  IO_STATUS_BLOCK status_block{};
+  if (!NT_SUCCESS(TrueNtOpenFile(
+          &handle, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &attributes,
+          &status_block, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+          FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT |
+              FILE_OPEN_REPARSE_POINT))) {
+    return std::nullopt;
   }
+  const ScopeGuard close([handle] { ::CloseHandle(handle); });
+  return look(handle);
+}
+
+/// Logs the path @a attributes names as looked up, if it is under the root:
+/// as found, by the final path of what is there, if a stat by path told the
+/// command @a found; or as the caller spelled it, if nothing was there.
+void log_named(const OBJECT_ATTRIBUTES* attributes,
+               const std::optional<Queried>& found) {
   const std::optional<std::wstring> under =
-      rooted(with_long_names(std::move(*path)));
+      named_path(attributes).transform(with_long_names).and_then(rooted);
   if (!under.has_value()) {
     return;  // outside the traced root
   }
-  if (found) {
-    // Opened afresh, as a stat would see it, for the spelling the directory
-    // gives it, which a change to it is told by. The real open has already
-    // happened, so this one never changes what the command sees.
-    HANDLE handle = nullptr;
-    IO_STATUS_BLOCK status_block{};
-    OBJECT_ATTRIBUTES copy = *attributes;
-    if (NT_SUCCESS(TrueNtOpenFile(
-            &handle, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &copy, &status_block,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT))) {
-      const ScopeGuard close([handle] { ::CloseHandle(handle); });
+  if (found.has_value()) {
+    // Opened afresh for the spelling the directory gives it, which a change to
+    // it is told by. The real query has already happened, so this never
+    // changes what the command sees.
+    const auto log = [&found](HANDLE handle) {
       const std::optional<std::wstring> final = final_path(handle);
-      if (final.has_value() && beneath(*final, g_root_final_prefix_lower)) {
-        log_look(*final);
-        return;
+      if (!final.has_value() || !beneath(*final, g_root_final_prefix_lower)) {
+        return false;
       }
+      log_look(*final, seen_by_query(handle, *found));
+      return true;
+    };
+    if (look_afresh(*attributes, log).value_or(false)) {
+      return;
     }
   }
-  log_look(*under);
+  log_look(*under, found.has_value() ? k_changed : k_missing);
 }
 
 // What an NTSTATUS says of a lookup that found nothing there.
@@ -447,7 +538,7 @@ void maybe_record(NTSTATUS status,
   if (found) {
     log_handle(*file_handle);
   } else {
-    log_named(attributes, false);
+    log_named(attributes, std::nullopt);
   }
   g_recording = false;
 }
@@ -484,9 +575,42 @@ NTSTATUS NTAPI HookedNtOpenFile(PHANDLE file_handle,
   return status;
 }
 
+// What NtQueryAttributesFile and NtQueryFullAttributesFile fill in: the
+// kernel's FILE_BASIC_INFORMATION and FILE_NETWORK_OPEN_INFORMATION, which
+// winternl.h does not declare.
+struct BasicInformation {
+  LARGE_INTEGER creation_time;
+  LARGE_INTEGER last_access_time;
+  LARGE_INTEGER last_write_time;
+  LARGE_INTEGER change_time;
+  ULONG file_attributes;
+
+  [[nodiscard]] static std::optional<unsigned long long> size() {
+    return std::nullopt;
+  }
+};
+
+struct NetworkOpenInformation {
+  LARGE_INTEGER creation_time;
+  LARGE_INTEGER last_access_time;
+  LARGE_INTEGER last_write_time;
+  LARGE_INTEGER change_time;
+  LARGE_INTEGER allocation_size;
+  LARGE_INTEGER end_of_file;
+  ULONG file_attributes;
+
+  [[nodiscard]] std::optional<unsigned long long> size() const {
+    return static_cast<unsigned long long>(end_of_file.QuadPart);
+  }
+};
+
 /// Shared tail of both attribute queries - a stat by path, with no handle -
-/// which look up the path they name, whether they find it or not.
-void record_query(NTSTATUS status, const OBJECT_ATTRIBUTES* attributes) {
+/// which look up the path they name, whether they find it or not: if they do,
+/// @a information, an Information, holds what they were told.
+template <class Information>
+void record_query(NTSTATUS status,
+                  const OBJECT_ATTRIBUTES* attributes,
+                  const void* information) {
   if (g_recording || g_root_prefix_lower.empty()) {
     return;
   }
@@ -495,7 +619,15 @@ void record_query(NTSTATUS status, const OBJECT_ATTRIBUTES* attributes) {
     return;
   }
   g_recording = true;
-  log_named(attributes, found);
+  std::optional<Queried> queried;
+  if (found) {
+    const auto* const told = static_cast<const Information*>(information);
+    queried = Queried{.flags = told->file_attributes,
+                      .mtime = static_cast<unsigned long long>(
+                          told->last_write_time.QuadPart),
+                      .size = told->size()};
+  }
+  log_named(attributes, queried);
   g_recording = false;
 }
 
@@ -503,7 +635,7 @@ NTSTATUS NTAPI HookedNtQueryAttributesFile(POBJECT_ATTRIBUTES object_attributes,
                                            PVOID file_information) {
   const NTSTATUS status =
       TrueNtQueryAttributesFile(object_attributes, file_information);
-  record_query(status, object_attributes);
+  record_query<BasicInformation>(status, object_attributes, file_information);
   return status;
 }
 
@@ -512,7 +644,8 @@ HookedNtQueryFullAttributesFile(POBJECT_ATTRIBUTES object_attributes,
                                 PVOID file_information) {
   const NTSTATUS status =
       TrueNtQueryFullAttributesFile(object_attributes, file_information);
-  record_query(status, object_attributes);
+  record_query<NetworkOpenInformation>(status, object_attributes,
+                                       file_information);
   return status;
 }
 
@@ -521,6 +654,72 @@ HookedNtQueryFullAttributesFile(POBJECT_ATTRIBUTES object_attributes,
 /// them - DOS_STAR, DOS_QM and DOS_DOT included.
 bool is_wildcard(std::wstring_view pattern) {
   return pattern.find_first_of(L"*?<>\"") != std::wstring_view::npos;
+}
+
+// How every entry a directory query gives starts, but for those of
+// FileNamesInformation, which hold no more than a name.
+struct DirectoryEntry {
+  ULONG next_entry_offset;
+  ULONG file_index;
+  LARGE_INTEGER creation_time;
+  LARGE_INTEGER last_access_time;
+  LARGE_INTEGER last_write_time;
+  LARGE_INTEGER change_time;
+  LARGE_INTEGER end_of_file;
+  LARGE_INTEGER allocation_size;
+  ULONG file_attributes;
+};
+
+// The FILE_INFORMATION_CLASS of a query giving names alone, and of those known
+// to give a DirectoryEntry.
+constexpr ULONG k_names_information = 12;
+constexpr ULONG k_entry_information[] = {
+    1,   // FileDirectoryInformation
+    2,   // FileFullDirectoryInformation
+    3,   // FileBothDirectoryInformation
+    37,  // FileIdBothDirectoryInformation
+    38,  // FileIdFullDirectoryInformation
+    50,  // FileIdGlobalTxDirectoryInformation
+    60,  // FileIdExtdDirectoryInformation
+    63,  // FileIdExtdBothDirectoryInformation
+};
+
+/// What a command saw that looked @a name up in @a directory, by a query for
+/// @a information_class that found it and gave @a length bytes of
+/// @a information: none, if the entry did not fit.
+std::wstring seen_in_directory(HANDLE directory,
+                               const UNICODE_STRING& name,
+                               const void* information,
+                               ULONG_PTR length,
+                               ULONG information_class) {
+  if (length == 0) {
+    return k_changed;
+  }
+  if (information_class == k_names_information) {
+    return k_present;
+  }
+  if (length < sizeof(DirectoryEntry) ||
+      std::ranges::find(k_entry_information, information_class) ==
+          std::end(k_entry_information)) {
+    return k_changed;
+  }
+  const auto* const entry = static_cast<const DirectoryEntry*>(information);
+  const Queried queried{
+      .flags = entry->file_attributes,
+      .mtime = static_cast<unsigned long long>(entry->last_write_time.QuadPart),
+      .size = static_cast<unsigned long long>(entry->end_of_file.QuadPart)};
+  // What a directory holds of a file can be out of date, as when it is written
+  // through another hard link. That is then seen as a change, as it is not what
+  // the file's own stamp would say.
+  UNICODE_STRING named = name;
+  OBJECT_ATTRIBUTES attributes{};
+  InitializeObjectAttributes(&attributes, &named, OBJ_CASE_INSENSITIVE,
+                             directory, nullptr);
+  return look_afresh(attributes,
+                     [&queried](HANDLE handle) {
+                       return seen_by_query(handle, queried);
+                     })
+      .value_or(k_changed);
 }
 
 /// Shared tail of both directory queries. A query for one name - FindFirstFile
@@ -532,7 +731,10 @@ bool is_wildcard(std::wstring_view pattern) {
 /// directory's value is its entries' names, as on Linux.
 void record_directory_query(NTSTATUS status,
                             HANDLE directory,
-                            const UNICODE_STRING* file_name) {
+                            const UNICODE_STRING* file_name,
+                            const IO_STATUS_BLOCK* io_status_block,
+                            const void* information,
+                            ULONG information_class) {
   if (g_recording || g_root_prefix_lower.empty()) {
     return;
   }
@@ -553,11 +755,22 @@ void record_directory_query(NTSTATUS status,
       }
       *path += pattern;
       if (beneath(*path, g_root_final_prefix_lower)) {
-        log_look(*path);
+        // One pending may yet find it or not. There being no more files says
+        // nothing new, as an earlier query found it.
+        if (status == k_status_pending) {
+          log_look(*path, k_changed);
+        } else if (NT_SUCCESS(status)) {
+          log_look(*path, seen_in_directory(directory, *file_name, information,
+                                            io_status_block->Information,
+                                            information_class));
+        } else {
+          log_look(*path,
+                   status == k_status_no_such_file ? k_missing : k_unknown);
+        }
       }
     } else if (to_lower(*path) + L'\\' == g_root_final_prefix_lower ||
                beneath(*path, g_root_final_prefix_lower)) {
-      log_look(*path, true);
+      log_look(*path, k_directory, true);
     }
   }
   g_recording = false;
@@ -578,7 +791,8 @@ NTSTATUS NTAPI HookedNtQueryDirectoryFile(HANDLE file_handle,
       file_handle, event, apc_routine, apc_context, io_status_block,
       file_information, length, file_information_class, return_single_entry,
       file_name, restart_scan);
-  record_directory_query(status, file_handle, file_name);
+  record_directory_query(status, file_handle, file_name, io_status_block,
+                         file_information, file_information_class);
   return status;
 }
 
@@ -595,7 +809,8 @@ NTSTATUS NTAPI HookedNtQueryDirectoryFileEx(HANDLE file_handle,
   const NTSTATUS status = TrueNtQueryDirectoryFileEx(
       file_handle, event, apc_routine, apc_context, io_status_block,
       file_information, length, file_information_class, query_flags, file_name);
-  record_directory_query(status, file_handle, file_name);
+  record_directory_query(status, file_handle, file_name, io_status_block,
+                         file_information, file_information_class);
   return status;
 }
 

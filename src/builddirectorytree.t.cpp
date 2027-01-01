@@ -4057,6 +4057,159 @@ TEST_F(BuildDirectoryTreeCacheTest, ABuildOutOfDateAsItEndsIsNotRecorded) {
   EXPECT_EQ(builds.runs(), 2);
 }
 
+// Forwards to another tree, but never tells of a change, as if each were still
+// on its way.
+class SilentTree : public ForwardingTree {
+ public:
+  using ForwardingTree::ForwardingTree;
+
+  [[nodiscard]] Subscription subscribe_to_changes(
+      const std::function<void(const DirectoryTreeDiff&)>& /*callback*/)
+      const override {
+    return Subscription([] {});
+  }
+};
+
+// @a path as a command looking at it in @a source now sees it.
+Input looked_at(const InMemoryDirectoryTree& source, const Path& path) {
+  const std::expected<EntryInfo, std::error_code> info =
+      DirectoryTreeUtil::status(source, path);
+  if (!info.has_value()) {
+    return {path, false, Seen{.kind = Seen::Kind::missing}};
+  }
+  if (const auto* const file = std::get_if<FileInfo>(&*info)) {
+    return {path, false,
+            Seen{.kind = Seen::Kind::file,
+                 .mtime = file->mtime,
+                 .size = file->size}};
+  }
+  return {path, false, Seen{.kind = Seen::Kind::directory}};
+}
+
+// As AnInputEditedDuringAFirstBuildIsNotLost, but the run ends before it hears
+// of the change, whatever it was.
+TEST_F(BuildDirectoryTreeCacheTest, AChangeNotHeardOfBeforeExitIsNotLost) {
+  const auto written = std::chrono::file_clock::now();
+  const std::vector<std::pair<std::string, std::function<void()>>> changes = {
+      {"edited",
+       [&] {
+         source.write_file("input.txt", "new",
+                           written + std::chrono::seconds(1));
+       }},
+      {"replaced by an older file",
+       [&] {
+         source.write_file("input.txt", "new", written - std::chrono::hours(1));
+       }},
+      {"resized with the same mtime",
+       [&] { source.write_file("input.txt", "newer", written); }},
+      {"deleted", [&] { source.remove("input.txt"); }},
+      {"created", [&] { source.write_file("missing.txt", "new"); }},
+  };
+  write_manifest("@/output.txt = run build %out\n");
+  for (const auto& [name, change] : changes) {
+    SCOPED_TRACE(name);
+    source.write_file("input.txt", "old", written);
+    int runs = 0;
+    {
+      const SilentTree silent(source);
+      const BuildDirectoryTree tree(
+          silent,
+          edited_during_first(runs,
+                              {looked_at(source, "input.txt"),
+                               looked_at(source, "missing.txt")},
+                              change),
+          {}, &reopen());
+      EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+      EXPECT_TRUE(recorded().empty());
+    }
+
+    const BuildDirectoryTree tree(
+        source, counting_with_inputs(runs, {"input.txt", "missing.txt"}), {},
+        &reopen());
+    EXPECT_EQ(read_output(tree, "output.txt"), "build 2");
+  }
+}
+
+// Even if all the command saw of a file was that it was there.
+TEST_F(BuildDirectoryTreeCacheTest, AFileFoundThenDeletedUnheardOfIsNotLost) {
+  source.write_file("input.txt", "old");
+  write_manifest("@/output.txt = run build %out\n");
+  const Input found("input.txt", false, Seen{.kind = Seen::Kind::present});
+  int runs = 0;
+  EXPECT_EQ(first_run(counting_with_inputs(runs, {found}), {"output.txt"}),
+            (std::vector<std::string>{"build 1"}));
+  EXPECT_EQ(recorded(), (std::vector<Path>{"output.txt"}));
+
+  source.write_file("input.txt", "new");
+  const SilentTree silent(source);
+  int edited_runs = 0;
+  const BuildDirectoryTree tree(
+      silent,
+      edited_during_first(edited_runs, {found},
+                          [this] { source.remove("input.txt"); }),
+      {}, &reopen());
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+  EXPECT_EQ(edited_runs, 1);
+  EXPECT_TRUE(recorded().empty());
+}
+
+// Nor does such a build leave the record of an earlier one behind.
+TEST_F(BuildDirectoryTreeCacheTest, AChangeNotHeardOfLeavesNoOlderRecord) {
+  source.write_file("input.txt", "v1");
+  write_manifest("@/output.txt = run build %out\n");
+  int runs = 0;
+  EXPECT_EQ(
+      first_run(counting_with_inputs(runs, {"input.txt"}), {"output.txt"}),
+      (std::vector<std::string>{"build 1"}));
+  EXPECT_EQ(recorded(), (std::vector<Path>{"output.txt"}));
+
+  source.write_file("input.txt", "changed");
+  const SilentTree silent(source);
+  int edited_runs = 0;
+  const BuildDirectoryTree tree(
+      silent,
+      edited_during_first(
+          edited_runs, {looked_at(source, "input.txt")},
+          [this] { source.write_file("input.txt", "changed again"); }),
+      {}, &reopen());
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+  EXPECT_EQ(edited_runs, 1);
+  EXPECT_TRUE(recorded().empty());
+}
+
+// A build is kept if what it saw is still there, however lately written.
+TEST_F(BuildDirectoryTreeCacheTest, ABuildOfWhatIsStillThereIsKept) {
+  source.write_file("input.txt", "new",
+                    std::chrono::file_clock::now() + std::chrono::hours(1));
+  source.make_directory("src");
+  write_manifest("@/output.txt = run build %out\n");
+  const std::vector<Input> inputs = {looked_at(source, "input.txt"),
+                                     looked_at(source, "missing.txt"),
+                                     looked_at(source, "src")};
+  int runs = 0;
+  EXPECT_EQ(first_run(counting_with_inputs(runs, inputs), {"output.txt"}),
+            (std::vector<std::string>{"build 1"}));
+
+  const BuildDirectoryTree tree(source, counting_with_inputs(runs, inputs), {},
+                                &reopen());
+  EXPECT_EQ(read_output(tree, "output.txt"), "build 1");
+  EXPECT_EQ(runs, 1);
+}
+
+// A file that changed while the command was looking at it may not be what it
+// read, even if it is as it was again.
+TEST_F(BuildDirectoryTreeCacheTest, ABuildThatSawAnInputChangeIsNotKept) {
+  source.write_file("input.txt", "old");
+  write_manifest("@/output.txt = run build %out\n");
+  int runs = 0;
+  EXPECT_EQ(first_run(counting_with_inputs(
+                          runs, {Input("input.txt", false,
+                                       Seen{.kind = Seen::Kind::changed})}),
+                      {"output.txt"}),
+            (std::vector<std::string>{"build 1"}));
+  EXPECT_TRUE(recorded().empty());
+}
+
 TEST_F(BuildDirectoryTreeCacheTest, ADeletedInputRebuilds) {
   source.write_file("input.txt", "v1");
   write_manifest("@/output.txt = run build input.txt %out\n");

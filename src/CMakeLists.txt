@@ -153,7 +153,8 @@ if(BUILD_TESTING)
 
   # Disables the <target>_NOT_BUILT placeholder of a test binary not built.
   function(makebelieve_discover_tests target)
-    gtest_discover_tests(${target} PROPERTIES TIMEOUT 30)
+    # Listing tests can exceed the default 5 seconds on a busy CI runner.
+    gtest_discover_tests(${target} DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 30)
     if(MAKEBELIEVE_SKIP_UNBUILT_TESTS)
       set(skip_file "${CMAKE_CURRENT_BINARY_DIR}/${target}_skip_unbuilt.cmake")
       file(CONFIGURE OUTPUT "${skip_file}" CONTENT
@@ -181,6 +182,7 @@ if(BUILD_TESTING)
   makebelieve_add_test(dependencygraph)
   makebelieve_add_test(dependencyindex)
   makebelieve_add_test(filesystemutil)
+  makebelieve_add_test(input)
   makebelieve_add_test(manifest)
   makebelieve_add_test(osbuildprocesstracker)
   makebelieve_add_test(path)

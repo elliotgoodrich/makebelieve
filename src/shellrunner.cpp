@@ -241,6 +241,26 @@ std::error_code copy_into(const std::filesystem::path& from,
                             : source.error();
 }
 
+// What copying @a file, just opened from @a path, sees there.
+Seen seen_in(const OpenedFile& file, const std::filesystem::path& path) {
+#ifdef _WIN32
+  // The source tree stamps a symlink as itself here, which says nothing of the
+  // file it leads to.
+  std::error_code ec;
+  if (std::filesystem::is_symlink(path, ec)) {
+    return Seen{.kind = Seen::Kind::changed};
+  }
+#else
+  (void)path;  // the source tree follows a symlink, as opening it does
+#endif
+  return file.stat()
+      .transform([](const FileInfo& info) {
+        return Seen{
+            .kind = Seen::Kind::file, .mtime = info.mtime, .size = info.size};
+      })
+      .value_or(Seen{.kind = Seen::Kind::changed});
+}
+
 // Moves the file @a written, which a `run` command left at %out, to @a kept,
 // or says why it could not - that there is no file there, say. A symlink
 // left there is taken for the file it names, whose bytes are copied, as a
@@ -293,7 +313,7 @@ std::vector<Input> relativize(const std::vector<ProcessInput>& inputs,
     if (normal.begin() != normal.end() && *normal.begin() == "..") {
       continue;  // escapes the root
     }
-    result.emplace_back(normal.native(), input.listed);
+    result.emplace_back(normal.native(), input.listed, input.seen);
   }
   return result;
 }
@@ -379,18 +399,27 @@ exec::task<BuildResult> detail::run_shell_command(
     const Path source = command.text;
     const std::filesystem::path source_path =
         working_directory / source.native();
+    const std::expected<std::shared_ptr<const OpenedFile>, std::error_code>
+        file = OpenedFileUtil::open(source_path);
+    // Of the very file copied, before any of it is.
+    const std::optional<Seen> seen =
+        file.has_value() ? std::optional(seen_in(**file, source_path))
+                         : std::nullopt;
     // The reader sees the output, so the source's own error - that it does
     // not exist, say - would read as being about the output. The source is
     // still its input, so creating or fixing it retries the copy: a tracer
     // records only the files that opened, so nothing else would.
-    if (const std::error_code error = copy_into(source_path, kept)) {
+    if (const std::error_code error =
+            file.has_value() ? DirectoryTreeUtil::write_file(kept, **file)
+                             : file.error()) {
       co_return std::unexpected(BuildFailure(
           make_error_code(BuildError::copy_source_unreadable), {source},
           with_reason({}, std::format("cannot copy [{}]: {}", source,
                                       explain(error, source_path).message()))));
     }
     discard_kept.dismiss();
-    co_return BuildOutput{.content = std::move(kept), .inputs = {source}};
+    co_return BuildOutput{.content = std::move(kept),
+                          .inputs = {Input(source, false, seen)}};
   }
 
   // A `run` command has its file's path substituted in for %out, and its
