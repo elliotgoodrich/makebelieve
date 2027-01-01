@@ -5,6 +5,7 @@
 #include "directorytreeutil.hpp"
 #include "filesystemutil.hpp"
 #include "iocontext.hpp"
+#include "nativehandlepoller.hpp"
 #include "path.hpp"
 #include "pathmap.hpp"
 #include "processinfo.hpp"
@@ -226,6 +227,8 @@ class VirtualFileSystem::Impl {
   // Where notifier passes run.
   exec::static_thread_pool::scheduler m_scheduler;
   fuse_session* m_fuse = nullptr;
+  // What m_loop waits for requests with, so that teardown can wake it.
+  NativeHandlePoller m_poller;
   std::thread m_loop;
   stdexec::inplace_stop_source m_request_stop;
   stdexec::counting_scope m_requests;
@@ -370,10 +373,15 @@ class VirtualFileSystem::Impl {
                       "any, says more)",
                       m_mountpoint.string(), k_fuse_device));
     }
+    // Nonblocking, so that serve() only ever waits in the poller.
+    const int device = fuse_session_fd(m_fuse);
+    ::fcntl(device, F_SETFL, ::fcntl(device, F_GETFL) | O_NONBLOCK);
+    const NativeHandlePoller::Token watch = m_poller.add(device, this);
+
     // A single dispatcher suffices: waiting requests retain their reply handle,
     // not this thread. Completions can reply concurrently from coroutine
     // workers.
-    m_loop = std::thread([this] { fuse_session_loop(m_fuse); });
+    m_loop = std::thread([this, watch] { serve(watch); });
 
     // The subscription is taken last so no change can arrive before there is a
     // mount to poke.
@@ -399,11 +407,16 @@ class VirtualFileSystem::Impl {
     if (m_fuse) {
       m_request_stop.request_stop();
       stdexec::sync_wait(m_requests.join());
+      // The loop is stopped first, as unmounting would not stop it while
+      // anything, such as a shell whose working directory is in the mount,
+      // keeps the filesystem in use. Unmounting then closes the last reference
+      // to the FUSE device, which fails whatever is still asked of the mount.
       fuse_session_exit(m_fuse);
-      fuse_session_unmount(m_fuse);
+      m_poller.wake();
       if (m_loop.joinable()) {
         m_loop.join();
       }
+      fuse_session_unmount(m_fuse);
       fuse_session_destroy(m_fuse);
     }
 
@@ -420,6 +433,29 @@ class VirtualFileSystem::Impl {
   Impl& operator=(Impl&&) = delete;
 
  private:
+  // Serves requests until the session exits, waiting for them with @a watch,
+  // the FUSE device's registration, which it then removes. Used over
+  // fuse_session_loop(), which blocks reading the FUSE device, where only a
+  // request or the end of the filesystem reaches it.
+  void serve(NativeHandlePoller::Token watch) {
+    fuse_buf buffer{};
+    std::array<void*, NativeHandlePoller::max_ready> ready{};
+    while (!fuse_session_exited(m_fuse)) {
+      const int received = fuse_session_receive_buf(m_fuse, &buffer);
+      if (received > 0) {
+        fuse_session_process_buf(m_fuse, &buffer);
+      } else if (received == -EAGAIN) {
+        if (!m_poller.wait(ready).empty()) {
+          m_poller.rearm(watch);
+        }
+      } else if (received != -EINTR) {
+        break;
+      }
+    }
+    m_poller.remove(watch);
+    std::free(buffer.mem);
+  }
+
   // The libfuse callback that calls Member, replying with any exception.
   template <auto Member>
   struct Bridge;
