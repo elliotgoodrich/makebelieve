@@ -1026,6 +1026,26 @@ class VirtualFileSystem : public ::testing::Test {
   }
   void unmount() { m_vfs.reset(); }
 
+  // Unmounts while the caller holds something in the mount, which @a release
+  // lets go of, expecting not to have to wait for that.
+  void expect_unmount_does_not_wait(const std::function<void()>& release) {
+    std::promise<void> done;
+    std::future<void> finished = done.get_future();
+    std::jthread teardown([&] {
+      unmount();
+      done.set_value();
+    });
+    const bool unblocked =
+        finished.wait_for(k_timeout) == std::future_status::ready;
+    // Releasing it is what lets a stuck teardown finish, so the test can end
+    // either way. Should it still hang, ctest's per-test timeout bounds it.
+    release();
+    teardown.join();
+
+    EXPECT_TRUE(unblocked) << "teardown waited on a handle it does not own";
+    EXPECT_FALSE(std::filesystem::exists(mountpoint()));
+  }
+
   makebelieve::InMemoryDirectoryTree& tree() { return m_tree; }
   const std::filesystem::path& scratch() const { return m_scratch; }
   const std::filesystem::path& mountpoint() const { return m_mountpoint; }
@@ -2230,22 +2250,25 @@ TEST_F(VirtualFileSystem, TeardownIsNotBlockedByAnOpenHandle) {
   mount();
   std::ifstream held(mountpoint() / "a.txt", std::ios::binary);
   ASSERT_TRUE(held);
-
-  std::promise<void> done;
-  std::future<void> finished = done.get_future();
-  std::jthread teardown([&] {
-    unmount();
-    done.set_value();
-  });
-  const bool unblocked =
-      finished.wait_for(k_timeout) == std::future_status::ready;
-  // Releasing the handle is what lets a stuck teardown finish, so the test can
-  // end either way. Should it still hang, ctest's per-test timeout bounds it.
-  held.close();
-  teardown.join();
-
-  EXPECT_TRUE(unblocked) << "teardown waited on a handle it does not own";
-  EXPECT_FALSE(std::filesystem::exists(mountpoint()));
+  expect_unmount_does_not_wait([&] { held.close(); });
 }
+
+#ifndef _WIN32
+// As above, for what holds the filesystem without a descriptor of this process:
+// another process, a working directory or, simplest to arrange, a mapping.
+// Unless root, libfuse unmounts from a child process, and that child closing
+// the descriptor it inherits above sends a request, which can hide that
+// teardown waits for one.
+TEST_F(VirtualFileSystem, TeardownIsNotBlockedByAMapping) {
+  tree().write_file("a.txt", "abc");
+  mount();
+  const int fd = ::open((mountpoint() / "a.txt").c_str(), O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(fd, 0) << std::strerror(errno);
+  void* const view = ::mmap(nullptr, 3, PROT_READ, MAP_PRIVATE, fd, 0);
+  ::close(fd);
+  ASSERT_NE(view, MAP_FAILED) << std::strerror(errno);
+  expect_unmount_does_not_wait([view] { ::munmap(view, 3); });
+}
+#endif
 
 }  // namespace
