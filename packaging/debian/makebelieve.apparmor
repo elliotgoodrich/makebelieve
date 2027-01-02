@@ -1,0 +1,11 @@
+# Confines nothing. Commands are traced from within a user namespace, which
+# Ubuntu lets only programs with a profile that allows it make use of.
+
+abi <abi/4.0>,
+include <tunables/global>
+
+profile makebelieve /usr/bin/makebelieve flags=(unconfined) {
+  userns,
+
+  include if exists <local/makebelieve>
+}

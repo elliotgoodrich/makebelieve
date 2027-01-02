@@ -2,11 +2,28 @@
 # to MSVC's /std:c++latest (MSVC ships no stable /std:c++23) is reliable from
 # 3.25 on.
 cmake_minimum_required(VERSION 3.25)
+
+set(MAKEBELIEVE_VERSION "0.0.0" CACHE STRING
+  "Version being built: X.Y.Z or X.Y.Z-suffix, with or without a leading v")
+string(REGEX REPLACE "^v" "" MAKEBELIEVE_VERSION "${MAKEBELIEVE_VERSION}")
+if(NOT MAKEBELIEVE_VERSION MATCHES "^([0-9]+\\.[0-9]+\\.[0-9]+)(-[0-9A-Za-z.-]+)?$")
+  message(FATAL_ERROR "MAKEBELIEVE_VERSION [${MAKEBELIEVE_VERSION}] is not a version")
+endif()
+
 # C only for SQLite, which ships as one C source file.
-project(makebelieve LANGUAGES C CXX)
+project(makebelieve
+  VERSION "${CMAKE_MATCH_1}"
+  DESCRIPTION "A demand-driven build system exposed as a filesystem"
+  HOMEPAGE_URL "https://github.com/elliotgoodrich/makebelieve"
+  LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+# Link the CRT statically, as a machine makebelieve is installed on may not have
+# its DLLs. Shipping them beside the binaries would not do, as makebelievehook
+# is loaded into other programs, which look for DLLs in their own directories.
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 # Unused; makes a compiler update change every compile command for trimja.
 string(MAKE_C_IDENTIFIER "${CMAKE_CXX_COMPILER_ID}_${CMAKE_CXX_COMPILER_VERSION}" _toolchain)
@@ -125,9 +142,8 @@ if(BUILD_TESTING)
     URL https://github.com/google/googletest/archive/refs/tags/v1.17.0.tar.gz
     URL_HASH SHA256=65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c
   )
-  # Make GoogleTest link the same dynamic CRT this project builds with
-  # (/MDd, /MD). Its default is the static CRT, and mixing the two is a hard
-  # link error on MSVC - the single most common way a first gtest build fails.
+  # Stops GoogleTest picking a CRT itself, so that it links the one chosen by
+  # CMAKE_MSVC_RUNTIME_LIBRARY above. Mixing two is a hard link error on MSVC.
   set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
   # Nothing uses GoogleMock, and building it compiles gtest-all.cc twice more.
   set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
@@ -152,11 +168,11 @@ if(MAKEBELIEVE_BUILD_BENCHMARKS)
   set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
   set(BENCHMARK_INSTALL_DOCS OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(benchmark)
-  # As for GoogleTest above: link the dynamic CRT this project builds with
-  # (/MDd, /MD). Benchmark has no switch like gtest_force_shared_crt, so its
-  # targets are pinned to it directly.
+  # As for GoogleTest above, link the CRT this project builds with. Benchmark
+  # has no switch like gtest_force_shared_crt, so its targets are pinned to it
+  # directly.
   set_property(TARGET benchmark benchmark_main PROPERTY
-    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    MSVC_RUNTIME_LIBRARY "${CMAKE_MSVC_RUNTIME_LIBRARY}")
 endif()
 
 set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
@@ -264,6 +280,7 @@ if(WIN32)
 endif()
 
 add_subdirectory(src)
+add_subdirectory(packaging)
 
 if(BUILD_TESTING)
   # Add experiments

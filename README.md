@@ -98,4 +98,28 @@ for notifications when a file changes and react accordingly. For example,
 a static website generator where the browser can reload when a file is
 updated.
 
+## Install
+
+Download the package for your platform from the
+[releases page](https://github.com/elliotgoodrich/makebelieve/releases):
+
+* **Windows**: run the `.exe`, which adds **makebelieve** to the `PATH`
+  and installs [WinFsp](https://github.com/winfsp/winfsp) if it is missing.
+  The `.zip` has only the binaries, so install WinFsp yourself with
+  `winget install WinFsp.WinFsp`.
+* **Ubuntu 24.04**: `sudo apt install ./makebelieve-<version>-Linux.deb`. For
+  other distributions with glibc 2.38 and GCC 14's libstdc++ or newer, extract
+  the `.tar.gz` and install libfuse 3 (`libfuse3.so.3`) and `fusermount3`.
+  On Ubuntu use the `.deb`, as builds need the AppArmor profile it installs.
+
+Check it works by running `makebelieve --version`. To verify that a download was
+built by this repository, run
+
+```sh
+$ gh attestation verify <file> --repo elliotgoodrich/makebelieve
+```
+
+On Windows **makebelieve** uses WinFsp - Windows File System Proxy, Copyright
+(C) Bill Zissimopoulos, <https://github.com/winfsp/winfsp>.
+
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for build and test instructions.

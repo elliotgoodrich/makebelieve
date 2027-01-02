@@ -1054,7 +1054,6 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID /*reserved*/) {
 
   if (reason == DLL_PROCESS_ATTACH) {
     ::DetourRestoreAfterWith();
-    ::DisableThreadLibraryCalls(hinst);
     g_test_failure = environment_variable(TraceStatus::k_test_failure_var);
     if (g_test_failure == TraceStatus::k_fail_absent) {
       return TRUE;

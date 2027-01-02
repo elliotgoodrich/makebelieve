@@ -144,6 +144,8 @@ endif()
 
 add_executable(makebelieve makebelieve.m.cpp)
 target_link_libraries(makebelieve PRIVATE makebelieve_core)
+target_compile_definitions(makebelieve PRIVATE
+  "MAKEBELIEVE_VERSION=\"${MAKEBELIEVE_VERSION}\"")
 makebelieve_apply_clang_tidy(makebelieve)
 
 if(BUILD_TESTING)

@@ -1,0 +1,128 @@
+name: Release
+on:
+  release:
+    types: [published]
+  # These build and test the packages, as version 0.0.0, without releasing them.
+  pull_request:
+    paths: [packaging/**, .github/workflows/release.yaml]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04,   c: gcc-14, cpp: g++-14}
+          - {os: windows-latest, c: cl,     cpp: cl}
+    name: Package (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ github.event.release.tag_name || '0.0.0' }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: >
+        sudo apt-get update && sudo apt-get install -y --no-install-recommends
+        libfuse3-dev pkg-config
+    - name: Install WinFsp
+      if: runner.os == 'Windows'
+      run: choco install winfsp -y --no-progress
+    # An installer from the standard NSIS can't add to a PATH of more than 1023
+    # characters. large-strings raises that to 8191.
+    - name: Install NSIS
+      if: runner.os == 'Windows'
+      uses: nsis-dev/setup-nsis@99783963764acafc24a5e3335ddfce26d03c20a2 # v1.2.1
+      with:
+        version: '3.13'
+        large-strings: true
+    # The unit and integration tests have already run on main, in ci.yaml.
+    - name: Configure CMake
+      run: >
+        cmake -B build
+        -DCMAKE_C_COMPILER=${{ matrix.c }}
+        -DCMAKE_CXX_COMPILER=${{ matrix.cpp }}
+        -DCMAKE_BUILD_TYPE=Release
+        -DBUILD_TESTING=OFF
+        "-DMAKEBELIEVE_VERSION=$env:VERSION"
+    - name: Build
+      run: cmake --build build --config Release --parallel
+    - name: Package
+      run: >
+        cpack --config build/CPackConfig.cmake -C Release -B packages
+        -D "CPACK_NSIS_EXECUTABLE=$env:NSISDIR/makensis.exe"
+    # With user namespaces restricted, as they are by default, so that the
+    # package has to bring an AppArmor profile that allows them.
+    - name: Install package
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+        sudo apt-get install -y ./packages/*.deb
+    # Without the WinFsp it was built against, so that the installer has to
+    # install its own.
+    - name: Install package
+      if: runner.os == 'Windows'
+      run: |
+        choco uninstall winfsp -y --no-progress
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $installer = Get-Item packages/*-win64.exe
+        $process = Start-Process $installer -ArgumentList /S -Wait -PassThru
+        if ($process.ExitCode -ne 0) { throw "installer exited with $($process.ExitCode)" }
+        $bin = "$env:ProgramFiles\makebelieve\bin"
+        $path = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+        if (($path -split ';') -notcontains $bin) { throw "[$bin] is not in PATH [$path]" }
+        $bin >> $env:GITHUB_PATH
+    - name: Test package
+      working-directory: examples/basic
+      run: |
+        $expected = "makebelieve $($env:VERSION -replace '^v')"
+        $actual = makebelieve --version | Select-Object -First 1
+        if ($actual -ne $expected) { throw "expected [$expected], got [$actual]" }
+        makebelieve build "$env:RUNNER_TEMP/build" --output "$env:RUNNER_TEMP/dist"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Get-ChildItem -Recurse "$env:RUNNER_TEMP/dist"
+    - name: Upload packages
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: package-${{ matrix.os }}
+        if-no-files-found: error
+        path: |
+          packages/makebelieve-*.exe
+          packages/makebelieve-*.zip
+          packages/makebelieve-*.deb
+          packages/makebelieve-*.tar.gz
+
+  release:
+    if: github.event_name == 'release'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      # Both for attest-build-provenance.
+      id-token: write
+      attestations: write
+    steps:
+    - name: Download packages
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: package-*
+        path: packages
+        merge-multiple: true
+    - name: Attest build provenance
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      with:
+        subject-path: packages/*
+    - name: Upload release assets
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ github.event.release.tag_name }}
+      run: gh release upload "$TAG" packages/* --repo "$GITHUB_REPOSITORY"

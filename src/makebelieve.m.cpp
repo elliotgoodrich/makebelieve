@@ -74,21 +74,33 @@ void raise_open_file_limit() {
 #endif
 }
 
-int usage(const char* program) {
+int usage() {
   std::println(
       stderr,
-      "usage: {0} mount [-j <builds>] [--build=requested|predicted|all]\n"
+      "usage: makebelieve mount [-j <builds>] "
+      "[--build=requested|predicted|all]\n"
       "                [--unread-timeout=<seconds>] <directory>\n"
-      "       {0} unmount <directory>\n"
-      "       {0} build [-j <builds>] <directory> --output <outdir>\n"
-      "       {0} deps [-i|--invert] [--depth <n>] "
+      "       makebelieve unmount <directory>\n"
+      "       makebelieve build [-j <builds>] <directory> --output <outdir>\n"
+      "       makebelieve deps [-i|--invert] [--depth <n>] "
       "[--prefix <indent|depth|none>]\n"
       "            [--charset <utf8|ascii>] [--no-dedupe] [--all]\n"
       "            <directory> <path>...\n"
+      "       makebelieve --version\n"
       "outputs are served at <directory>/mount and kept in\n"
-      "<directory>/.makebelieve; options may also follow the directory",
-      program);
+      "<directory>/.makebelieve; options may also follow the directory");
   return 1;
+}
+
+int version() {
+  std::println("makebelieve {}", MAKEBELIEVE_VERSION);
+#ifdef _WIN32
+  // WinFsp's license requires this notice in the user interface.
+  std::println(
+      "\nWinFsp - Windows File System Proxy, Copyright (C) Bill "
+      "Zissimopoulos\nhttps://github.com/winfsp/winfsp");
+#endif
+  return 0;
 }
 
 // Where the outputs of the build directory @a directory are served.
@@ -870,8 +882,11 @@ int main(int argc, char** argv) {
     }
     char** argv = pointers.data();
 #endif
+    if (argc == 2 && std::string_view(argv[1]) == "--version") {
+      return version();
+    }
     if (argc < 3) {
-      return usage(argv[0]);
+      return usage();
     }
 
     const std::string_view command = argv[1];
@@ -880,7 +895,7 @@ int main(int argc, char** argv) {
           std::span<char* const>(argv, static_cast<std::size_t>(argc))
               .subspan(2));
       if (!options.has_value()) {
-        return usage(argv[0]);
+        return usage();
       }
       return mount(*options);
     }
@@ -889,7 +904,7 @@ int main(int argc, char** argv) {
           std::span<char* const>(argv, static_cast<std::size_t>(argc))
               .subspan(2));
       if (!options.has_value()) {
-        return usage(argv[0]);
+        return usage();
       }
       return build(*options);
     }
@@ -901,11 +916,11 @@ int main(int argc, char** argv) {
           std::span<char* const>(argv, static_cast<std::size_t>(argc))
               .subspan(2));
       if (!options.has_value()) {
-        return usage(argv[0]);
+        return usage();
       }
       return deps(*options);
     }
-    return usage(argv[0]);
+    return usage();
   } catch (const std::exception& error) {
     // Best-effort: a failure to report the failure has nowhere left to go.
     try {
