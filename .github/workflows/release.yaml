@@ -2,7 +2,9 @@ name: Release
 on:
   release:
     types: [published]
-  # Builds and tests the packages, as version 0.0.0, without releasing them.
+  # These build and test the packages, as version 0.0.0, without releasing them.
+  pull_request:
+    paths: [packaging/**, .github/workflows/release.yaml]
   workflow_dispatch:
 permissions:
   contents: read
