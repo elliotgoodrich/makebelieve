@@ -125,3 +125,23 @@ discards that specific write (see the comment above `is_self_request` in
 write to the file - try `echo x > /tmp/fuse-mnt/time.txt`, it fails with
 `Permission denied`. If nothing reads the file, no write gets scheduled
 and the heartbeat stops on its own.
+
+## Creating a release
+
+1. [Draft a new release](https://github.com/elliotgoodrich/makebelieve/releases/new)
+   with a new tag of the form `vA.B.C`, or `vA.B.C-rc1` for a pre-release,
+   targeting `main`.
+2. Generate the release notes and click **Publish release**.
+
+`release.yaml` then builds the packages, installs and tests them, and attaches
+them to the release. To try it without releasing anything, run the workflow by
+hand from the **Actions** tab, which leaves the packages as artifacts of the run.
+
+To build the packages locally, run this after a Release build. On Windows it
+needs [NSIS](https://nsis.sourceforge.io/). Releases use its `strlen_8192` build,
+as installers from the standard one can't add to a `PATH` of more than 1023
+characters:
+
+```sh
+cpack --config build/CPackConfig.cmake -C Release -B packages
+```
