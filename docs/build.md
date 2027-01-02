@@ -37,4 +37,6 @@ to find the outputs it declares, but a `requested` one is not itself copied.
 `<outdir>` is created if it does not exist, must be empty if it does, and
 must not overlap the source directory or `<directory>`. `-j <builds>`
 limits builds as it does for `mount`, and options may follow the
-directory: `makebelieve build <directory> -j 2 --output=<outdir>`.
+directory: `makebelieve build <directory> -j 2 --output=<outdir>`. As for
+`mount`, a manifest [elsewhere](mount.md) goes before the directory:
+`makebelieve build <manifest> <directory> --output <outdir>`.

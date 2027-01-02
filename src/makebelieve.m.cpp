@@ -78,13 +78,15 @@ int usage(const char* program) {
   std::println(
       stderr,
       "usage: {0} mount [-j <builds>] [--build=requested|predicted|all]\n"
-      "                [--unread-timeout=<seconds>] <directory>\n"
+      "                [--unread-timeout=<seconds>] [<manifest>] <directory>\n"
       "       {0} unmount <directory>\n"
-      "       {0} build [-j <builds>] <directory> --output <outdir>\n"
+      "       {0} build [-j <builds>] [<manifest>] <directory> "
+      "--output <outdir>\n"
       "       {0} deps [-i|--invert] [--depth <n>] "
       "[--prefix <indent|depth|none>]\n"
       "            [--charset <utf8|ascii>] [--no-dedupe] [--all]\n"
       "            <directory> <path>...\n"
+      "<manifest> is build.makebelieve in the current directory if not given;\n"
       "outputs are served at <directory>/mount and kept in\n"
       "<directory>/.makebelieve; options may also follow the directory",
       program);
@@ -133,10 +135,40 @@ bool parse_jobs(std::string_view text, unsigned& jobs) {
   return error == std::errc() && end == text.data() + text.size() && jobs != 0;
 }
 
-// How `mount` was asked to serve.
-struct MountOptions {
+// Which manifest to build, and where.
+struct Location {
+  // The manifest, whose directory is the source.
+  std::string_view manifest = BuildDirectoryTree::k_default_manifest;
   // Holds the mount and the cache.
   const char* directory = nullptr;
+
+  // Reads @a positional, the arguments that are not options, as the directory
+  // or the manifest and then the directory, returning whether they are either.
+  bool parse(std::span<const char* const> positional) {
+    if (positional.empty() || positional.size() > 2) {
+      return false;
+    }
+    if (positional.size() == 2) {
+      manifest = positional.front();
+    }
+    directory = positional.back();
+    return true;
+  }
+
+  [[nodiscard]] std::filesystem::path manifest_path() const {
+    return std::filesystem::absolute(FileSystemUtil::path_from_utf8(manifest))
+        .lexically_normal();
+  }
+
+  [[nodiscard]] std::filesystem::path directory_path() const {
+    return std::filesystem::absolute(FileSystemUtil::path_from_utf8(directory))
+        .lexically_normal();
+  }
+};
+
+// How `mount` was asked to serve.
+struct MountOptions {
+  Location location;
   // At most this many builds hold a permit at once; one per core if 0.
   unsigned jobs = 0;
   // When to build outputs with no `%build` of their own; `predicted` if not
@@ -148,12 +180,13 @@ struct MountOptions {
 };
 
 // Reads `mount`'s arguments - @a args, those after the command - or nothing if
-// they are not one directory and options, each given at most once, with
-// `--unread-timeout` only for `predicted`.
+// they are not a directory, perhaps after a manifest, and options, each given
+// at most once, with `--unread-timeout` only for `predicted`.
 std::optional<MountOptions> parse_mount(std::span<char* const> args) {
   constexpr std::string_view k_build_option = "--build=";
   constexpr std::string_view k_unread_timeout_option = "--unread-timeout=";
   MountOptions options;
+  std::vector<const char*> positional;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view arg = args[i];
     if (arg == "-j") {
@@ -179,13 +212,13 @@ std::optional<MountOptions> parse_mount(std::span<char* const> args) {
         return std::nullopt;
       }
       options.unread_timeout = std::chrono::seconds(seconds);
-    } else if (arg.starts_with('-') || options.directory != nullptr) {
+    } else if (arg.starts_with('-')) {
       return std::nullopt;
     } else {
-      options.directory = args[i];
+      positional.push_back(args[i]);
     }
   }
-  if (options.directory == nullptr ||
+  if (!options.location.parse(positional) ||
       (options.unread_timeout.has_value() &&
        options.build.value_or(BuildMode::predicted) != BuildMode::predicted)) {
     return std::nullopt;
@@ -209,15 +242,15 @@ struct Serving {
   std::stop_token watch_failed;
 };
 
-// Mounts the outputs of the manifest in the current directory from the build
-// directory @a directory_arg, building with at most @a jobs builds holding a
-// permit at once (one per core if 0), each output when its `%build` or else
-// @a mode - and for `predicted` @a unread_timeout - say. Once the mount is up,
-// calls @a served and returns what it does once the mount is torn down. @a
-// served may start a thread in the `std::optional<std::jthread>` it is given,
-// which is joined only after the mount is torn down - so a call it makes
-// through the mount is cancelled then, not waited out.
-int serve(const char* directory_arg,
+// Mounts the outputs of the manifest at @a location from its build directory,
+// building with at most @a jobs builds holding a permit at once (one per core
+// if 0), each output when its `%build` or else @a mode - and for `predicted` @a
+// unread_timeout - say. Once the mount is up, calls @a served and returns what
+// it does once the mount is torn down. @a served may start a thread in the
+// `std::optional<std::jthread>` it is given, which is joined only after the
+// mount is torn down - so a call it makes through the mount is cancelled then,
+// not waited out.
+int serve(const Location& location,
           unsigned jobs,
           BuildMode mode,
           std::chrono::milliseconds unread_timeout,
@@ -247,19 +280,18 @@ int serve(const char* directory_arg,
   // up, below.
   UnmountChannel unmount_channel;
 
-  const std::filesystem::path source = std::filesystem::current_path();
-  const std::filesystem::path directory =
-      std::filesystem::absolute(FileSystemUtil::path_from_utf8(directory_arg))
-          .lexically_normal();
+  const std::filesystem::path manifest = location.manifest_path();
+  const std::filesystem::path source = manifest.parent_path();
+  const std::filesystem::path directory = location.directory_path();
 
   // It holds the mount and the cache, whose writes must not reach the source's
   // change notifications, nor be taken for what a build read.
   if (!FileSystemUtil::are_disjoint(directory, source)) {
     std::println(stderr,
                  "makebelieve: directory [{}] must not be, contain or be "
-                 "inside the source directory [{}], the one makebelieve was "
-                 "started in; serve from somewhere else, such as "
-                 "`makebelieve mount ../output`",
+                 "inside the source directory [{}], the one the manifest is "
+                 "in; serve from somewhere else, such as a directory beside "
+                 "it",
                  FileSystemUtil::path_to_utf8(directory),
                  FileSystemUtil::path_to_utf8(source));
     return 1;
@@ -321,7 +353,7 @@ int serve(const char* directory_arg,
         } catch (...) {  // NOLINT(bugprone-empty-catch)
         }
       },
-      mode, unread_timeout);
+      mode, unread_timeout, Path(manifest.filename().native()));
 
   // Joined only once the mount below is gone, which cancels whatever this
   // thread still waits on through it.
@@ -347,13 +379,13 @@ int serve(const char* directory_arg,
 // Serves the manifest's outputs as @a options asks, blocking until torn down.
 int mount(const MountOptions& options) {
   return serve(
-      options.directory, options.jobs,
+      options.location, options.jobs,
       options.build.value_or(BuildMode::predicted),
       options.unread_timeout.value_or(
           BuildDirectoryTree::k_default_unread_timeout),
       [&options](const Serving& serving, std::optional<std::jthread>&) {
         const auto directory =
-            FileSystemUtil::path_from_utf8(options.directory);
+            FileSystemUtil::path_from_utf8(options.location.directory);
         std::println(stderr,
                      "makebelieve serving [{}], press Ctrl+C or run "
                      "`makebelieve unmount {}` to stop",
@@ -371,8 +403,7 @@ int mount(const MountOptions& options) {
 
 // How `build` was asked to build.
 struct BuildOptions {
-  // Holds the mount and the cache.
-  const char* directory = nullptr;
+  Location location;
   // Where the outputs are copied to.
   const char* output = nullptr;
   // At most this many builds hold a permit at once; one per core if 0.
@@ -380,11 +411,13 @@ struct BuildOptions {
 };
 
 // Reads `build`'s arguments - @a args, those after the command - or nothing
-// if they are not one directory, `--output` and options, each given at most
-// once. `--output`'s value may be the next argument or follow an `=`.
+// if they are not a directory, perhaps after a manifest, `--output` and
+// options, each given at most once. `--output`'s value may be the next argument
+// or follow an `=`.
 std::optional<BuildOptions> parse_build(std::span<char* const> args) {
   constexpr std::string_view k_output_option = "--output";
   BuildOptions options;
+  std::vector<const char*> positional;
   for (std::size_t i = 0; i < args.size(); ++i) {
     const std::string_view arg = args[i];
     if (arg == "-j") {
@@ -408,13 +441,13 @@ std::optional<BuildOptions> parse_build(std::span<char* const> args) {
       if (*options.output == '\0') {
         return std::nullopt;
       }
-    } else if (arg.starts_with('-') || options.directory != nullptr) {
+    } else if (arg.starts_with('-')) {
       return std::nullopt;
     } else {
-      options.directory = args[i];
+      positional.push_back(args[i]);
     }
   }
-  if (options.directory == nullptr || options.output == nullptr) {
+  if (!options.location.parse(positional) || options.output == nullptr) {
     return std::nullopt;
   }
   return options;
@@ -606,11 +639,9 @@ std::size_t copy_outputs(const BuildDirectoryTree& tree,
 // stops early on Ctrl+C or `unmount`. Fails if any could not be copied -
 // because its build failed, say - or it stopped before they all were.
 int build(const BuildOptions& options) {
-  const std::filesystem::path source = std::filesystem::current_path();
-  const std::filesystem::path directory =
-      std::filesystem::absolute(
-          FileSystemUtil::path_from_utf8(options.directory))
-          .lexically_normal();
+  const std::filesystem::path source =
+      options.location.manifest_path().parent_path();
+  const std::filesystem::path directory = options.location.directory_path();
   const std::filesystem::path output =
       std::filesystem::absolute(FileSystemUtil::path_from_utf8(options.output))
           .lexically_normal();
@@ -638,7 +669,7 @@ int build(const BuildOptions& options) {
   }
 
   return serve(
-      options.directory, options.jobs, BuildMode::once,
+      options.location, options.jobs, BuildMode::once,
       BuildDirectoryTree::k_default_unread_timeout,
       [&options, &output](const Serving& serving,
                           std::optional<std::jthread>& background) {

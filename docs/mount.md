@@ -9,9 +9,22 @@ makebelieve mount <directory>
 
 The outputs are served at `<directory>/mount`, and what has been built is
 kept in the hidden `<directory>/.makebelieve` (see [Resuming](resuming.md)).
-`<directory>` must not overlap the source directory.
+`<directory>` must not overlap the source directory, the one the manifest is
+in.
 
-This runs in the foreground and serves the outputs until stopped, either
+To serve a manifest from anywhere else, or one that is not called
+`build.makebelieve`, give its path first:
+
+```sh
+makebelieve mount docs/build.makebelieve site
+```
+
+The manifest works as it does when served from its own directory: its source
+paths are relative to the directory it is in, and its commands run there.
+`<directory>` is relative to the current directory, so here `docs` and `site`
+are side by side.
+
+`mount` runs in the foreground and serves the outputs until stopped, either
 by Ctrl+C or, from another terminal, by:
 
 ```sh

@@ -36,6 +36,9 @@ given must be outside the source directory, so it can't live inside it as
 `./output`. It runs in the foreground until stopped, so run the commands below from
 another terminal (or background it with `&`).
 
+To serve a manifest from another directory, give its path first, as in
+`makebelieve mount docs/build.makebelieve site`.
+
 Nothing is built until a file is opened. Opening it runs the
 corresponding command, automatically collecting all dependencies, and
 waits for it to finish, so the first read already sees the output,

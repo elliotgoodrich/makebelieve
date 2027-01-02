@@ -58,9 +58,6 @@ namespace makebelieve {
 
 namespace {
 
-// The default entry point.
-constexpr std::string_view k_manifest_name = "build.makebelieve";
-
 // The content an output holds before it has ever been built: a single null
 // byte. Viewing a named char rather than a string literal keeps the length and
 // the storage in step (a `string_view("", 1)` reads as out-of-bounds).
@@ -454,12 +451,13 @@ struct LoadedManifest {
 // and built without failing.
 using GeneratedReader = std::function<std::optional<std::string>(const Path&)>;
 
-// Reads the manifest in @a source and, as its imports say, the files it
+// Reads the file @a manifest in @a source and, as its imports say, the files it
 // imports, and theirs - a generated manifest's text as @a read_generated
 // gives it, or else as @a last_good last had it. No manifest at all means no
 // rules.
 LoadedManifest load_manifest(
     const DirectoryTree& source,
+    const Path& manifest,
     const GeneratedReader& read_generated = {},
     const std::unordered_map<Path, std::string>& last_good = {}) {
   LoadedManifest loaded;
@@ -610,7 +608,7 @@ LoadedManifest load_manifest(
     return parsed.used_variables();
   };
 
-  std::vector<Path> chain = {k_manifest_name};
+  std::vector<Path> chain = {manifest};
   load(load, chain.front(), Manifest::Context{}, chain, nullptr);
   for (const std::string& text : generated_problems) {
     if (!loaded.generated_problems.empty()) {
@@ -778,6 +776,9 @@ class BuildDirectoryTree::Impl {
 
   // The manifest's home, observed for input and manifest changes.
   const DirectoryTree& m_source;
+
+  // The manifest's path in m_source.
+  const Path m_manifest;
 
   // Serialises every write to m_structure (placeholders, removals, build
   // results) with the change to m_outputs behind it, so a build that finishes
@@ -1140,8 +1141,10 @@ class BuildDirectoryTree::Impl {
        BuildCache* cache,
        BuildFailureHandler on_build_failure,
        BuildMode mode,
-       std::chrono::steady_clock::duration unread_timeout)
+       std::chrono::steady_clock::duration unread_timeout,
+       Path manifest)
       : m_source(source),
+        m_manifest(std::move(manifest)),
         m_mode(mode),
         m_unread_timeout(unread_timeout),
         m_cache(cache),
@@ -1155,20 +1158,19 @@ class BuildDirectoryTree::Impl {
           m_own_workers.emplace(1).get_scheduler());
     }
     // Only at the start: one removed later is no more than an edit to it.
-    if (const auto manifest =
-            DirectoryTreeUtil::status(m_source, k_manifest_name);
-        !manifest.has_value() &&
-        manifest.error() == std::errc::no_such_file_or_directory) {
+    if (const auto found = DirectoryTreeUtil::status(m_source, m_manifest);
+        !found.has_value() &&
+        found.error() == std::errc::no_such_file_or_directory) {
       throw std::runtime_error(std::format(
           "no {0} in the source directory, so there is nothing to serve; "
-          "create {0} there, or run makebelieve from the directory that has "
-          "one",
-          k_manifest_name));
+          "create {0} there, run makebelieve from the directory that has one, "
+          "or give the path of a manifest before the directory to serve from",
+          m_manifest));
     }
     // Nothing is built yet, so no generated manifest has rules.
     const std::lock_guard gate_lock(m_gate->mutex);
     const ScopeGuard working = m_gate->work();
-    LoadedManifest loaded = load_manifest(m_source);
+    LoadedManifest loaded = load_manifest(m_source, m_manifest);
     if (!loaded.rules.has_value()) {
       throw std::runtime_error(loaded.rules.error());
     }
@@ -3687,7 +3689,8 @@ class BuildDirectoryTree::Impl {
   // NOLINTNEXTLINE(misc-no-recursion): see reload_after_build.
   void reload_manifest() {
     accept_manifest(load_manifest(
-        m_source, [this](const Path& output) { return read_generated(output); },
+        m_source, m_manifest,
+        [this](const Path& output) { return read_generated(output); },
         m_generated_texts));
   }
 
@@ -4283,7 +4286,8 @@ BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                        BuildCache* cache,
                                        BuildFailureHandler on_build_failure,
                                        BuildMode mode,
-                                       std::chrono::milliseconds unread_timeout)
+                                       std::chrono::milliseconds unread_timeout,
+                                       Path manifest)
     : m_impl(std::make_unique<Impl>(source,
                                     std::move(runner),
                                     nullptr,
@@ -4291,7 +4295,8 @@ BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                     cache,
                                     std::move(on_build_failure),
                                     mode,
-                                    unread_timeout)) {}
+                                    unread_timeout,
+                                    std::move(manifest))) {}
 
 BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                        CommandRunner runner,
@@ -4300,7 +4305,8 @@ BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                        BuildCache* cache,
                                        BuildFailureHandler on_build_failure,
                                        BuildMode mode,
-                                       std::chrono::milliseconds unread_timeout)
+                                       std::chrono::milliseconds unread_timeout,
+                                       Path manifest)
     : m_impl(std::make_unique<Impl>(source,
                                     std::move(runner),
                                     &coordinator,
@@ -4308,7 +4314,8 @@ BuildDirectoryTree::BuildDirectoryTree(const DirectoryTree& source,
                                     cache,
                                     std::move(on_build_failure),
                                     mode,
-                                    unread_timeout)) {}
+                                    unread_timeout,
+                                    std::move(manifest))) {}
 
 BuildDirectoryTree::~BuildDirectoryTree() = default;
 

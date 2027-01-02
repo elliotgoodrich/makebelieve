@@ -117,6 +117,44 @@ if(rc EQUAL 0 OR EXISTS "${SRC}/dist")
   list(APPEND FAILURES "a run into the source directory was not refused")
 endif()
 
+# A manifest may be given before the directory, by any name. It is built from
+# the directory it is in, which the build directory and `--output` are then
+# beside rather than inside.
+file(WRITE "${SRC}/other.makebelieve" "@/other.txt = copy input.txt\n"
+  "@/run.txt = run cmake -DLOG=${LOG} -DNAME=named -DIN=input.txt -DOUT=%out -P build.cmake\n")
+foreach(run IN ITEMS named named-again)
+  execute_process(
+    COMMAND "${MAKEBELIEVE_EXE}" build src/other.makebelieve named-out --output ${run}
+    WORKING_DIRECTORY "${WORK_DIR}"
+    RESULT_VARIABLE rc ERROR_VARIABLE error OUTPUT_QUIET
+    TIMEOUT ${RUN_TIMEOUT})
+  if(NOT rc EQUAL 0)
+    list(APPEND FAILURES "${run} manifest run failed (${rc}): ${error}")
+  endif()
+  expect_file("${run} manifest" "${WORK_DIR}/${run}" other.txt "input\n")
+  expect_file("${run} manifest" "${WORK_DIR}/${run}" run.txt "named: input\n")
+  expect_builds("${run} manifest" "middle;named;top")
+endforeach()
+file(REMOVE "${LOG}/named.log")
+
+# One that does not exist is named, and its directory is still the source.
+run_build(missing.makebelieve "${BUILD_DIR}" --output "${WORK_DIR}/missing")
+if(rc EQUAL 0 OR NOT error MATCHES "no missing.makebelieve in the source")
+  list(APPEND FAILURES "a missing manifest was not reported: ${error}")
+endif()
+execute_process(
+  COMMAND "${MAKEBELIEVE_EXE}" build src/other.makebelieve src/out --output refused
+  WORKING_DIRECTORY "${WORK_DIR}"
+  RESULT_VARIABLE rc ERROR_VARIABLE error OUTPUT_QUIET
+  TIMEOUT ${RUN_TIMEOUT})
+if(rc EQUAL 0 OR NOT error MATCHES "inside the source directory")
+  list(APPEND FAILURES "a build directory beside the manifest was not refused: ${error}")
+endif()
+run_build(other.makebelieve extra "${BUILD_DIR}" --output "${WORK_DIR}/extra")
+if(rc EQUAL 0 OR NOT error MATCHES "usage:")
+  list(APPEND FAILURES "a third path was not a usage error: ${error}")
+endif()
+
 # And leaving out --output is a usage error.
 run_build("${BUILD_DIR}")
 if(rc EQUAL 0 OR NOT error MATCHES "usage:")

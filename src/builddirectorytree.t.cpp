@@ -216,6 +216,23 @@ TEST_F(BuildDirectoryTreeTest, NoManifestAtStartupThrows) {
   EXPECT_EQ(runs, 0);
 }
 
+// A manifest by another name is the one read, and the one whose edits apply.
+TEST_F(BuildDirectoryTreeTest, ReadsTheManifestItIsGiven) {
+  write_manifest("@/default.txt = run anything %out\n");
+  source.write_file("other.makebelieve", "@/before.txt = run anything %out\n");
+  const BuildDirectoryTree tree(
+      source,
+      [](Command) { return TestSupportUtil::finished(built(std::string{})); },
+      {}, nullptr, {}, BuildMode::predicted,
+      BuildDirectoryTree::k_default_unread_timeout, "other.makebelieve");
+  EXPECT_TRUE(DirectoryTreeUtil::status(tree, "before.txt").has_value());
+  EXPECT_FALSE(DirectoryTreeUtil::status(tree, "default.txt").has_value());
+
+  source.write_file("other.makebelieve", "@/after.txt = run anything %out\n");
+  EXPECT_TRUE(DirectoryTreeUtil::status(tree, "after.txt").has_value());
+  EXPECT_FALSE(DirectoryTreeUtil::status(tree, "before.txt").has_value());
+}
+
 // Only open() builds; until then an output reports size 1.
 TEST_F(BuildDirectoryTreeTest, OnlyOpenBuilds) {
   write_manifest("@/output.txt = run anything %out\n");

@@ -179,7 +179,10 @@ class BuildDirectoryTree : public DirectoryTree {
   static constexpr std::chrono::milliseconds k_default_unread_timeout =
       std::chrono::minutes(1);
 
-  /// Builds the outputs declared in the `build.makebelieve` file of @a source,
+  /// The name of a manifest, unless told.
+  static constexpr std::string_view k_default_manifest = "build.makebelieve";
+
+  /// Builds the outputs declared in the file @a manifest of @a source,
   /// delegating each command to @a runner - any callable convertible to a
   /// @link CommandRunner. Throws `std::runtime_error` describing the problems
   /// if the manifest is missing, cannot be read or has lines it cannot
@@ -222,7 +225,8 @@ class BuildDirectoryTree : public DirectoryTree {
       BuildCache* cache = nullptr,
       BuildFailureHandler on_build_failure = {},
       BuildMode mode = BuildMode::predicted,
-      std::chrono::milliseconds unread_timeout = k_default_unread_timeout);
+      std::chrono::milliseconds unread_timeout = k_default_unread_timeout,
+      Path manifest = k_default_manifest);
 
   /// As above, but running and waiting on builds through @a coordinator
   /// rather than one of its own, which places no limit on how many run at
@@ -236,7 +240,8 @@ class BuildDirectoryTree : public DirectoryTree {
       BuildCache* cache = nullptr,
       BuildFailureHandler on_build_failure = {},
       BuildMode mode = BuildMode::predicted,
-      std::chrono::milliseconds unread_timeout = k_default_unread_timeout);
+      std::chrono::milliseconds unread_timeout = k_default_unread_timeout,
+      Path manifest = k_default_manifest);
 
   /// Cancels every build still under way and waits for each to complete, so
   /// no build outlives the tree.
