@@ -57,10 +57,14 @@ jobs:
       run: >
         cpack --config build/CPackConfig.cmake -C Release -B packages
         -D "CPACK_NSIS_EXECUTABLE=$env:NSISDIR/makensis.exe"
+    # With user namespaces restricted, as they are by default, so that the
+    # package has to bring an AppArmor profile that allows them.
     - name: Install package
       if: runner.os == 'Linux'
       shell: bash
-      run: sudo apt-get install -y ./packages/*.deb
+      run: |
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
+        sudo apt-get install -y ./packages/*.deb
     # Without the WinFsp it was built against, so that the installer has to
     # install its own.
     - name: Install package

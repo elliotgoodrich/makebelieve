@@ -1,0 +1,8 @@
+#!/bin/sh
+set -e
+
+# AppArmor loads the profile itself from the next boot on.
+if [ "$1" = configure ] && aa-enabled --quiet 2>/dev/null; then
+  apparmor_parser --replace --write-cache /etc/apparmor.d/makebelieve ||
+    echo "makebelieve: could not load its AppArmor profile, so builds may fail" >&2
+fi

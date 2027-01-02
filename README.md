@@ -110,6 +110,7 @@ Download the package for your platform from the
 * **Ubuntu 24.04**: `sudo apt install ./makebelieve-<version>-Linux.deb`. For
   other distributions with glibc 2.38 and GCC 14's libstdc++ or newer, extract
   the `.tar.gz` and install libfuse 3 (`libfuse3.so.3`) and `fusermount3`.
+  On Ubuntu use the `.deb`, as builds need the AppArmor profile it installs.
 
 Check it works by running `makebelieve --version`. To verify that a download was
 built by this repository, run

@@ -63,6 +63,13 @@ else()
   # For fusermount3, which libfuse3 runs to mount without root.
   set(CPACK_DEBIAN_PACKAGE_DEPENDS fuse3)
   set(CPACK_DEBIAN_PACKAGE_SECTION devel)
+  # Ubuntu needs an AppArmor profile to let makebelieve trace commands.
+  set(CPACK_PRE_BUILD_SCRIPTS
+    "${CMAKE_CURRENT_SOURCE_DIR}/install_apparmor_profile.cmake")
+  set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
+    "${CMAKE_CURRENT_SOURCE_DIR}/debian/postinst"
+    "${CMAKE_CURRENT_SOURCE_DIR}/debian/conffiles")
+  set(CPACK_DEBIAN_PACKAGE_CONTROL_STRICT_PERMISSION ON)
   # Debian sorts 1.0.0~rc1 before 1.0.0, but 1.0.0-rc1 after it.
   string(REPLACE "-" "~" CPACK_DEBIAN_PACKAGE_VERSION "${MAKEBELIEVE_VERSION}")
 endif()
