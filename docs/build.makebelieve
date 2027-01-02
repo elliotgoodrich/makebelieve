@@ -1,0 +1,17 @@
+# The documentation website: a page for each Markdown file here, which can also
+# be read as they are on GitHub. Needs pandoc on PATH. From this directory,
+#
+#     makebelieve mount ../build/site
+#
+# serves it at ../build/site/mount, and `makebelieve build` writes it out to be
+# published. See this-site.md.
+
+!page = run pandoc %in -f gfm-tex_math_dollars -t html5 --standalone --toc --template=site/template.html --lua-filter=site/site.lua --metadata-file=site/nav.yaml --syntax-definition=site/makebelieve.xml -o %out
+
+@/$name.html = !page *{name}.md
+@/style.css = copy site/style.css
+@/icon.svg = copy site/icon.svg
+
+# What is building and what failed, for whoever is editing: never published.
+@/status.txt = status
+    %build = requested

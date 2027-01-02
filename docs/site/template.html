@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="description" content="$description$">
+  <title>$if(home)$makebelieve$else$$pagetitle$ - makebelieve$endif$</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body$if(home)$ class="home"$endif$>
+  <a class="skip" href="#content">Skip to content</a>
+  <header>
+    <a class="brand" href="index.html"><img src="icon.svg" alt="" width="26" height="26">makebelieve</a>
+    <a class="menu" href="#nav">Menu</a>
+    <a class="github" href="https://github.com/elliotgoodrich/makebelieve">GitHub</a>
+  </header>
+  <div class="columns">
+    <main id="content">
+      <h1>$title$</h1>
+$if(home)$
+$else$
+$if(toc)$
+      <details class="toc" open>
+        <summary>On this page</summary>
+        $toc$
+      </details>
+$endif$
+$endif$
+$body$
+      <div class="turn">
+$if(previous)$
+        <a rel="prev" href="$previous.href$"><span>Previous</span>$previous.title$</a>
+$endif$
+$if(next)$
+        <a rel="next" href="$next.href$"><span>Next</span>$next.title$</a>
+$endif$
+      </div>
+      <footer><a href="$source$">Source of this page</a></footer>
+    </main>
+    <nav id="nav" aria-label="Documentation">
+$for(nav)$
+      <h2>$nav.title$</h2>
+      <ul>
+$for(nav.pages)$
+        <li><a href="$nav.pages.href$"$if(nav.pages.current)$ aria-current="page"$endif$>$nav.pages.title$</a></li>
+$endfor$
+      </ul>
+$endfor$
+    </nav>
+  </div>
+</body>
+</html>

@@ -1,0 +1,23 @@
+# The pages in reading order. Each is the name of a Markdown file in docs/, and
+# a file missing from here fails to build.
+nav:
+  - title: Start here
+    pages:
+      - {page: index, title: Introduction}
+      - {page: getting-started, title: Getting started}
+  - title: Writing a manifest
+    pages:
+      - {page: outputs, title: Outputs}
+      - {page: rules, title: Rules and variables}
+      - {page: patterns, title: Patterns}
+      - {page: imports, title: Imports}
+  - title: Running makebelieve
+    pages:
+      - {page: mount, title: Serving outputs}
+      - {page: build, title: Building once}
+      - {page: deps, title: Listing dependencies}
+  - title: How it behaves
+    pages:
+      - {page: inputs, title: Inputs}
+      - {page: resuming, title: Resuming}
+      - {page: this-site, title: This website}

@@ -1,0 +1,126 @@
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#ffffff, #17161b);
+  --panel: light-dark(#f5f4f7, #201f26);
+  --ink: light-dark(#211f27, #e4e2e9);
+  --muted: light-dark(#625e6c, #a19dac);
+  --line: light-dark(#dfdce4, #35323d);
+  --accent: light-dark(#8a2f77, #e295d2);
+  --blue: light-dark(#1f5f99, #84bdee);
+  --green: light-dark(#2c6b3f, #8ecb9d);
+  --orange: light-dark(#98500f, #eab07a);
+  --mono: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+html { scroll-padding-top: 1.5rem; }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1rem/1.65 system-ui, sans-serif;
+}
+a { color: var(--accent); text-underline-offset: 0.2em; }
+a:hover { text-decoration-thickness: 2px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.skip { position: absolute; left: 1rem; top: -4rem; padding: 0.5rem 1rem; background: var(--paper); }
+.skip:focus { top: 1rem; }
+
+header, .columns { max-width: 74rem; margin: 0 auto; padding: 0 1.5rem; }
+header {
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  height: 4rem;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-right: auto;
+  color: var(--ink);
+  font: 600 1.05rem var(--mono);
+  text-decoration: none;
+}
+
+/* The navigation comes after the page in the document, so on a phone it is
+   beneath it, where the menu link goes, and beside it where there is room. */
+.columns { display: grid; gap: 3rem; }
+main { min-width: 0; max-width: 46rem; }
+nav { border-top: 1px solid var(--line); padding: 1.5rem 0 3rem; }
+nav h2 { margin: 1.5rem 0 0.4rem; font-size: 0.85rem; font-weight: 600; color: var(--muted); }
+nav h2:first-child { margin-top: 0; }
+nav ul { margin: 0; padding: 0; list-style: none; }
+nav a {
+  display: block;
+  padding: 0.3rem 0.75rem;
+  border-left: 2px solid var(--line);
+  color: var(--ink);
+  text-decoration: none;
+}
+nav a:hover { border-color: var(--muted); }
+nav a[aria-current] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+
+@media (min-width: 60rem) {
+  .columns { grid-template-columns: 14rem minmax(0, 1fr); gap: 4rem; }
+  nav {
+    grid-area: 1 / 1;
+    position: sticky;
+    top: 0;
+    align-self: start;
+    max-height: 100vh;
+    overflow-y: auto;
+    border: 0;
+    padding: 1.5rem 0;
+    font-size: 0.95rem;
+  }
+  main { grid-column: 2; }
+  .menu { display: none; }
+}
+
+h1, h2, h3 { line-height: 1.25; text-wrap: balance; }
+h1 { margin: 1rem 0 1.25rem; font-size: 2.1rem; letter-spacing: -0.02em; }
+main h2 { margin: 3rem 0 0.75rem; font-size: 1.45rem; letter-spacing: -0.01em; }
+main h3 { margin: 2rem 0 0.5rem; font-size: 1.15rem; }
+p, ul, ol { margin: 0 0 1rem; }
+ul, ol { padding-left: 1.4rem; }
+li { margin: 0.35rem 0; }
+
+code { font: 0.875em/1.6 var(--mono); }
+:not(pre) > code { padding: 0.1em 0.3em; border-radius: 3px; background: var(--panel); overflow-wrap: break-word; }
+pre {
+  margin: 0 0 1.25rem;
+  padding: 0.9rem 1.1rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel);
+  overflow-x: auto;
+}
+pre code { font-size: 0.85rem; }
+
+table { display: block; margin: 0 0 1.25rem; border-collapse: collapse; overflow-x: auto; }
+th, td { padding: 0.5rem 1rem 0.5rem 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+
+.toc { margin: 0 0 2rem; padding: 0.7rem 1.1rem; border: 1px solid var(--line); border-radius: 6px; }
+.toc summary { color: var(--muted); font-size: 0.9rem; font-weight: 600; cursor: pointer; }
+.toc ul { margin: 0.4rem 0 0; padding-left: 1.1rem; list-style: none; }
+.toc > ul { padding-left: 0; }
+.toc li { margin: 0.15rem 0; }
+
+.home h1 { max-width: 16em; margin-top: 2.5rem; font-size: clamp(2.1rem, 5vw, 3.1rem); }
+.home h1 + p { max-width: 36em; margin-bottom: 2rem; color: var(--muted); font-size: 1.2rem; }
+
+.turn { display: flex; gap: 1rem; margin-top: 4rem; }
+.turn a { flex: 0 1 50%; padding: 0.7rem 1rem; border: 1px solid var(--line); border-radius: 6px; font-weight: 600; text-decoration: none; }
+.turn a:hover { border-color: var(--accent); }
+.turn a[rel="next"] { margin-left: auto; text-align: right; }
+.turn span { display: block; color: var(--muted); font-size: 0.85rem; font-weight: 400; }
+footer { margin: 2rem 0 3rem; font-size: 0.9rem; }
+
+/* What pandoc's highlighting calls each kind of word: see makebelieve.xml. */
+.sourceCode a { color: inherit; text-decoration: none; }
+.co { color: var(--muted); font-style: italic; }
+.kw, .cf { color: var(--accent); font-weight: 600; }
+.fu, .bu { color: var(--blue); }
+.st { color: var(--green); }
+.va, .sc { color: var(--orange); }

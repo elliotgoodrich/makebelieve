@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE language>
+<!-- Highlights ```mb code blocks, in the format of KDE's syntax definitions. -->
+<language name="mb" section="Sources" version="1" kateversion="5.0" extensions="*.makebelieve">
+  <highlighting>
+    <contexts>
+      <context name="Line" attribute="Normal" lineEndContext="#stay">
+        <RegExpr String="^\s*#.*$" attribute="Comment" context="#stay"/>
+        <RegExpr String="\s=\s+" attribute="Operator" context="Action"/>
+        <IncludeRules context="Words"/>
+      </context>
+      <context name="Action" attribute="Normal" lineEndContext="#pop" fallthrough="true" fallthroughContext="#pop">
+        <RegExpr String="(run|capture|copy|tracing|status|import)\b" attribute="Action" context="#pop"/>
+      </context>
+      <context name="Words" attribute="Normal" lineEndContext="#pop">
+        <RegExpr String="![A-Za-z_][A-Za-z0-9_]*" attribute="Rule" context="#stay"/>
+        <RegExpr String="%(out|in|build|cwd)\b" attribute="Setting" context="#stay"/>
+        <RegExpr String="\*\*?\{[A-Za-z_][A-Za-z0-9_]*(:([^{}]|\{[^{}]*\})*)?\}" attribute="Capture" context="#stay"/>
+        <RegExpr String="\$([A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})" attribute="Variable" context="#stay"/>
+        <RegExpr String="@/[^\s$*&quot;]*" attribute="Output" context="#stay"/>
+      </context>
+    </contexts>
+    <itemDatas>
+      <itemData name="Normal" defStyleNum="dsNormal"/>
+      <itemData name="Comment" defStyleNum="dsComment"/>
+      <itemData name="Operator" defStyleNum="dsOperator"/>
+      <itemData name="Action" defStyleNum="dsKeyword"/>
+      <itemData name="Rule" defStyleNum="dsFunction"/>
+      <itemData name="Setting" defStyleNum="dsBuiltIn"/>
+      <itemData name="Capture" defStyleNum="dsSpecialChar"/>
+      <itemData name="Variable" defStyleNum="dsVariable"/>
+      <itemData name="Output" defStyleNum="dsString"/>
+    </itemDatas>
+  </highlighting>
+</language>

@@ -18,7 +18,7 @@ hands back that file's bytes, running nothing. `tracing` takes nothing
 at all and hands back a performance trace of **makebelieve** itself, and
 `status`, nothing too, a report of what is building and every output
 whose build is failing, with its command's exit status and standard
-error - empty once everything is built (see [`DOCS.md`](DOCS.md)).
+error - empty once everything is built (see [Outputs](docs/outputs.md)).
 
 Then **makebelieve** will instantly manifest this as a folder,
 
@@ -50,7 +50,7 @@ file reports a size of 1, and after that the size of its last build.
 
 To build everything up front instead, in the background, mount with
 `makebelieve mount --build=all ../output`; opening a file still waits for it,
-and goes ahead of the background builds (see [`DOCS.md`](DOCS.md)).
+and goes ahead of the background builds (see [Serving outputs](docs/mount.md)).
 
 To stop serving, press Ctrl+C in the terminal running `makebelieve
 mount`, or from another terminal run,
@@ -97,5 +97,8 @@ This build system works well in situations where we can listen
 for notifications when a file changes and react accordingly. For example,
 a static website generator where the browser can reload when a file is
 updated.
+
+The documentation is in [`docs`](docs/index.md), and is itself a website built by
+**makebelieve**: see [This website](docs/this-site.md).
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for build and test instructions.
