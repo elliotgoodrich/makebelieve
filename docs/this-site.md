@@ -22,14 +22,13 @@ show it above, so it alone follows an edit to that.
 With `makebelieve`, `pandoc` and Python on your `PATH`, from the repository:
 
 ```sh
-cd docs
-makebelieve mount ../build/site
+makebelieve mount docs/build.makebelieve site
 ```
 
-and in another terminal, also in `docs`:
+and in another terminal:
 
 ```sh
-python -m http.server --bind 127.0.0.1 --directory ../build/site/mount 8000
+python -m http.server --bind 127.0.0.1 --directory site/mount 8000
 ```
 
 Open <http://127.0.0.1:8000>. Each page is built as you visit it. Edit its
@@ -46,12 +45,12 @@ one it fails to build, and the status report says so.
 
 ## Publish it
 
-Stop the mount, and then, in `docs`,
+Stop the mount, and then
 
 ```sh
-makebelieve build ../build/site --output ../build/site-dist
+makebelieve build docs/build.makebelieve site --output build/site
 ```
 
-builds whatever is out of date and writes the website to `build/site-dist`. A
+builds whatever is out of date and writes the website to `build/site`. A
 [workflow](../.github/workflows/pages.yaml) runs the same command on GitHub, and
 publishes the result, whenever `docs/` changes.

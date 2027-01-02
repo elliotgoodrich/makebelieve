@@ -31,11 +31,10 @@ jobs:
     - name: Build makebelieve
       run: cmake --build build --target makebelieve
     - name: Build the website
-      working-directory: docs
-      run: ../build/src/makebelieve build ../build/site --output ../build/site-dist
+      run: build/src/makebelieve build docs/build.makebelieve site --output build/site
     - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
       with:
-        path: build/site-dist
+        path: build/site
 
   deploy:
     if: github.ref == 'refs/heads/main'
